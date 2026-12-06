@@ -83,7 +83,7 @@ function Stop-AmbiServiceTunnelViaPipe {
         $writer = New-Object System.IO.StreamWriter($pipe, $utf8NoBom)
         $writer.AutoFlush = $true
         $reader = New-Object System.IO.StreamReader($pipe, $utf8NoBom)
-        $writer.WriteLine('{"cmd":"Stop","data_dir":""}')
+        $writer.WriteLine('{"cmd":"stop","data_dir":""}')
         $null = $reader.ReadLine()
         $pipe.Dispose()
         return $true

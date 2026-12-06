@@ -464,6 +464,34 @@ fn serve_pipe_client(rt: &ServiceRuntime, hpipe: HANDLE, io_event: HANDLE) {
     }
 }
 
+fn create_service_pipe_instance(
+    pipe_w: &[u16],
+    sa: &SECURITY_ATTRIBUTES,
+    first_instance: bool,
+) -> Result<HandleGuard, String> {
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if first_instance {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    let pipe_handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(pipe_w.as_ptr()),
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            8,
+            16384,
+            16384,
+            5000,
+            Some(sa),
+        )
+    };
+    if pipe_handle == INVALID_HANDLE_VALUE || pipe_handle.is_invalid() {
+        let err = unsafe { GetLastError() };
+        return Err(format!("CreateNamedPipeW failed: {:?}", err));
+    }
+    Ok(HandleGuard(pipe_handle))
+}
+
 fn pipe_server_loop(rt: &ServiceRuntime) -> Result<(), String> {
     let sd_guard = build_pipe_security_descriptor()?;
     let sa = SECURITY_ATTRIBUTES {
@@ -482,31 +510,10 @@ fn pipe_server_loop(rt: &ServiceRuntime) -> Result<(), String> {
             .map_err(|e| format!("CreateEventW io_event failed: {e}"))?
     });
 
-    let mut first_instance = true;
+    // Always keep one listening pipe instance open before closing the handled client
+    // so back-to-back Ping/Start calls never observe a zero-instance ERROR_FILE_NOT_FOUND gap.
+    let mut pipe_guard = create_service_pipe_instance(&pipe_w, &sa, true)?;
     while !rt.stop_requested.load(Ordering::SeqCst) {
-        let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
-        if first_instance {
-            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-            first_instance = false;
-        }
-        let pipe_handle = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(pipe_w.as_ptr()),
-                open_mode,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                4,
-                16384,
-                16384,
-                5000,
-                Some(&sa),
-            )
-        };
-        if pipe_handle == INVALID_HANDLE_VALUE || pipe_handle.is_invalid() {
-            let err = unsafe { GetLastError() };
-            return Err(format!("CreateNamedPipeW failed: {:?}", err));
-        }
-        let pipe_guard = HandleGuard(pipe_handle);
-
         let mut ov = OVERLAPPED {
             hEvent: connect_event.0,
             ..Default::default()
@@ -543,12 +550,14 @@ fn pipe_server_loop(rt: &ServiceRuntime) -> Result<(), String> {
         if rt.stop_requested.load(Ordering::SeqCst) {
             break;
         }
-        if connected {
-            serve_pipe_client(rt, pipe_guard.0, io_event.0);
-        }
         unsafe {
             let _ = ResetEvent(connect_event.0);
         }
+        let next_pipe = create_service_pipe_instance(&pipe_w, &sa, false)?;
+        if connected {
+            serve_pipe_client(rt, pipe_guard.0, io_event.0);
+        }
+        pipe_guard = next_pipe;
     }
 
     Ok(())

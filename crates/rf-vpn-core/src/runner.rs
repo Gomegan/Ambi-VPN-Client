@@ -645,8 +645,12 @@ fn start_background_inner(
         }
     }
 
-    if !scan_only && mode == AppMode::Tun && crate::service_ipc::is_service_available() {
-        return crate::service_ipc::service_start_tun(paths, state);
+    if !scan_only && mode == AppMode::Tun {
+        match crate::service_ipc::try_service_start_tun(paths, state) {
+            crate::service_ipc::ServiceStartOutcome::Started(ctrl) => return Ok(ctrl),
+            crate::service_ipc::ServiceStartOutcome::Failed(err) => return Err(err),
+            crate::service_ipc::ServiceStartOutcome::Unavailable => {}
+        }
     }
 
     let _ = generate_from_state_and_validate(paths, state, Some(mode))?;
@@ -746,20 +750,25 @@ pub fn start_orchestrated(
         }
     }
 
-    if mode == AppMode::Tun && input_path.is_none() && crate::service_ipc::is_service_available() {
+    if mode == AppMode::Tun && input_path.is_none() {
         let mut st = load_state(paths);
         st.mode = AppMode::Tun;
         st.stack = stack;
         st.direct_dns = direct_dns_ip.to_string();
-        println!("Запуск TUN-раннера через службу AmbiService (без UAC)...");
-        let ctrl = crate::service_ipc::service_start_tun(paths, &st)?;
-        let ui_url = zashboard_url(ctrl.clash_port, &ctrl.clash_secret);
-        println!("TUN запущен через AmbiService (PID {}).", ctrl.pid);
-        println!("Zashboard UI: {ui_url}");
-        if open_ui {
-            open_url_unelevated(&ui_url);
+        match crate::service_ipc::try_service_start_tun(paths, &st) {
+            crate::service_ipc::ServiceStartOutcome::Started(ctrl) => {
+                println!("Запуск TUN-раннера через службу AmbiService (без UAC)...");
+                let ui_url = zashboard_url(ctrl.clash_port, &ctrl.clash_secret);
+                println!("TUN запущен через AmbiService (PID {}).", ctrl.pid);
+                println!("Zashboard UI: {ui_url}");
+                if open_ui {
+                    open_url_unelevated(&ui_url);
+                }
+                return Ok(());
+            }
+            crate::service_ipc::ServiceStartOutcome::Failed(err) => return Err(err),
+            crate::service_ipc::ServiceStartOutcome::Unavailable => {}
         }
-        return Ok(());
     }
 
     if mode == AppMode::Tun && !is_elevated() {
@@ -1025,20 +1034,25 @@ fn run_runner_inner(
     apply_system_proxy: bool,
     scan_only: bool,
 ) -> Result<(), String> {
-    if mode == AppMode::Tun && input_path.is_none() && crate::service_ipc::is_service_available() {
+    if mode == AppMode::Tun && input_path.is_none() {
         let mut st = load_state(paths);
         st.mode = AppMode::Tun;
         st.stack = stack;
         st.direct_dns = direct_dns_ip.to_string();
-        println!("Запуск TUN-раннера через службу AmbiService (без UAC)...");
-        let ctrl = crate::service_ipc::service_start_tun(paths, &st)?;
-        let ui_url = zashboard_url(ctrl.clash_port, &ctrl.clash_secret);
-        println!("TUN запущен через AmbiService (PID {}).", ctrl.pid);
-        println!("Zashboard UI: {ui_url}");
-        if open_ui {
-            open_url_unelevated(&ui_url);
+        match crate::service_ipc::try_service_start_tun(paths, &st) {
+            crate::service_ipc::ServiceStartOutcome::Started(ctrl) => {
+                println!("Запуск TUN-раннера через службу AmbiService (без UAC)...");
+                let ui_url = zashboard_url(ctrl.clash_port, &ctrl.clash_secret);
+                println!("TUN запущен через AmbiService (PID {}).", ctrl.pid);
+                println!("Zashboard UI: {ui_url}");
+                if open_ui {
+                    open_url_unelevated(&ui_url);
+                }
+                return Ok(());
+            }
+            crate::service_ipc::ServiceStartOutcome::Failed(err) => return Err(err),
+            crate::service_ipc::ServiceStartOutcome::Unavailable => {}
         }
-        return Ok(());
     }
 
     if mode == AppMode::Tun && !is_elevated() {

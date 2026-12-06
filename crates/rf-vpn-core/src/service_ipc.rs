@@ -164,12 +164,25 @@ impl Drop for PipeHandleGuard {
     }
 }
 
-pub fn send_service_request(
+pub enum PipeCallError {
+    Unavailable,
+    Failed(String),
+}
+
+pub enum ServiceStartOutcome {
+    Started(ControlInfo),
+    Unavailable,
+    Failed(String),
+}
+
+fn send_service_request_inner(
     req: &ServiceRequest,
     timeout: Duration,
-) -> Result<ServiceResponse, String> {
+) -> Result<ServiceResponse, PipeCallError> {
     let pipe_w = to_wide_null(AMBI_SERVICE_PIPE);
-    let deadline = Instant::now() + timeout;
+    let now = Instant::now();
+    let deadline = now + timeout;
+    let not_found_deadline = now + Duration::from_millis(250).min(timeout);
 
     let handle = loop {
         let open_res = unsafe {
@@ -188,12 +201,19 @@ pub fn send_service_request(
             Err(err) => {
                 let code = unsafe { GetLastError() };
                 if code == ERROR_FILE_NOT_FOUND {
-                    return Err("Служба AmbiService не запущена".to_string());
+                    let cur = Instant::now();
+                    if cur >= not_found_deadline {
+                        return Err(PipeCallError::Unavailable);
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
                 }
                 if code == ERROR_PIPE_BUSY {
                     let rem = deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
-                        return Err("Таймаут ожидания канала AmbiService".to_string());
+                        return Err(PipeCallError::Failed(
+                            "Таймаут ожидания канала AmbiService".to_string(),
+                        ));
                     }
                     let wait_ms = rem.as_millis().min(500) as u32;
                     unsafe {
@@ -201,19 +221,22 @@ pub fn send_service_request(
                     }
                     continue;
                 }
-                return Err(format!("Не удалось подключиться к AmbiService: {err}"));
+                return Err(PipeCallError::Failed(format!(
+                    "Не удалось подключиться к AmbiService: {err}"
+                )));
             }
         }
     };
 
-    let mut wire = serde_json::to_vec(req)
-        .map_err(|e| format!("Ошибка сериализации запроса AmbiService: {e}"))?;
+    let mut wire = serde_json::to_vec(req).map_err(|e| {
+        PipeCallError::Failed(format!("Ошибка сериализации запроса AmbiService: {e}"))
+    })?;
     wire.push(b'\n');
 
     let mut written = 0u32;
     unsafe {
         WriteFile(handle.0, Some(&wire), Some(&mut written), None)
-            .map_err(|e| format!("Ошибка записи в AmbiService: {e}"))?;
+            .map_err(|e| PipeCallError::Failed(format!("Ошибка записи в AmbiService: {e}")))?;
         let _ = FlushFileBuffers(handle.0);
     }
 
@@ -236,42 +259,64 @@ pub fn send_service_request(
     let line = String::from_utf8_lossy(&resp_buf);
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return Err("Пустой ответ от службы AmbiService".to_string());
+        return Err(PipeCallError::Failed(
+            "Пустой ответ от службы AmbiService".to_string(),
+        ));
     }
     serde_json::from_str::<ServiceResponse>(trimmed)
-        .map_err(|e| format!("Некорректный ответ от AmbiService: {e}"))
+        .map_err(|e| PipeCallError::Failed(format!("Некорректный ответ от AmbiService: {e}")))
+}
+
+pub fn send_service_request(
+    req: &ServiceRequest,
+    timeout: Duration,
+) -> Result<ServiceResponse, String> {
+    send_service_request_inner(req, timeout).map_err(|e| match e {
+        PipeCallError::Unavailable => "Служба AmbiService не запущена".to_string(),
+        PipeCallError::Failed(msg) => msg,
+    })
 }
 
 pub fn is_service_available() -> bool {
-    let pipe_w = to_wide_null(AMBI_SERVICE_PIPE);
-    let wait_ok = unsafe { WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), 20).as_bool() };
-    if !wait_ok {
-        let code = unsafe { GetLastError() };
-        if code == ERROR_FILE_NOT_FOUND {
-            return false;
-        }
-    }
     matches!(
-        send_service_request(&ServiceRequest::Ping, Duration::from_millis(800)),
+        send_service_request_inner(&ServiceRequest::Ping, Duration::from_millis(800)),
         Ok(resp) if resp.ok
     )
 }
 
-pub fn service_start_tun(paths: &Paths, state: &AppState) -> Result<ControlInfo, String> {
+pub fn try_service_start_tun(paths: &Paths, state: &AppState) -> ServiceStartOutcome {
     let req = ServiceRequest::Start {
         data_dir: paths.root.to_string_lossy().into_owned(),
         mode: AppMode::Tun,
         stack: state.stack,
         direct_dns: state.direct_dns.clone(),
     };
-    let resp = send_service_request(&req, Duration::from_secs(15))?;
-    if !resp.ok {
-        return Err(resp
-            .error
-            .unwrap_or_else(|| "AmbiService вернул ошибку при запуске TUN".to_string()));
+    match send_service_request_inner(&req, Duration::from_secs(15)) {
+        Ok(resp) => {
+            if !resp.ok {
+                return ServiceStartOutcome::Failed(
+                    resp.error
+                        .unwrap_or_else(|| "AmbiService вернул ошибку при запуске TUN".to_string()),
+                );
+            }
+            match resp.control {
+                Some(ctrl) => ServiceStartOutcome::Started(ctrl),
+                None => ServiceStartOutcome::Failed(
+                    "AmbiService не вернул ControlInfo после запуска TUN".to_string(),
+                ),
+            }
+        }
+        Err(PipeCallError::Unavailable) => ServiceStartOutcome::Unavailable,
+        Err(PipeCallError::Failed(err)) => ServiceStartOutcome::Failed(err),
     }
-    resp.control
-        .ok_or_else(|| "AmbiService не вернул ControlInfo после запуска TUN".to_string())
+}
+
+pub fn service_start_tun(paths: &Paths, state: &AppState) -> Result<ControlInfo, String> {
+    match try_service_start_tun(paths, state) {
+        ServiceStartOutcome::Started(ctrl) => Ok(ctrl),
+        ServiceStartOutcome::Unavailable => Err("Служба AmbiService не запущена".to_string()),
+        ServiceStartOutcome::Failed(err) => Err(err),
+    }
 }
 
 pub fn service_stop_tun(paths: &Paths) -> Result<(), String> {
@@ -345,8 +390,18 @@ mod tests {
             direct_dns: "77.88.8.8".into(),
         };
         let raw = serde_json::to_string(&req).unwrap();
+        assert!(raw.contains(r#""cmd":"start""#));
         let parsed: ServiceRequest = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed, req);
+
+        assert_eq!(
+            serde_json::to_string(&ServiceRequest::Ping).unwrap(),
+            r#"{"cmd":"ping"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ServiceRequest::Stop { data_dir: None }).unwrap(),
+            r#"{"cmd":"stop","data_dir":null}"#
+        );
 
         let resp = ServiceResponse {
             ok: true,
