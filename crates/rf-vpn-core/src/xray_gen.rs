@@ -70,16 +70,20 @@ pub fn generate_xray_config(
         "tag": "direct"
     }));
 
-    let log_level = if std::env::var("AMBI_VERBOSE_LOGS").as_deref() == Ok("1") {
-        "warning"
+    let verbose = std::env::var("AMBI_VERBOSE_LOGS").as_deref() == Ok("1");
+    let log_cfg = if verbose {
+        json!({
+            "loglevel": "warning"
+        })
     } else {
-        "error"
+        json!({
+            "loglevel": "error",
+            "access": "none"
+        })
     };
 
     let config = json!({
-        "log": {
-            "loglevel": log_level
-        },
+        "log": log_cfg,
         "dns": {
             "queryStrategy": "UseIPv4",
             "servers": [direct_dns_ip]
@@ -105,4 +109,44 @@ pub fn generate_xray_config(
     });
 
     Some((config, routes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::NodeRole;
+
+    #[test]
+    fn disables_access_log_by_default() {
+        let nodes = vec![Node {
+            id: "x1".into(),
+            key: "EU-test".into(),
+            tag: "EU-test".into(),
+            name: "EU-test".into(),
+            display_name: "Европа".into(),
+            country_code: "EU".into(),
+            country_name_ru: "Европа".into(),
+            subscription_id: "sub1".into(),
+            subscription_name: "sub1".into(),
+            is_reserve: false,
+            server: "example.invalid".into(),
+            port: 443,
+            auto_role: NodeRole::Eu,
+            role: NodeRole::Eu,
+            protocol: "vless".into(),
+            needs_xray_bridge: true,
+            backend: NodeBackend::XrayJson {
+                outbound: json!({
+                    "protocol": "vless",
+                    "settings": { "vnext": [] }
+                }),
+            },
+        }];
+
+        let (cfg, routes) = generate_xray_config(&nodes, DEFAULT_XRAY_BRIDGE_PORT, "77.88.8.8")
+            .expect("xray config must be generated");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(cfg["log"]["loglevel"], "error");
+        assert_eq!(cfg["log"]["access"], "none");
+    }
 }

@@ -31,11 +31,11 @@
 
 Скачайте нужный архив или установщик со страницы [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.2-win64-setup.exe`** — стандартная установка в `Program Files\Ambi`:
+1. **`Ambi-1.0.3-win64-setup.exe`** — стандартная установка в `Program Files\Ambi`:
    - устанавливает и запускает службу `AmbiService` (режим TUN работает без UAC);
    - хранит ваши настройки, подписки и правила в `%LOCALAPPDATA%\Ambi`;
    - регистрирует (опционально) ссылки `incy://` и `ambi://` и корректно удаляется через «Программы и компоненты» или из настроек Ambi.
-2. **`Ambi-1.0.2-win64-portable.zip`** — портативная версия:
+2. **`Ambi-1.0.3-win64-portable.zip`** — портативная версия:
    - содержит файл `portable.flag` и хранит `data/`, `rules/` и `runtime/` рядом с `Ambi.exe`;
    - не требует установки; при включении TUN запрашивает UAC.
 
@@ -86,11 +86,11 @@ The desktop UI is built in Rust with [`iced`](https://github.com/iced-rs/iced) o
 
 Download either package from [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.2-win64-setup.exe`** — standard installer into `Program Files\Ambi`:
+1. **`Ambi-1.0.3-win64-setup.exe`** — standard installer into `Program Files\Ambi`:
    - installs and starts the `AmbiService` Windows service (TUN without UAC);
    - stores user settings, subscriptions, and rules in `%LOCALAPPDATA%\Ambi`;
    - optionally registers `incy://` and `ambi://` protocol handlers and provides clean uninstallation via Windows Settings or Ambi Settings.
-2. **`Ambi-1.0.2-win64-portable.zip`** — portable edition:
+2. **`Ambi-1.0.3-win64-portable.zip`** — portable edition:
    - includes `portable.flag` so `data/`, `rules/`, and `runtime/` live next to `Ambi.exe`;
    - requires no installation; prompts for UAC elevation when starting TUN mode.
 

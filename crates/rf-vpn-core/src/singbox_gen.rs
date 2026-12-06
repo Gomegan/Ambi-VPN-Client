@@ -425,8 +425,10 @@ pub fn generate_singbox_config_with_ui(
             "tag": "auto-eu",
             "outbounds": plan.auto_eu_tags,
             "url": "https://cp.cloudflare.com/generate_204",
-            "interval": "5m",
-            "tolerance": 40
+            "interval": "1m",
+            "tolerance": 80,
+            "idle_timeout": "10m",
+            "interrupt_exist_connections": true
         }));
     }
 
@@ -436,8 +438,10 @@ pub fn generate_singbox_config_with_ui(
             "tag": "auto-bypass",
             "outbounds": plan.auto_bypass_tags,
             "url": "https://cp.cloudflare.com/generate_204",
-            "interval": "5m",
-            "tolerance": 60
+            "interval": "1m",
+            "tolerance": 80,
+            "idle_timeout": "10m",
+            "interrupt_exist_connections": true
         }));
     }
 
@@ -445,21 +449,24 @@ pub fn generate_singbox_config_with_ui(
         "type": "selector",
         "tag": "proxy-eu",
         "outbounds": plan.eu_outbounds,
-        "default": plan.eu_target
+        "default": plan.eu_target,
+        "interrupt_exist_connections": true
     }));
 
     outbounds.push(json!({
         "type": "selector",
         "tag": "proxy-ai",
         "outbounds": plan.ai_outbounds,
-        "default": plan.ai_target
+        "default": plan.ai_target,
+        "interrupt_exist_connections": true
     }));
 
     outbounds.push(json!({
         "type": "selector",
         "tag": "proxy-voice",
         "outbounds": plan.voice_outbounds,
-        "default": plan.voice_target
+        "default": plan.voice_target,
+        "interrupt_exist_connections": true
     }));
 
     outbounds.push(json!({
@@ -841,6 +848,10 @@ mod tests {
 
         let outbounds = gen.config["outbounds"].as_array().unwrap();
         let auto_eu = outbounds.iter().find(|o| o["tag"] == "auto-eu").unwrap();
+        assert_eq!(auto_eu["interval"], "1m");
+        assert_eq!(auto_eu["idle_timeout"], "10m");
+        assert_eq!(auto_eu["tolerance"], 80);
+        assert_eq!(auto_eu["interrupt_exist_connections"], true);
         let auto_list: Vec<&str> = auto_eu["outbounds"]
             .as_array()
             .unwrap()
@@ -854,6 +865,10 @@ mod tests {
         assert!(!auto_list.contains(&"DE-reserve"));
 
         let auto_bypass = outbounds.iter().find(|o| o["tag"] == "auto-bypass").unwrap();
+        assert_eq!(auto_bypass["interval"], "1m");
+        assert_eq!(auto_bypass["idle_timeout"], "10m");
+        assert_eq!(auto_bypass["tolerance"], 80);
+        assert_eq!(auto_bypass["interrupt_exist_connections"], true);
         let bypass_list: Vec<&str> = auto_bypass["outbounds"]
             .as_array()
             .unwrap()
@@ -865,6 +880,7 @@ mod tests {
 
         let proxy_eu = outbounds.iter().find(|o| o["tag"] == "proxy-eu").unwrap();
         assert_eq!(proxy_eu["default"], "auto-eu");
+        assert_eq!(proxy_eu["interrupt_exist_connections"], true);
         let eu_sel: Vec<&str> = proxy_eu["outbounds"]
             .as_array()
             .unwrap()
