@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Gill plumes -->
+    <path
+        android:fillColor="#F06D7A"
+        android:pathData="M24,42 L34,47 L26,52 Z" />
+    <path
+        android:fillColor="#F06D7A"
+        android:pathData="M22,52 L34,54 L23,60 Z" />
+    <path
+        android:fillColor="#F06D7A"
+        android:pathData="M84,42 L74,47 L82,52 Z" />
+    <path
+        android:fillColor="#F06D7A"
+        android:pathData="M86,52 L74,54 L85,60 Z" />
+    <!-- Axolotl head -->
+    <path
+        android:fillColor="#F7D7DC"
+        android:pathData="M34,54 C34,39 43,32 54,32 C65,32 74,39 74,54 C74,67 65,74 54,74 C43,74 34,67 34,54 Z" />
+    <!-- Eyes -->
+    <path
+        android:fillColor="#181C24"
+        android:pathData="M45,51m-3.2,0a3.2,3.2 0,1 1,6.4 0a3.2,3.2 0,1 1,-6.4 0" />
+    <path
+        android:fillColor="#181C24"
+        android:pathData="M63,51m-3.2,0a3.2,3.2 0,1 1,6.4 0a3.2,3.2 0,1 1,-6.4 0" />
+    <!-- Subtle smile -->
+    <path
+        android:strokeColor="#B86B77"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M49,60 Q54,64 59,60" />
+</vector>

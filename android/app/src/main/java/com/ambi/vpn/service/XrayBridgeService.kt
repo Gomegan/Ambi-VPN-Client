@@ -1,0 +1,129 @@
+package com.ambi.vpn.service
+
+import android.app.Service
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import com.ambi.vpn.engine.NativeXray
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.File
+import java.net.InetSocketAddress
+import java.net.Socket
+
+/**
+ * Dedicated `:xray` process hosting `libxray_jni.so` (`Xray-core v26.10.31`) for
+ * subscriptions using XHTTP / SplitHTTP / FinalMask transports.
+ * Bound with `BIND_AUTO_CREATE | BIND_IMPORTANT` from `AmbiVpnService` so Android
+ * elevates `:xray` alongside the foreground VPN service without duplicate notifications.
+ */
+class XrayBridgeService : Service() {
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val incomingHandler = object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: Message) {
+            val replyTo = msg.replyTo
+            when (msg.what) {
+                ServiceIpcContract.MSG_START_XRAY -> {
+                    val data = msg.data
+                    val configPath = data.getString(ServiceIpcContract.BUNDLE_CONFIG_PATH).orEmpty()
+                    val logPath = data.getString(ServiceIpcContract.BUNDLE_LOG_PATH).orEmpty()
+                    val fallbackDns = data.getString(ServiceIpcContract.BUNDLE_FALLBACK_DNS)
+                        .orEmpty()
+                        .ifBlank { "77.88.8.8" }
+                    val bridgePort = data.getInt(ServiceIpcContract.BUNDLE_BRIDGE_PORT, 0)
+
+                    serviceScope.launch {
+                        val err = startXrayCore(configPath, logPath, fallbackDns, bridgePort)
+                        sendReply(replyTo, ok = (err == null), error = err)
+                    }
+                }
+
+                ServiceIpcContract.MSG_STOP_XRAY -> {
+                    serviceScope.launch {
+                        val err = runCatching { NativeXray.nativeStop() }.getOrElse { it.message }
+                        sendReply(replyTo, ok = err.isNullOrEmpty(), error = err?.ifEmpty { null })
+                        stopSelf()
+                    }
+                }
+
+                else -> super.handleMessage(msg)
+            }
+        }
+    }
+
+    private val messenger = Messenger(incomingHandler)
+
+    override fun onBind(intent: Intent?): IBinder = messenger.binder
+
+    override fun onDestroy() {
+        runCatching { NativeXray.nativeStop() }
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private suspend fun startXrayCore(
+        configPath: String,
+        logPath: String,
+        fallbackDns: String,
+        bridgePort: Int,
+    ): String? {
+        val cfgFile = File(configPath)
+        if (!cfgFile.isFile) {
+            return "Файл конфигурации Xray не найден: $configPath"
+        }
+        val cfgJson = runCatching { cfgFile.readText(Charsets.UTF_8) }
+            .getOrElse { return "Не удалось прочитать xray.json: ${it.message}" }
+        if (cfgJson.isBlank()) {
+            return "Пустая конфигурация xray.json"
+        }
+
+        val err = runCatching { NativeXray.nativeStart(cfgJson, logPath, fallbackDns) }
+            .getOrElse { return "Сбой вызова NativeXray.nativeStart: ${it.message}" }
+        if (err.isNotEmpty()) {
+            return "Ошибка запуска Xray: $err"
+        }
+
+        if (bridgePort > 0 && !waitForBridgePort(bridgePort, timeoutMs = 4_500L)) {
+            runCatching { NativeXray.nativeStop() }
+            return "Xray не открыл локальный SOCKS5-мост 127.0.0.1:$bridgePort"
+        }
+        return null
+    }
+
+    private suspend fun waitForBridgePort(port: Int, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val open = runCatching {
+                Socket().use { sock ->
+                    sock.connect(InetSocketAddress("127.0.0.1", port), 150)
+                    true
+                }
+            }.getOrDefault(false)
+            if (open) return true
+            delay(100L)
+        }
+        return false
+    }
+
+    private fun sendReply(replyTo: Messenger?, ok: Boolean, error: String?) {
+        if (replyTo == null) return
+        val msg = Message.obtain(null, ServiceIpcContract.MSG_XRAY_RESULT).apply {
+            data = Bundle().apply {
+                putBoolean(ServiceIpcContract.BUNDLE_OK, ok)
+                if (!error.isNullOrBlank()) {
+                    putString(ServiceIpcContract.BUNDLE_ERROR, error)
+                }
+            }
+        }
+        runCatching { replyTo.send(msg) }
+    }
+}

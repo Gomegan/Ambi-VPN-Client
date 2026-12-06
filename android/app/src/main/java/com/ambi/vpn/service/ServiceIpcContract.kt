@@ -1,0 +1,33 @@
+package com.ambi.vpn.service
+
+object ServiceIpcContract {
+    const val ACTION_START_VPN = "com.ambi.vpn.action.START_VPN"
+    const val ACTION_START_SCAN_CORE = "com.ambi.vpn.action.START_SCAN_CORE"
+    const val ACTION_STOP = "com.ambi.vpn.action.STOP"
+
+    const val EXTRA_PLAN_JSON = "extra_plan_json"
+    const val EXTRA_DIRECT_DNS = "extra_direct_dns"
+
+    const val ACTION_TUNNEL_STATUS = "com.ambi.vpn.action.TUNNEL_STATUS"
+    const val EXTRA_PHASE = "extra_phase"
+    const val EXTRA_DOWN_BPS = "extra_down_bps"
+    const val EXTRA_UP_BPS = "extra_up_bps"
+    const val EXTRA_SCENARIO = "extra_scenario"
+    const val EXTRA_HAS_XRAY_BRIDGE = "extra_has_xray_bridge"
+    const val EXTRA_ERROR = "extra_error"
+
+    const val NOTIF_CHANNEL_TUNNEL = "ambi_tunnel_channel"
+    const val NOTIF_ID_VPN = 1001
+    const val NOTIF_ID_XRAY = 1002
+
+    const val MSG_START_XRAY = 1
+    const val MSG_XRAY_RESULT = 2
+    const val MSG_STOP_XRAY = 3
+
+    const val BUNDLE_CONFIG_PATH = "config_path"
+    const val BUNDLE_LOG_PATH = "log_path"
+    const val BUNDLE_FALLBACK_DNS = "fallback_dns"
+    const val BUNDLE_BRIDGE_PORT = "bridge_port"
+    const val BUNDLE_OK = "ok"
+    const val BUNDLE_ERROR = "error"
+}

@@ -1,0 +1,431 @@
+package com.ambi.vpn.core
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.os.Build
+import com.ambi.vpn.service.AmbiVpnService
+import com.ambi.vpn.service.ServiceIpcContract
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import java.net.InetSocketAddress
+import java.net.Socket
+
+class AmbiRepository private constructor(private val appContext: Context) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val _snapshot = MutableStateFlow<AppSnapshot?>(null)
+    val snapshot: StateFlow<AppSnapshot?> = _snapshot.asStateFlow()
+
+    private val _tunnelState = MutableStateFlow(TunnelRuntimeState())
+    val tunnelState: StateFlow<TunnelRuntimeState> = _tunnelState.asStateFlow()
+
+    private val _initError = MutableStateFlow<String?>(null)
+    val initError: StateFlow<String?> = _initError.asStateFlow()
+
+    @Volatile
+    private var initialized = false
+    private var activeScanJob: Job? = null
+
+    private val statusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ServiceIpcContract.ACTION_TUNNEL_STATUS) return
+            val phaseName = intent.getStringExtra(ServiceIpcContract.EXTRA_PHASE) ?: return
+            val phase = runCatching { TunnelPhase.valueOf(phaseName) }
+                .getOrDefault(TunnelPhase.DISCONNECTED)
+            val downBps = intent.getLongExtra(ServiceIpcContract.EXTRA_DOWN_BPS, 0L)
+            val upBps = intent.getLongExtra(ServiceIpcContract.EXTRA_UP_BPS, 0L)
+            val scenario = intent.getStringExtra(ServiceIpcContract.EXTRA_SCENARIO)
+                ?: _tunnelState.value.activeScenario
+            val hasXray = intent.getBooleanExtra(ServiceIpcContract.EXTRA_HAS_XRAY_BRIDGE, false)
+            val error = intent.getStringExtra(ServiceIpcContract.EXTRA_ERROR)
+
+            val prevPhase = _tunnelState.value.phase
+            _tunnelState.value = TunnelRuntimeState(
+                phase = phase,
+                downBps = downBps,
+                upBps = upBps,
+                activeScenario = scenario,
+                hasXrayBridge = hasXray,
+                lastError = error,
+            )
+
+            if (prevPhase != phase && (phase == TunnelPhase.CONNECTED || phase == TunnelPhase.DISCONNECTED)) {
+                scope.launch {
+                    runCatching { refreshSnapshot(refreshLive = (phase == TunnelPhase.CONNECTED)) }
+                }
+            }
+        }
+    }
+
+    init {
+        val filter = IntentFilter(ServiceIpcContract.ACTION_TUNNEL_STATUS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            appContext.registerReceiver(statusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            appContext.registerReceiver(statusReceiver, filter)
+        }
+    }
+
+    suspend fun ensureInitialized(): AppSnapshot {
+        if (initialized) {
+            _snapshot.value?.let { return it }
+        }
+        return try {
+            val root = withContext(Dispatchers.IO) {
+                RuleAssetsSeeder.ensureBundledRulesSeeded(appContext)
+            }
+            var snap = AmbiCoreBridge.init(root.absolutePath)
+            if (snap.deviceHwid.isBlank()) {
+                val hwid = withContext(Dispatchers.IO) {
+                    RuleAssetsSeeder.computeDefaultDeviceHwid(appContext)
+                }
+                snap = AmbiCoreBridge.updateSettings(directDns = snap.directDns, deviceHwid = hwid)
+            }
+            _snapshot.value = snap
+            _initError.value = null
+            initialized = true
+            syncTunnelStateFromSnapshot(snap)
+            snap
+        } catch (t: Throwable) {
+            _initError.value = t.message ?: t.toString()
+            throw t
+        }
+    }
+
+    private fun syncTunnelStateFromSnapshot(snap: AppSnapshot) {
+        val cur = _tunnelState.value
+        val inferred = when {
+            snap.tunnelRunning && snap.scanOnly -> TunnelPhase.SCAN_ONLY
+            snap.tunnelRunning -> TunnelPhase.CONNECTED
+            cur.phase == TunnelPhase.CONNECTING || cur.phase == TunnelPhase.STOPPING -> cur.phase
+            else -> TunnelPhase.DISCONNECTED
+        }
+        _tunnelState.value = cur.copy(
+            phase = inferred,
+            activeScenario = snap.activeScenario,
+        )
+    }
+
+    suspend fun refreshSnapshot(refreshLive: Boolean = false): AppSnapshot {
+        val snap = AmbiCoreBridge.getSnapshot(refreshLive)
+        _snapshot.value = snap
+        syncTunnelStateFromSnapshot(snap)
+        return snap
+    }
+
+    suspend fun connectVpn(): PreparedTunnelPlan {
+        ensureInitialized()
+        _tunnelState.value = _tunnelState.value.copy(phase = TunnelPhase.CONNECTING, lastError = null)
+        return try {
+            val plan = AmbiCoreBridge.prepareTunnel(mode = AppModes.TUN, scanOnly = false)
+            val directDns = _snapshot.value?.directDns?.ifBlank { "77.88.8.8" } ?: "77.88.8.8"
+            val intent = Intent(appContext, AmbiVpnService::class.java).apply {
+                action = ServiceIpcContract.ACTION_START_VPN
+                putExtra(ServiceIpcContract.EXTRA_PLAN_JSON, AmbiJson.encodeToString(plan))
+                putExtra(ServiceIpcContract.EXTRA_DIRECT_DNS, directDns)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                appContext.startForegroundService(intent)
+            } else {
+                appContext.startService(intent)
+            }
+            plan
+        } catch (t: Throwable) {
+            _tunnelState.value = _tunnelState.value.copy(
+                phase = TunnelPhase.ERROR,
+                lastError = t.message ?: "Ошибка запуска VPN",
+            )
+            throw t
+        }
+    }
+
+    suspend fun disconnectVpn() {
+        _tunnelState.value = _tunnelState.value.copy(phase = TunnelPhase.STOPPING)
+        val intent = Intent(appContext, AmbiVpnService::class.java).apply {
+            action = ServiceIpcContract.ACTION_STOP
+        }
+        appContext.startService(intent)
+        runCatching { AmbiCoreBridge.notifyTunnelStopped() }
+        runCatching { refreshSnapshot(refreshLive = false) }
+    }
+
+    suspend fun setScenario(scenario: String): AppSnapshot {
+        val snap = AmbiCoreBridge.setScenario(scenario)
+        _snapshot.value = snap
+        syncTunnelStateFromSnapshot(snap)
+        return snap
+    }
+
+    suspend fun selectMainNode(tag: String?, scenarioOverride: String? = null): AppSnapshot {
+        val snap = AmbiCoreBridge.selectMainNode(tag, scenarioOverride)
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun selectAiNode(tag: String?): AppSnapshot {
+        val snap = AmbiCoreBridge.selectAiNode(tag)
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun setNodeRole(key: String, role: String): AppSnapshot {
+        val snap = AmbiCoreBridge.setNodeRole(key, role)
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun addSubscription(
+        name: String,
+        sourceType: String,
+        urlOrRaw: String,
+        uaProfile: String = "happ",
+        customUa: String = "",
+        forceReserve: Boolean? = null,
+    ): AppSnapshot {
+        val snap = AmbiCoreBridge.addSubscription(name, sourceType, urlOrRaw, uaProfile, customUa, forceReserve)
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun updateSubscriptionMeta(
+        id: String,
+        name: String,
+        uaProfile: String,
+        customUa: String,
+        priorityMode: String,
+    ): AppSnapshot {
+        val snap = AmbiCoreBridge.updateSubscriptionMeta(id, name, uaProfile, customUa, priorityMode)
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun refreshSubscription(id: String): AppSnapshot {
+        val snap = AmbiCoreBridge.refreshSubscription(id)
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun refreshAllSubscriptions(): AppSnapshot {
+        val snap = AmbiCoreBridge.refreshAllSubscriptions()
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun deleteSubscription(id: String): AppSnapshot {
+        val snap = AmbiCoreBridge.deleteSubscription(id)
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun importDeeplink(input: String): AppSnapshot {
+        ensureInitialized()
+        val snap = AmbiCoreBridge.importDeeplink(input)
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun setRoutePolicy(policy: String): AppSnapshot {
+        val snap = AmbiCoreBridge.setRoutePolicy(policy)
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun setAndroidPackages(selected: List<String>, excluded: List<String>): AppSnapshot {
+        val snap = AmbiCoreBridge.setAndroidPackages(selected, excluded)
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun addDomainRule(listName: String, domain: String): AppSnapshot {
+        val snap = AmbiCoreBridge.addDomainRule(listName, domain)
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun removeDomainRule(listName: String, domain: String): AppSnapshot {
+        val snap = AmbiCoreBridge.removeDomainRule(listName, domain)
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun resetDomainRules(): AppSnapshot {
+        val snap = AmbiCoreBridge.resetDomainRules()
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun updateSettings(
+        directDns: String,
+        stack: String? = null,
+        deviceHwid: String? = null,
+        autoUpdateSubscriptions: Boolean? = null,
+        subUpdateIntervalHours: Int? = null,
+    ): AppSnapshot {
+        val snap = AmbiCoreBridge.updateSettings(
+            directDns,
+            stack,
+            deviceHwid,
+            autoUpdateSubscriptions,
+            subUpdateIntervalHours,
+        )
+        _snapshot.value = snap
+        return snap
+    }
+
+    suspend fun updateGeoRules(): GeoUpdateSummary {
+        val res = AmbiCoreBridge.updateGeoRules()
+        runCatching { refreshSnapshot(refreshLive = false) }
+        return res
+    }
+
+    suspend fun startScan(kind: String? = null, nodeTag: String? = null) {
+        ensureInitialized()
+        activeScanJob?.cancel()
+
+        val currentlyConnected = _tunnelState.value.phase == TunnelPhase.CONNECTED
+        var startedEphemeralCore = false
+
+        if (!currentlyConnected) {
+            val plan = AmbiCoreBridge.prepareTunnel(mode = AppModes.PROXY, scanOnly = true)
+            val directDns = _snapshot.value?.directDns?.ifBlank { "77.88.8.8" } ?: "77.88.8.8"
+            val intent = Intent(appContext, AmbiVpnService::class.java).apply {
+                action = ServiceIpcContract.ACTION_START_SCAN_CORE
+                putExtra(ServiceIpcContract.EXTRA_PLAN_JSON, AmbiJson.encodeToString(plan))
+                putExtra(ServiceIpcContract.EXTRA_DIRECT_DNS, directDns)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                appContext.startForegroundService(intent)
+            } else {
+                appContext.startService(intent)
+            }
+            val ready = waitForLocalPort(plan.clashPort, timeoutMs = 8_000L)
+            if (!ready) {
+                stopScanCoreOnly()
+                throw AmbiCoreException("Не удалось запустить тестовый прокси для сканирования")
+            }
+            startedEphemeralCore = true
+        }
+
+        val initial = AmbiCoreBridge.startScan(kind, nodeTag)
+        _snapshot.value = _snapshot.value?.copy(scan = initial)
+
+        activeScanJob = scope.launch {
+            try {
+                while (true) {
+                    delay(400L)
+                    val scanSnap = runCatching { AmbiCoreBridge.getScanSnapshot() }.getOrNull() ?: break
+                    _snapshot.value = _snapshot.value?.copy(scan = scanSnap)
+                    if (!scanSnap.running) {
+                        break
+                    }
+                }
+            } finally {
+                if (startedEphemeralCore) {
+                    stopScanCoreOnly()
+                }
+                runCatching { refreshSnapshot(refreshLive = currentlyConnected) }
+            }
+        }
+    }
+
+    suspend fun stopScan() {
+        runCatching { AmbiCoreBridge.stopScan() }
+        if (_tunnelState.value.phase == TunnelPhase.SCAN_ONLY) {
+            stopScanCoreOnly()
+        }
+        runCatching { refreshSnapshot(refreshLive = (_tunnelState.value.phase == TunnelPhase.CONNECTED)) }
+    }
+
+    private suspend fun stopScanCoreOnly() {
+        val stopIntent = Intent(appContext, AmbiVpnService::class.java).apply {
+            action = ServiceIpcContract.ACTION_STOP
+        }
+        appContext.startService(stopIntent)
+        runCatching { AmbiCoreBridge.notifyTunnelStopped() }
+    }
+
+    suspend fun exportBackup(includeSubscriptions: Boolean): BackupExportResult =
+        AmbiCoreBridge.exportBackup(includeSubscriptions)
+
+    suspend fun importBackup(rawJson: String): BackupImportResult {
+        val res = AmbiCoreBridge.importBackup(rawJson)
+        runCatching { refreshSnapshot(refreshLive = false) }
+        return res
+    }
+
+    suspend fun readDiagnostics(maxLines: Int = 120): DiagnosticsReport =
+        AmbiCoreBridge.readDiagnostics(maxLines)
+
+    suspend fun loadInstalledApps(): List<InstalledAppInfo> = withContext(Dispatchers.IO) {
+        val pm = appContext.packageManager
+        val selfPkg = appContext.packageName
+        val pkgs: List<PackageInfo> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)
+        }
+        pkgs.asSequence()
+            .filter { info ->
+                val appInfo = info.applicationInfo ?: return@filter false
+                if (info.packageName == selfPkg) return@filter false
+                val perms = info.requestedPermissions
+                val hasInternet = perms?.contains(android.Manifest.permission.INTERNET) == true
+                hasInternet || (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) == 0
+            }
+            .mapNotNull { info ->
+                val appInfo = info.applicationInfo ?: return@mapNotNull null
+                val label = runCatching { pm.getApplicationLabel(appInfo).toString() }
+                    .getOrDefault(info.packageName)
+                val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                InstalledAppInfo(
+                    packageName = info.packageName,
+                    label = label.ifBlank { info.packageName },
+                    isSystemApp = isSystem,
+                )
+            }
+            .sortedWith(compareBy<InstalledAppInfo> { it.isSystemApp }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.label })
+            .toList()
+    }
+
+    private suspend fun waitForLocalPort(port: Int, timeoutMs: Long): Boolean = withContext(Dispatchers.IO) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val open = runCatching {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress("127.0.0.1", port), 150)
+                    true
+                }
+            }.getOrDefault(false)
+            if (open) return@withContext true
+            delay(150L)
+        }
+        false
+    }
+
+    companion object {
+        @Volatile
+        private var instance: AmbiRepository? = null
+
+        fun getInstance(context: Context): AmbiRepository {
+            return instance ?: synchronized(this) {
+                instance ?: AmbiRepository(context.applicationContext).also { instance = it }
+            }
+        }
+    }
+}
