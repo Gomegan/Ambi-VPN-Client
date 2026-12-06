@@ -1,0 +1,32 @@
+{
+  "rules": [
+    {
+      "domain_suffix": [
+        "gemini.google.com",
+        "clients6.google.com",
+        "ogs.google.com",
+        "aistudio.google.com",
+        "generativelanguage.googleapis.com",
+        "proactivebackend-pa.googleapis.com",
+        "geller-pa.googleapis.com",
+        "aisandbox-pa.googleapis.com",
+        "notebooklm.google.com",
+        "jules.google.com",
+        "ai.google.dev",
+        "makersuite.google.com",
+        "alkalimakersuite-pa.clients6.google.com",
+        "cloudcode-pa.googleapis.com",
+        "daily-cloudcode-pa.sandbox.googleapis.com",
+        "antigravity.google",
+        "labs.google",
+        "openai.com",
+        "chatgpt.com",
+        "anthropic.com",
+        "claude.ai",
+        "google.com",
+        "mail.google.com"
+      ]
+    }
+  ],
+  "version": 3
+}

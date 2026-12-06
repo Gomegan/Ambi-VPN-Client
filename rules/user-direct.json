@@ -1,0 +1,30 @@
+{
+  "rules": [
+    {
+      "domain": [
+        "courier.push.apple.com"
+      ],
+      "domain_suffix": [
+        ".ru",
+        ".xn--p1ai",
+        "yandex.ru",
+        "yandex.net",
+        "ya.ru",
+        "vk.com",
+        "vk.ru",
+        "vkvideo.ru",
+        "ozon.ru",
+        "wildberries.ru",
+        "wb.ru",
+        "gosuslugi.ru",
+        "tbank.ru",
+        "tinkoff.ru",
+        "sberbank.ru",
+        "avito.ru",
+        "kinopoisk.ru",
+        "2gis.ru"
+      ]
+    }
+  ],
+  "version": 3
+}

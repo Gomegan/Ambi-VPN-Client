@@ -1,0 +1,249 @@
+use crate::runner::Paths;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const SRS_MIN_BYTES: usize = 512;
+pub const SRS_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+pub const GEOIP_RU_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ru.srs",
+    "https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-ru.srs",
+];
+
+pub const GEOSITE_RU_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ru.srs",
+    "https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-category-ru.srs",
+];
+
+#[derive(Debug, Clone)]
+pub struct GeoUpdateSummary {
+    pub geoip_bytes: usize,
+    pub geosite_bytes: usize,
+    pub via: String,
+    pub updated_at: u64,
+}
+
+/// Validates sing-box binary rule-set (`.srs`) header (`"SRS"` + version `1..=5`) and size bounds.
+pub fn validate_srs_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < SRS_MIN_BYTES {
+        return Err(format!(
+            "Файл .srs слишком мал ({} Б, минимум {} Б)",
+            bytes.len(),
+            SRS_MIN_BYTES
+        ));
+    }
+    if bytes.len() > SRS_MAX_BYTES {
+        return Err(format!(
+            "Файл .srs превышает допустимый размер ({} Б)",
+            bytes.len()
+        ));
+    }
+    if !bytes.starts_with(b"SRS") || !(1..=5).contains(&bytes[3]) {
+        return Err("Некорректная сигнатура файла sing-box .srs (ожидался заголовок SRS)".to_string());
+    }
+    Ok(())
+}
+
+/// Atomically writes validated `.srs` bytes via a `.srs.tmp` staging file with readback verification
+/// and Windows sharing-violation retry so working rule-sets are never left corrupted.
+pub fn write_validated_srs_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    validate_srs_bytes(bytes)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать папку правил {}: {e}", parent.display()))?;
+    }
+
+    let tmp = target.with_extension("srs.tmp");
+    fs::write(&tmp, bytes)
+        .map_err(|e| format!("Ошибка записи временного файла {}: {e}", tmp.display()))?;
+
+    let verify = fs::read(&tmp)
+        .map_err(|e| format!("Не удалось перечитать временный файл {}: {e}", tmp.display()))?;
+    if verify.len() != bytes.len() || validate_srs_bytes(&verify).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Проверка временного файла {} не пройдена", tmp.display()));
+    }
+
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if fs::write(target, bytes).is_ok() {
+                    let _ = fs::remove_file(&tmp);
+                    return Ok(());
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "Не удалось атомарно обновить {}: {:?}",
+        target.display(),
+        last_err
+    ))
+}
+
+/// Returns latest modification timestamp (Unix seconds) among RF `.srs` files in `rules/`.
+pub fn read_geo_rules_updated_at(paths: &Paths) -> Option<u64> {
+    let rules_dir = paths.root.join("rules");
+    let mut best: Option<u64> = None;
+    for name in ["geoip-ru.srs", "geosite-category-ru.srs"] {
+        if let Ok(meta) = fs::metadata(rules_dir.join(name)) {
+            if let Ok(mod_time) = meta.modified() {
+                if let Ok(dur) = mod_time.duration_since(UNIX_EPOCH) {
+                    let secs = dur.as_secs();
+                    best = Some(best.map(|prev| prev.max(secs)).unwrap_or(secs));
+                }
+            }
+        }
+    }
+    best
+}
+
+async fn download_srs_once(url: &str, socks_port: Option<u16>) -> Result<Vec<u8>, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(6))
+        .user_agent("Ambi/1.0");
+
+    if let Some(port) = socks_port {
+        let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))
+            .map_err(|e| format!("Ошибка прокси: {e}"))?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
+
+    let client = builder
+        .build()
+        .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))?;
+
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("ошибка сети: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("ошибка чтения тела ответа: {e}"))?
+        .to_vec();
+    validate_srs_bytes(&bytes)?;
+    Ok(bytes)
+}
+
+async fn download_srs_with_mirrors(
+    urls: &[&str],
+    active_mixed_port: Option<u16>,
+) -> Result<(Vec<u8>, &'static str), String> {
+    let mut last_err = String::new();
+    for &url in urls {
+        match download_srs_once(url, None).await {
+            Ok(bytes) => return Ok((bytes, "direct")),
+            Err(e) => {
+                last_err = e;
+            }
+        }
+        if let Some(port) = active_mixed_port {
+            match download_srs_once(url, Some(port)).await {
+                Ok(bytes) => return Ok((bytes, "proxy-fallback")),
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+    }
+    Err(if last_err.is_empty() {
+        "Нет доступных зеркал для загрузки баз РФ".to_string()
+    } else {
+        last_err
+    })
+}
+
+/// Downloads, validates, and atomically replaces `geoip-ru.srs` and `geosite-category-ru.srs`.
+pub async fn update_rf_geo_databases(
+    paths: &Paths,
+    active_mixed_port: Option<u16>,
+) -> Result<GeoUpdateSummary, String> {
+    let (geoip_bytes, via_ip) =
+        download_srs_with_mirrors(GEOIP_RU_URLS, active_mixed_port).await?;
+    let (geosite_bytes, via_site) =
+        download_srs_with_mirrors(GEOSITE_RU_URLS, active_mixed_port).await?;
+
+    let rules_dir = paths.root.join("rules");
+    write_validated_srs_atomic(&rules_dir.join("geoip-ru.srs"), &geoip_bytes)?;
+    write_validated_srs_atomic(&rules_dir.join("geosite-category-ru.srs"), &geosite_bytes)?;
+
+    let updated_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let via = if via_ip == "direct" && via_site == "direct" {
+        "direct".to_string()
+    } else {
+        "proxy-fallback".to_string()
+    };
+
+    Ok(GeoUpdateSummary {
+        geoip_bytes: geoip_bytes.len(),
+        geosite_bytes: geosite_bytes.len(),
+        via,
+        updated_at,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::singbox_gen::random_hex;
+
+    fn valid_synthetic_srs(payload_len: usize) -> Vec<u8> {
+        let mut v = vec![0x78u8; payload_len.max(SRS_MIN_BYTES)];
+        v[0] = b'S';
+        v[1] = b'R';
+        v[2] = b'S';
+        v[3] = 1;
+        v
+    }
+
+    #[test]
+    fn validates_srs_magic_and_minimum_size() {
+        assert!(validate_srs_bytes(b"SRS\x01short").is_err());
+        let html = vec![b'<'; 1024];
+        assert!(validate_srs_bytes(&html).is_err());
+
+        let mut bad_ver = valid_synthetic_srs(600);
+        bad_ver[3] = 0;
+        assert!(validate_srs_bytes(&bad_ver).is_err());
+
+        let ok = valid_synthetic_srs(512);
+        assert!(validate_srs_bytes(&ok).is_ok());
+    }
+
+    #[test]
+    fn atomic_srs_write_preserves_existing_on_invalid_input() {
+        let tmp_dir = std::env::temp_dir().join(format!("rfvpn_srs_test_{}", random_hex(4)));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let target = tmp_dir.join("geoip-ru.srs");
+
+        let initial = valid_synthetic_srs(700);
+        write_validated_srs_atomic(&target, &initial).expect("initial write");
+        assert!(write_validated_srs_atomic(&target, b"<html>502</html>").is_err());
+
+        let preserved = fs::read(&target).expect("readback");
+        assert_eq!(preserved, initial);
+        assert!(!target.with_extension("srs.tmp").exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

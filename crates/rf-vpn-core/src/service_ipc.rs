@@ -1,0 +1,364 @@
+use crate::models::{AppMode, AppState, ControlInfo, TunStack};
+use crate::runner::Paths;
+use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::time::{Duration, Instant};
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ,
+    GENERIC_WRITE, HANDLE,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE,
+    OPEN_EXISTING,
+};
+use windows::Win32::System::Pipes::WaitNamedPipeW;
+
+pub const AMBI_SERVICE_NAME: &str = "AmbiService";
+pub const AMBI_SERVICE_PIPE: &str = r"\\.\pipe\AmbiService";
+pub const MAX_IPC_LINE_BYTES: usize = 32 * 1024;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ServiceRequest {
+    Ping,
+    Status,
+    Start {
+        data_dir: String,
+        mode: AppMode,
+        stack: TunStack,
+        direct_dns: String,
+    },
+    Stop {
+        #[serde(default)]
+        data_dir: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub control: Option<ControlInfo>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl ServiceResponse {
+    pub fn err(msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            version: None,
+            running: false,
+            control: None,
+            error: Some(msg.into()),
+        }
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsString::from(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn check_no_reparse_point(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "Путь службы не должен содержать симлинки/junction: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates a user-supplied `data_dir` for `AmbiService`:
+/// - local drive path (`C:\...`), no UNC/device prefixes, no `.` or `..` traversal
+/// - no control characters or wildcard characters
+/// - existing non-reparse directory containing regular `data\state.json`
+pub fn validate_service_data_dir(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 260 {
+        return Err("Некорректная длина пути data_dir".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\0' | '"' | '*' | '?' | '<' | '>' | '|'))
+    {
+        return Err("Путь data_dir содержит недопустимые символы".to_string());
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("Сетевые UNC-пути и device-префиксы запрещены для AmbiService".to_string());
+    }
+
+    let path = Path::new(trimmed);
+    let mut comps = path.components();
+    let Some(Component::Prefix(prefix)) = comps.next() else {
+        return Err("Путь data_dir должен начинаться с буквы локального диска".to_string());
+    };
+    if !matches!(prefix.kind(), Prefix::Disk(_)) {
+        return Err("Путь data_dir должен указывать на локальный диск".to_string());
+    }
+    if !matches!(comps.next(), Some(Component::RootDir)) {
+        return Err("Путь data_dir должен быть абсолютным".to_string());
+    }
+    for comp in comps {
+        match comp {
+            Component::Normal(_) => {}
+            Component::CurDir | Component::ParentDir => {
+                return Err("Путь data_dir не должен содержать . или ..".to_string());
+            }
+            _ => {
+                return Err("Недопустимый компонент пути data_dir".to_string());
+            }
+        }
+    }
+
+    check_no_reparse_point(path)?;
+    if !path.is_dir() {
+        return Err("Указанный каталог data_dir не существует".to_string());
+    }
+
+    let data_sub = path.join("data");
+    check_no_reparse_point(&data_sub)?;
+    if !data_sub.is_dir() {
+        return Err("В data_dir отсутствует каталог data\\".to_string());
+    }
+
+    let state_file = data_sub.join("state.json");
+    check_no_reparse_point(&state_file)?;
+    if !state_file.is_file() {
+        return Err("В data_dir отсутствует файл data\\state.json".to_string());
+    }
+
+    let runtime_sub = path.join("runtime");
+    if runtime_sub.exists() {
+        check_no_reparse_point(&runtime_sub)?;
+    }
+
+    Ok(path.to_path_buf())
+}
+
+struct PipeHandleGuard(HANDLE);
+impl Drop for PipeHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub fn send_service_request(
+    req: &ServiceRequest,
+    timeout: Duration,
+) -> Result<ServiceResponse, String> {
+    let pipe_w = to_wide_null(AMBI_SERVICE_PIPE);
+    let deadline = Instant::now() + timeout;
+
+    let handle = loop {
+        let open_res = unsafe {
+            CreateFileW(
+                PCWSTR(pipe_w.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        };
+        match open_res {
+            Ok(h) => break PipeHandleGuard(h),
+            Err(err) => {
+                let code = unsafe { GetLastError() };
+                if code == ERROR_FILE_NOT_FOUND {
+                    return Err("Служба AmbiService не запущена".to_string());
+                }
+                if code == ERROR_PIPE_BUSY {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err("Таймаут ожидания канала AmbiService".to_string());
+                    }
+                    let wait_ms = rem.as_millis().min(500) as u32;
+                    unsafe {
+                        let _ = WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), wait_ms.max(1));
+                    }
+                    continue;
+                }
+                return Err(format!("Не удалось подключиться к AmbiService: {err}"));
+            }
+        }
+    };
+
+    let mut wire = serde_json::to_vec(req)
+        .map_err(|e| format!("Ошибка сериализации запроса AmbiService: {e}"))?;
+    wire.push(b'\n');
+
+    let mut written = 0u32;
+    unsafe {
+        WriteFile(handle.0, Some(&wire), Some(&mut written), None)
+            .map_err(|e| format!("Ошибка записи в AmbiService: {e}"))?;
+        let _ = FlushFileBuffers(handle.0);
+    }
+
+    let mut resp_buf: Vec<u8> = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let mut read_bytes = 0u32;
+        let ok = unsafe { ReadFile(handle.0, Some(&mut chunk), Some(&mut read_bytes), None) };
+        if read_bytes > 0 {
+            resp_buf.extend_from_slice(&chunk[..read_bytes as usize]);
+            if resp_buf.contains(&b'\n') || resp_buf.len() >= MAX_IPC_LINE_BYTES {
+                break;
+            }
+        }
+        if ok.is_err() || read_bytes == 0 {
+            break;
+        }
+    }
+
+    let line = String::from_utf8_lossy(&resp_buf);
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err("Пустой ответ от службы AmbiService".to_string());
+    }
+    serde_json::from_str::<ServiceResponse>(trimmed)
+        .map_err(|e| format!("Некорректный ответ от AmbiService: {e}"))
+}
+
+pub fn is_service_available() -> bool {
+    let pipe_w = to_wide_null(AMBI_SERVICE_PIPE);
+    let wait_ok = unsafe { WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), 20).as_bool() };
+    if !wait_ok {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_FILE_NOT_FOUND {
+            return false;
+        }
+    }
+    matches!(
+        send_service_request(&ServiceRequest::Ping, Duration::from_millis(800)),
+        Ok(resp) if resp.ok
+    )
+}
+
+pub fn service_start_tun(paths: &Paths, state: &AppState) -> Result<ControlInfo, String> {
+    let req = ServiceRequest::Start {
+        data_dir: paths.root.to_string_lossy().into_owned(),
+        mode: AppMode::Tun,
+        stack: state.stack,
+        direct_dns: state.direct_dns.clone(),
+    };
+    let resp = send_service_request(&req, Duration::from_secs(15))?;
+    if !resp.ok {
+        return Err(resp
+            .error
+            .unwrap_or_else(|| "AmbiService вернул ошибку при запуске TUN".to_string()));
+    }
+    resp.control
+        .ok_or_else(|| "AmbiService не вернул ControlInfo после запуска TUN".to_string())
+}
+
+pub fn service_stop_tun(paths: &Paths) -> Result<(), String> {
+    let req = ServiceRequest::Stop {
+        data_dir: Some(paths.root.to_string_lossy().into_owned()),
+    };
+    let resp = send_service_request(&req, Duration::from_secs(10))?;
+    if !resp.ok {
+        return Err(resp
+            .error
+            .unwrap_or_else(|| "AmbiService вернул ошибку при остановке TUN".to_string()));
+    }
+    Ok(())
+}
+
+/// Reads a single JSON line from a blocking reader up to `max_bytes` (exposed for pipe handler & tests).
+pub fn read_ipc_line_bounded<R: Read>(reader: &mut R, max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    while buf.len() < max_bytes {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                buf.push(byte[0]);
+            }
+            Err(e) => return Err(format!("IPC read error: {e}")),
+        }
+    }
+    if buf.is_empty() {
+        return Err("Пустое IPC-сообщение".to_string());
+    }
+    String::from_utf8(buf).map_err(|_| "IPC-сообщение не является корректным UTF-8".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::singbox_gen::random_hex;
+
+    #[test]
+    fn validate_service_data_dir_rejects_unc_traversal_and_missing_state() {
+        assert!(validate_service_data_dir(r"\\server\share\Ambi").is_err());
+        assert!(validate_service_data_dir(r"\\?\C:\Ambi").is_err());
+        assert!(validate_service_data_dir(r"relative\Ambi").is_err());
+        assert!(validate_service_data_dir(r"C:\Users\test\..\Ambi").is_err());
+        assert!(validate_service_data_dir("C:\\Ambi\nBad").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("rfvpn_svc_dir_{}", random_hex(4)));
+        let _ = fs::create_dir_all(&tmp);
+        // Without data\state.json must fail
+        assert!(validate_service_data_dir(&tmp.to_string_lossy()).is_err());
+
+        let data = tmp.join("data");
+        let _ = fs::create_dir_all(&data);
+        fs::write(data.join("state.json"), b"{}").expect("write state.json");
+        let ok = validate_service_data_dir(&tmp.to_string_lossy()).expect("valid data_dir");
+        assert_eq!(ok, tmp);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn service_protocol_json_roundtrip() {
+        let req = ServiceRequest::Start {
+            data_dir: r"C:\Users\Test\AppData\Local\Ambi".into(),
+            mode: AppMode::Tun,
+            stack: TunStack::Mixed,
+            direct_dns: "77.88.8.8".into(),
+        };
+        let raw = serde_json::to_string(&req).unwrap();
+        let parsed: ServiceRequest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, req);
+
+        let resp = ServiceResponse {
+            ok: true,
+            version: Some("1.0.0".into()),
+            running: true,
+            control: None,
+            error: None,
+        };
+        let resp_raw = serde_json::to_string(&resp).unwrap();
+        let resp_parsed: ServiceResponse = serde_json::from_str(&resp_raw).unwrap();
+        assert!(resp_parsed.ok);
+        assert!(resp_parsed.running);
+        assert_eq!(resp_parsed.version.as_deref(), Some("1.0.0"));
+    }
+}

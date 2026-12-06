@@ -1,0 +1,1069 @@
+use crate::models::{AppState, ControlInfo, Node, NodeRole, NodeScanMetrics, ScanSnapshot};
+use crate::runner::{read_active_control, start_scan_runner_from_state, stop_active, Paths};
+use crate::store::{load_scan_cache, resolve_nodes_from_state, save_scan_cache};
+use futures_util::StreamExt;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, Semaphore};
+
+const PROBE_BYTES_TARGET: usize = 131_072; // 128 KB anti-TSPU probe
+const PHASE2_BYTES_TARGET: usize = 8_388_608; // 8 MB speed ramp
+const PHASE2_WARMUP_MS: u64 = 800; // discard TCP slow-start window
+const PHASE2_WINDOW_MS: u64 = 3_500; // cap per-node speed window to 3.5s
+const PHASE1_CONCURRENCY: usize = 4;
+const PHASE2_TOP_N: usize = 5;
+
+#[derive(Debug, Clone)]
+enum ScanJobKind {
+    PrimaryFull,
+    PrimaryPhase1Only,
+    ReservePhase1Only,
+    SingleSpeed { node_tag: String },
+}
+
+#[derive(Clone)]
+pub struct ScannerManager {
+    snapshot: Arc<Mutex<ScanSnapshot>>,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+}
+
+impl ScannerManager {
+    pub fn new() -> Self {
+        Self {
+            snapshot: Arc::new(Mutex::new(ScanSnapshot {
+                running: false,
+                phase: "idle".to_string(),
+                message: "Готов к проверке".to_string(),
+                completed: 0,
+                total: 0,
+                results: HashMap::new(),
+            })),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn load_cached_results(&self, paths: &Paths, state: &AppState) {
+        let cached = load_scan_cache(paths);
+        if cached.is_empty() {
+            return;
+        }
+        let Ok((nodes, _)) = resolve_nodes_from_state(paths, state) else {
+            return;
+        };
+        let mut s = self.snapshot.lock().unwrap();
+        if s.running {
+            return;
+        }
+        for n in nodes {
+            if let Some(m) = cached.get(&n.key) {
+                let mut entry = m.clone();
+                entry.tag = n.tag.clone();
+                entry.name = if n.display_name.is_empty() {
+                    n.name.clone()
+                } else {
+                    n.display_name.clone()
+                };
+                s.results.insert(n.tag.clone(), entry);
+            }
+        }
+    }
+
+    pub fn get_snapshot(&self) -> ScanSnapshot {
+        self.snapshot.lock().unwrap().clone()
+    }
+
+    pub fn request_stop(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
+        let mut s = self.snapshot.lock().unwrap();
+        if s.running {
+            s.message = "Остановка сканирования...".to_string();
+        }
+    }
+
+    pub fn start_scan(
+        &self,
+        handle: &tokio::runtime::Handle,
+        paths: Paths,
+        state: AppState,
+    ) -> Result<(), String> {
+        self.start_job(handle, paths, state, ScanJobKind::PrimaryFull)
+    }
+
+    pub fn start_ping_scan(
+        &self,
+        handle: &tokio::runtime::Handle,
+        paths: Paths,
+        state: AppState,
+    ) -> Result<(), String> {
+        self.start_job(handle, paths, state, ScanJobKind::PrimaryPhase1Only)
+    }
+
+    pub fn start_reserve_scan(
+        &self,
+        handle: &tokio::runtime::Handle,
+        paths: Paths,
+        state: AppState,
+    ) -> Result<(), String> {
+        self.start_job(handle, paths, state, ScanJobKind::ReservePhase1Only)
+    }
+
+    pub fn start_single_speed_test(
+        &self,
+        handle: &tokio::runtime::Handle,
+        paths: Paths,
+        state: AppState,
+        node_tag: String,
+    ) -> Result<(), String> {
+        self.start_job(handle, paths, state, ScanJobKind::SingleSpeed { node_tag })
+    }
+
+    fn start_job(
+        &self,
+        handle: &tokio::runtime::Handle,
+        paths: Paths,
+        state: AppState,
+        kind: ScanJobKind,
+    ) -> Result<(), String> {
+        {
+            let mut s = self.snapshot.lock().unwrap();
+            if s.running {
+                return Err("Сканирование уже запущено".to_string());
+            }
+            s.running = true;
+            s.phase = "preparing".to_string();
+            s.message = "Подготовка тестового прокси...".to_string();
+            s.completed = 0;
+            s.total = 0;
+        }
+
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        let mgr = self.clone();
+
+        handle.spawn(async move {
+            let res = mgr.run_scan_inner(&paths, &state, kind).await;
+            let results_snapshot = {
+                let mut s = mgr.snapshot.lock().unwrap();
+                s.running = false;
+                match res {
+                    Ok(cancelled) => {
+                        if cancelled {
+                            s.phase = "stopped".to_string();
+                            s.message = "Сканирование остановлено пользователем".to_string();
+                        } else {
+                            s.phase = "done".to_string();
+                            s.message = "Проверка завершена".to_string();
+                        }
+                    }
+                    Err(e) => {
+                        s.phase = "error".to_string();
+                        s.message = format!("Ошибка сканера: {e}");
+                    }
+                }
+                s.results.clone()
+            };
+
+            let mut cache = load_scan_cache(&paths);
+            for m in results_snapshot.values() {
+                if !m.key.is_empty() && m.anti_tspu_ok.is_some() {
+                    cache.insert(m.key.clone(), m.clone());
+                }
+            }
+            save_scan_cache(&paths, &cache);
+        });
+
+        Ok(())
+    }
+
+    async fn run_scan_inner(
+        &self,
+        paths: &Paths,
+        state: &AppState,
+        kind: ScanJobKind,
+    ) -> Result<bool, String> {
+        let (nodes, _) = resolve_nodes_from_state(paths, state)?;
+        if nodes.is_empty() {
+            return Err("Нет узлов для проверки".to_string());
+        }
+
+        let target_nodes = select_nodes_for_job(&nodes, &kind)?;
+        if target_nodes.is_empty() {
+            return Err(match kind {
+                ScanJobKind::PrimaryFull | ScanJobKind::PrimaryPhase1Only => {
+                    "Нет основных (безлимитных) узлов для общего сканирования — используйте проверку резерва вручную."
+                        .to_string()
+                }
+                ScanJobKind::ReservePhase1Only => {
+                    "Нет узлов из резервных подписок для проверки.".to_string()
+                }
+                ScanJobKind::SingleSpeed { .. } => "Узел для теста скорости не найден.".to_string(),
+            });
+        }
+
+        let mut temp_pid: Option<u32> = None;
+        let ctrl: ControlInfo = if let Some(active) = read_active_control(paths) {
+            active
+        } else {
+            let p_clone = paths.clone();
+            let s_clone = state.clone();
+            let c = tokio::task::spawn_blocking(move || {
+                start_scan_runner_from_state(&p_clone, &s_clone)
+            })
+            .await
+            .map_err(|e| format!("Ошибка задачи запуска тестового ядра: {e}"))??;
+            temp_pid = Some(c.pid);
+            c
+        };
+
+        let result = if self.cancel_flag.load(Ordering::SeqCst) {
+            Ok(true)
+        } else {
+            if temp_pid.is_some() {
+                // Give freshly spawned sing-box / xray listeners 800ms to settle before firing probes
+                let notified = self.cancel_notify.notified();
+                tokio::pin!(notified);
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+                }
+            }
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                Ok(true)
+            } else {
+                self.execute_phases(&nodes, &target_nodes, &ctrl, &kind).await
+            }
+        };
+
+        if let Some(pid) = temp_pid {
+            // Only stop if no other start/restart replaced the temporary runner while scanning
+            if read_active_control(paths).map(|cur| cur.pid) == Some(pid) {
+                let p_clone = paths.clone();
+                let _ = tokio::task::spawn_blocking(move || stop_active(&p_clone)).await;
+            }
+        }
+
+        result
+    }
+
+    async fn execute_phases(
+        &self,
+        all_nodes: &[Node],
+        target_nodes: &[Node],
+        ctrl: &ControlInfo,
+        kind: &ScanJobKind,
+    ) -> Result<bool, String> {
+        let active_set: HashSet<&str> = ctrl.active_node_tags.iter().map(|s| s.as_str()).collect();
+        let enforce_active = !active_set.is_empty();
+        let mut scannable_nodes: Vec<Node> = Vec::with_capacity(target_nodes.len());
+
+        {
+            let mut s = self.snapshot.lock().unwrap();
+            s.phase = "phase1".to_string();
+            s.total = target_nodes.len();
+            s.completed = 0;
+
+            if matches!(kind, ScanJobKind::PrimaryFull) {
+                for n in all_nodes.iter().filter(|n| n.is_reserve) {
+                    s.results.entry(n.tag.clone()).or_insert_with(|| NodeScanMetrics {
+                        tag: n.tag.clone(),
+                        key: n.key.clone(),
+                        name: n.display_name.clone(),
+                        status_text: "Резерв (пропущено при общем скане)".to_string(),
+                        ttfb_ms: None,
+                        probe_bytes: 0,
+                        anti_tspu_ok: None,
+                        exit_ip: None,
+                        country: None,
+                        gemini_status: None,
+                        openai_status: None,
+                        phase2_mbps: None,
+                    });
+                }
+            }
+
+            for n in target_nodes {
+                let is_applied = !enforce_active || active_set.contains(n.tag.as_str());
+                let prev_metrics = s.results.get(&n.tag).cloned();
+                let status_text = if is_applied {
+                    scannable_nodes.push(n.clone());
+                    "В очереди...".to_string()
+                } else {
+                    s.completed += 1;
+                    "Требуется перезапуск VPN (новый узел)".to_string()
+                };
+                s.results.insert(
+                    n.tag.clone(),
+                    NodeScanMetrics {
+                        tag: n.tag.clone(),
+                        key: n.key.clone(),
+                        name: n.display_name.clone(),
+                        status_text,
+                        ttfb_ms: prev_metrics.as_ref().and_then(|m| m.ttfb_ms),
+                        probe_bytes: 0,
+                        anti_tspu_ok: prev_metrics.as_ref().and_then(|m| m.anti_tspu_ok),
+                        exit_ip: prev_metrics.as_ref().and_then(|m| m.exit_ip.clone()),
+                        country: prev_metrics.as_ref().and_then(|m| m.country.clone()),
+                        gemini_status: prev_metrics.as_ref().and_then(|m| m.gemini_status.clone()),
+                        openai_status: prev_metrics.as_ref().and_then(|m| m.openai_status.clone()),
+                        phase2_mbps: prev_metrics.as_ref().and_then(|m| m.phase2_mbps),
+                    },
+                );
+            }
+            s.message = match kind {
+                ScanJobKind::PrimaryFull => format!(
+                    "Проверка серверов ({})...",
+                    scannable_nodes.len()
+                ),
+                ScanJobKind::PrimaryPhase1Only => format!(
+                    "Проверка пинга и ИИ ({})...",
+                    scannable_nodes.len()
+                ),
+                ScanJobKind::ReservePhase1Only => format!(
+                    "Проверка резерва ({})...",
+                    scannable_nodes.len()
+                ),
+                ScanJobKind::SingleSpeed { .. } => {
+                    let title = target_nodes
+                        .first()
+                        .map(|n| n.display_name.as_str())
+                        .unwrap_or("узла");
+                    format!("Замер скорости: {title}...")
+                }
+            };
+        }
+
+        // Skip Phase 1 in single-speed mode only if we run fresh Phase 1+2 cleanly
+        let sem = Arc::new(Semaphore::new(PHASE1_CONCURRENCY));
+        let mut handles = Vec::with_capacity(scannable_nodes.len());
+
+        for node in scannable_nodes.iter().cloned() {
+            let sem_c = Arc::clone(&sem);
+            let snap = Arc::clone(&self.snapshot);
+            let cancel = Arc::clone(&self.cancel_flag);
+            let port = ctrl.test_socks_port;
+            let pass = ctrl.test_socks_password.clone();
+
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                {
+                    let mut st = snap.lock().unwrap();
+                    if let Some(m) = st.results.get_mut(&node.tag) {
+                        m.status_text = "Фаза 1: проверка...".to_string();
+                    }
+                }
+                let mut metrics = run_phase1_node(&node, port, &pass, &cancel).await;
+                let mut st = snap.lock().unwrap();
+                if let Some(prev) = st.results.get(&node.tag) {
+                    metrics.phase2_mbps = prev.phase2_mbps;
+                }
+                st.results.insert(node.tag.clone(), metrics);
+                st.completed += 1;
+            }));
+        }
+
+        let abort_handles: Vec<tokio::task::AbortHandle> =
+            handles.iter().map(|h| h.abort_handle()).collect();
+        let notified = self.cancel_notify.notified();
+        tokio::pin!(notified);
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            for ah in abort_handles {
+                ah.abort();
+            }
+            return Ok(true);
+        }
+
+        let join_all_fut = async {
+            for h in handles {
+                let _ = h.await;
+            }
+        };
+        tokio::select! {
+            _ = &mut notified => {
+                for ah in abort_handles {
+                    ah.abort();
+                }
+                return Ok(true);
+            }
+            _ = join_all_fut => {}
+        }
+
+        if self.cancel_flag.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+
+        // Never run 8 MB Phase 2 on ping-only or reserve-only scans!
+        if matches!(
+            kind,
+            ScanJobKind::ReservePhase1Only | ScanJobKind::PrimaryPhase1Only
+        ) {
+            return Ok(false);
+        }
+
+        let top_nodes: Vec<Node> = {
+            let st = self.snapshot.lock().unwrap();
+            let mut candidates: Vec<(&Node, u64)> = scannable_nodes
+                .iter()
+                .filter_map(|n| {
+                    if matches!(kind, ScanJobKind::PrimaryFull) && n.is_reserve {
+                        return None;
+                    }
+                    let m = st.results.get(&n.tag)?;
+                    if m.anti_tspu_ok == Some(true) {
+                        Some((n, m.ttfb_ms.unwrap_or(9999)))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            candidates.sort_by_key(|(_, t)| *t);
+            let limit = if matches!(kind, ScanJobKind::SingleSpeed { .. }) {
+                1
+            } else {
+                PHASE2_TOP_N
+            };
+            candidates
+                .into_iter()
+                .take(limit)
+                .map(|(n, _)| n.clone())
+                .collect()
+        };
+
+        if top_nodes.is_empty() {
+            return Ok(false);
+        }
+
+        {
+            let mut st = self.snapshot.lock().unwrap();
+            st.phase = "phase2".to_string();
+            st.completed = 0;
+            st.total = top_nodes.len();
+            st.message = format!(
+                "Замер скорости (топ-{})...",
+                top_nodes.len()
+            );
+        }
+
+        for node in &top_nodes {
+            let notified = self.cancel_notify.notified();
+            tokio::pin!(notified);
+            if self.cancel_flag.load(Ordering::SeqCst) {
+                return Ok(true);
+            }
+            {
+                let mut st = self.snapshot.lock().unwrap();
+                let label = if node.display_name.is_empty() {
+                    node.tag.as_str()
+                } else {
+                    node.display_name.as_str()
+                };
+                st.message = format!("Замер скорости: {label}...");
+                if let Some(m) = st.results.get_mut(&node.tag) {
+                    m.status_text = "Фаза 2: замер скорости...".to_string();
+                }
+            }
+
+            let speed_res = tokio::select! {
+                _ = &mut notified => return Ok(true),
+                res = run_phase2_node(
+                    node,
+                    ctrl.test_socks_port,
+                    &ctrl.test_socks_password,
+                    &self.cancel_flag,
+                ) => res,
+            };
+
+            let mut st = self.snapshot.lock().unwrap();
+            if let Some(m) = st.results.get_mut(&node.tag) {
+                match speed_res {
+                    Ok(mbps) => {
+                        m.phase2_mbps = Some(mbps);
+                        m.status_text = format!("ОК ({mbps:.1} Мбит/с)");
+                    }
+                    Err(e) => {
+                        m.status_text = format!("Фаза 1 ОК, Фаза 2: {e}");
+                    }
+                }
+            }
+            st.completed += 1;
+        }
+
+        Ok(self.cancel_flag.load(Ordering::Relaxed))
+    }
+}
+
+impl Default for ScannerManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn select_nodes_for_job(nodes: &[Node], kind: &ScanJobKind) -> Result<Vec<Node>, String> {
+    let selected: Vec<Node> = match kind {
+        ScanJobKind::PrimaryFull | ScanJobKind::PrimaryPhase1Only => nodes
+            .iter()
+            .filter(|n| n.role != NodeRole::Direct && !n.is_reserve)
+            .cloned()
+            .collect(),
+        ScanJobKind::ReservePhase1Only => nodes
+            .iter()
+            .filter(|n| n.role != NodeRole::Direct && n.is_reserve)
+            .cloned()
+            .collect(),
+        ScanJobKind::SingleSpeed { node_tag } => nodes
+            .iter()
+            .filter(|n| n.tag == *node_tag && n.role != NodeRole::Direct)
+            .cloned()
+            .collect(),
+    };
+    Ok(selected)
+}
+
+fn build_socks_client(tag: &str, password: &str, socks_port: u16, timeout_secs: u64) -> Result<reqwest::Client, String> {
+    build_socks_client_custom(tag, password, socks_port, timeout_secs, true)
+}
+
+fn build_socks_client_custom(
+    tag: &str,
+    password: &str,
+    socks_port: u16,
+    timeout_secs: u64,
+    follow_redirects: bool,
+) -> Result<reqwest::Client, String> {
+    let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{socks_port}"))
+        .map_err(|e| format!("proxy cfg err: {e}"))?
+        .basic_auth(tag, password);
+
+    let mut builder = reqwest::Client::builder()
+        .proxy(proxy)
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    builder
+        .build()
+        .map_err(|e| format!("client build err: {e}"))
+}
+
+async fn run_phase1_node(
+    node: &Node,
+    socks_port: u16,
+    password: &str,
+    cancel: &AtomicBool,
+) -> NodeScanMetrics {
+    let mut out = NodeScanMetrics {
+        tag: node.tag.clone(),
+        key: node.key.clone(),
+        name: if node.display_name.is_empty() {
+            node.name.clone()
+        } else {
+            node.display_name.clone()
+        },
+        status_text: String::new(),
+        ttfb_ms: None,
+        probe_bytes: 0,
+        anti_tspu_ok: None,
+        exit_ip: None,
+        country: None,
+        gemini_status: None,
+        openai_status: None,
+        phase2_mbps: None,
+    };
+
+    let client = match build_socks_client(&node.tag, password, socks_port, 12) {
+        Ok(c) => c,
+        Err(e) => {
+            out.status_text = e;
+            out.anti_tspu_ok = Some(false);
+            return out;
+        }
+    };
+
+    // 1. Anti-TSPU 128 KB stream probe (detects 16-64 KB DPI hangs!)
+    let (probe_ok, ttfb, got_bytes, probe_msg) = probe_128kb(&client, cancel).await;
+    out.ttfb_ms = ttfb;
+    out.probe_bytes = got_bytes;
+    out.anti_tspu_ok = Some(probe_ok);
+    out.status_text = probe_msg;
+
+    if !probe_ok || cancel.load(Ordering::Relaxed) {
+        return out;
+    }
+
+    // 2. Exit IP + Country + Gemini + OpenAI concurrently for alive nodes
+    let trace_fut = fetch_trace(&client);
+    let gemini_fut = check_gemini(&node.tag, password, socks_port);
+    let openai_fut = check_openai(&client);
+
+    let (trace_res, gem_res, oai_res) = tokio::join!(trace_fut, gemini_fut, openai_fut);
+    if let Some((ip, loc)) = trace_res {
+        out.exit_ip = Some(ip);
+        out.country = Some(loc);
+    }
+    out.gemini_status = Some(gem_res);
+    out.openai_status = Some(oai_res);
+    out
+}
+
+async fn probe_128kb(
+    client: &reqwest::Client,
+    cancel: &AtomicBool,
+) -> (bool, Option<u64>, usize, String) {
+    let targets = [
+        (format!("https://speed.cloudflare.com/__down?bytes={PROBE_BYTES_TARGET}"), false),
+        ("https://proof.ovh.net/files/1Mb.dat".to_string(), true),
+    ];
+
+    for (url, use_range) in &targets {
+        for attempt in 0..2 {
+            if cancel.load(Ordering::Relaxed) {
+                return (false, None, 0, "Отменено".to_string());
+            }
+            let start = Instant::now();
+            let mut req = client.get(url);
+            if *use_range {
+                req = req.header("Range", format!("bytes=0-{}", PROBE_BYTES_TARGET - 1));
+            }
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(_) => {
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    break;
+                }
+            };
+            let ttfb = start.elapsed().as_millis() as u64;
+            if !resp.status().is_success() {
+                break;
+            }
+
+            let mut received = 0usize;
+            let mut stream = resp.bytes_stream();
+            while let Some(item) = stream.next().await {
+                if cancel.load(Ordering::Relaxed) {
+                    return (false, Some(ttfb), received, "Отменено".to_string());
+                }
+                match item {
+                    Ok(chunk) => {
+                        received += chunk.len();
+                        if received >= PROBE_BYTES_TARGET {
+                            return (true, Some(ttfb), received, "Фаза 1 ОК (128 КБ)".to_string());
+                        }
+                    }
+                    Err(_) => {
+                        let kb = received / 1024;
+                        return (
+                            false,
+                            Some(ttfb),
+                            received,
+                            format!("Обрыв ТСПУ на {kb} КБ"),
+                        );
+                    }
+                }
+            }
+
+            if received >= PROBE_BYTES_TARGET {
+                return (true, Some(ttfb), received, "Фаза 1 ОК (128 КБ)".to_string());
+            } else if received > 0 {
+                let kb = received / 1024;
+                return (
+                    false,
+                    Some(ttfb),
+                    received,
+                    format!("Неполный поток ({kb} КБ)"),
+                );
+            }
+            break;
+        }
+    }
+
+    (false, None, 0, "Нет ответа / таймаут".to_string())
+}
+
+async fn fetch_trace(client: &reqwest::Client) -> Option<(String, String)> {
+    let resp = client
+        .get("https://www.cloudflare.com/cdn-cgi/trace")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    let text = resp.text().await.ok()?;
+    let mut ip = None;
+    let mut loc = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("ip=") {
+            ip = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("loc=") {
+            loc = Some(v.trim().to_string());
+        }
+    }
+    Some((ip.unwrap_or_default(), loc.unwrap_or_default()))
+}
+
+fn has_gemini_geoblock_text(body: &str) -> bool {
+    let low = body.to_lowercase();
+    low.contains("user location is not supported")
+        || low.contains("location is not supported")
+        || low.contains("not available in your country")
+        || low.contains("not supported in your country")
+        || low.contains("isn't currently supported")
+        || low.contains("isn’t currently supported")
+        || low.contains("gemini isn't available")
+        || low.contains("currently unavailable")
+        || low.contains("пока не поддерживается")
+}
+
+fn extract_google_region_code(body: &str) -> Option<String> {
+    for pattern in [",2,1,200,\"", ",2,1,200,\\\""] {
+        let mut search = body;
+        let close_quote = if pattern.ends_with("\\\"") { "\\\"" } else { "\"" };
+        while let Some(pos) = search.find(pattern) {
+            let after = &search[pos + pattern.len()..];
+            if let Some(end) = after.find(close_quote) {
+                let candidate = &after[..end];
+                if candidate.len() == 3 && candidate.chars().all(|c| c.is_ascii_alphabetic()) {
+                    return Some(candidate.to_ascii_uppercase());
+                }
+            }
+            search = &search[pos + pattern.len()..];
+        }
+    }
+    None
+}
+
+fn with_region(label: &str, region: Option<&str>) -> String {
+    match region {
+        Some(r) if !r.is_empty() => format!("{label} ({r})"),
+        _ => label.to_string(),
+    }
+}
+
+const GEMINI_BLOCKED_REGIONS: &[&str] = &["RUS", "BLR", "CHN", "HKG", "IRN", "PRK", "SYR", "CUB"];
+
+fn parse_gemini_page_response(status: u16, final_url: &str, body: &str) -> String {
+    let url_low = final_url.to_lowercase();
+    let region = extract_google_region_code(body);
+
+    if url_low.contains("sorry.google.") || status == 429 {
+        return "Капча (HTTP 429)".to_string();
+    }
+    if url_low.contains("/faq") || url_low.contains("support.google.com") || url_low.contains("unsupported") {
+        return with_region("Геоблок", region.as_deref());
+    }
+
+    let has_blocked_text = body.contains("45631641,null,false") || has_gemini_geoblock_text(body);
+    let is_blocked_region = region
+        .as_deref()
+        .map(|r| GEMINI_BLOCKED_REGIONS.contains(&r))
+        .unwrap_or(false);
+
+    if has_blocked_text || is_blocked_region {
+        return with_region("Геоблок", region.as_deref());
+    }
+    if url_low.contains("consent.google.") {
+        return with_region("Consent", region.as_deref());
+    }
+    if status == 200 {
+        if let Some(ref reg) = region {
+            return format!("ОК ({reg})");
+        }
+        if url_low.contains("accounts.google.com") {
+            return "Требует вход".to_string();
+        }
+        return "Нет доступа".to_string();
+    }
+    format!("HTTP {status}")
+}
+
+async fn check_gemini(tag: &str, password: &str, socks_port: u16) -> String {
+    let proxy = match reqwest::Proxy::all(format!("socks5h://127.0.0.1:{socks_port}")) {
+        Ok(p) => p.basic_auth(tag, password),
+        Err(_) => return "Ошибка клиента".to_string(),
+    };
+
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    default_headers.insert(
+        reqwest::header::COOKIE,
+        reqwest::header::HeaderValue::from_static("SOCS=CAI"),
+    );
+    default_headers.insert(
+        reqwest::header::ACCEPT_LANGUAGE,
+        reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
+    );
+
+    let google_redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.stop();
+        }
+        let host = attempt.url().host_str().unwrap_or("").to_ascii_lowercase();
+        if host == "google.com" || host.ends_with(".google.com") {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+
+    let client = match reqwest::Client::builder()
+        .proxy(proxy)
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(10))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .default_headers(default_headers)
+        .redirect(google_redirect_policy)
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return "Ошибка клиента".to_string(),
+    };
+
+    let resp = match client.get("https://gemini.google.com/").send().await {
+        Ok(r) => r,
+        Err(_) => return "Таймаут".to_string(),
+    };
+
+    let status = resp.status().as_u16();
+    let final_url = resp.url().as_str().to_string();
+    let body = resp.text().await.unwrap_or_default();
+    parse_gemini_page_response(status, &final_url, &body)
+}
+
+async fn check_openai(client: &reqwest::Client) -> String {
+    let resp = match client
+        .get("https://api.openai.com/v1/models")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return "Таймаут".to_string(),
+    };
+    let status = resp.status().as_u16();
+    let cf_mitigated = resp
+        .headers()
+        .get("cf-mitigated")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    if cf_mitigated.contains("challenge") {
+        return "WAF (CF Challenge)".to_string();
+    }
+    if status == 200 || status == 401 {
+        return "ОК".to_string();
+    }
+    let body = resp.text().await.unwrap_or_default().to_lowercase();
+    if body.contains("just a moment") || body.contains("cf_chl") {
+        return "WAF (CF Challenge)".to_string();
+    }
+    if body.contains("unsupported_country") || body.contains("not available in your country") {
+        return "Геоблок".to_string();
+    }
+    format!("HTTP {status}")
+}
+
+async fn run_phase2_node(
+    node: &Node,
+    socks_port: u16,
+    password: &str,
+    cancel: &AtomicBool,
+) -> Result<f64, String> {
+    let client = build_socks_client(&node.tag, password, socks_port, 16)?;
+    let targets = [
+        (format!("https://speed.cloudflare.com/__down?bytes={PHASE2_BYTES_TARGET}"), false),
+        ("https://proof.ovh.net/files/10Mb.dat".to_string(), true),
+    ];
+
+    let mut last_err = "Не удалось скачать тестовый файл".to_string();
+    for (url, use_range) in &targets {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Отменено".to_string());
+        }
+        let mut req = client.get(url);
+        if *use_range {
+            req = req.header("Range", format!("bytes=0-{}", PHASE2_BYTES_TARGET - 1));
+        }
+
+        let resp = match req.send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => continue,
+        };
+
+        let start = Instant::now();
+        let warmup_cutoff = Duration::from_millis(PHASE2_WARMUP_MS);
+        let max_window = Duration::from_millis(PHASE2_WINDOW_MS);
+        let mut warmup_mark: Option<Instant> = None;
+        let mut total_bytes = 0usize;
+        let mut steady_bytes = 0usize;
+        let mut stream_broken = false;
+
+        let mut stream = resp.bytes_stream();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Отменено".to_string());
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= max_window {
+                break;
+            }
+            let remaining = max_window - elapsed;
+            let next_item = match tokio::time::timeout(remaining, stream.next()).await {
+                Ok(Some(item)) => item,
+                Ok(None) | Err(_) => break,
+            };
+
+            match next_item {
+                Ok(chunk) => {
+                    let now = Instant::now();
+                    total_bytes += chunk.len();
+                    if now.duration_since(start) >= warmup_cutoff {
+                        if warmup_mark.is_none() {
+                            warmup_mark = Some(now);
+                        } else {
+                            steady_bytes += chunk.len();
+                        }
+                    }
+                    if total_bytes >= PHASE2_BYTES_TARGET {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    stream_broken = true;
+                    break;
+                }
+            }
+        }
+
+        if stream_broken && total_bytes < 256 * 1024 {
+            last_err = "Обрыв при тесте".to_string();
+            continue;
+        }
+
+        let total_elapsed = start.elapsed().as_secs_f64();
+        if total_bytes < 256 * 1024 || total_elapsed <= 0.001 {
+            last_err = "Мало данных".to_string();
+            continue;
+        }
+
+        let mbps = if let Some(wm) = warmup_mark {
+            let steady_elapsed = wm.elapsed().as_secs_f64();
+            if total_elapsed >= 1.25 && steady_bytes >= 256 * 1024 && steady_elapsed >= 0.40 {
+                (steady_bytes as f64 * 8.0) / steady_elapsed / 1_000_000.0
+            } else {
+                (total_bytes as f64 * 8.0) / total_elapsed / 1_000_000.0
+            }
+        } else {
+            (total_bytes as f64 * 8.0) / total_elapsed / 1_000_000.0
+        };
+        return Ok(mbps);
+    }
+
+    Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_detects_ok_with_google_region_code() {
+        let html_no_old_flag = r#"<script>window.WIZ_global_data={"loc":[1,2,1,200,"USA"]};</script>"#;
+        assert_eq!(
+            parse_gemini_page_response(200, "https://gemini.google.com/", html_no_old_flag),
+            "ОК (USA)"
+        );
+        let html_deu = r#"<script>window.WIZ_global_data={"loc":[1,2,1,200,\"FRA\"]};</script>"#;
+        assert_eq!(
+            parse_gemini_page_response(200, "https://gemini.google.com/app", html_deu),
+            "ОК (FRA)"
+        );
+    }
+
+    #[test]
+    fn gemini_detects_ru_node_or_blocked_regions_and_429() {
+        let html_ru = r#"<script>window.WIZ_global_data={"foo":[45631641,null,false],"loc":[1,2,1,200,"RUS"]};</script><body>Not available</body>"#;
+        assert_eq!(
+            parse_gemini_page_response(200, "https://gemini.google.com/", html_ru),
+            "Геоблок (RUS)"
+        );
+
+        let html_de_as_ru = r#"<script>window.WIZ_global_data={"loc":[0,2,1,200,"RUS"]};</script>"#;
+        assert_eq!(
+            parse_gemini_page_response(200, "https://gemini.google.com/", html_de_as_ru),
+            "Геоблок (RUS)"
+        );
+
+        let html_blr = r#"<script>window.WIZ_global_data={"loc":[0,2,1,200,"BLR"]};</script>"#;
+        assert_eq!(
+            parse_gemini_page_response(200, "https://gemini.google.com/", html_blr),
+            "Геоблок (BLR)"
+        );
+
+        assert_eq!(
+            parse_gemini_page_response(429, "https://www.google.com/sorry/index", ""),
+            "Капча (HTTP 429)"
+        );
+        assert_eq!(
+            parse_gemini_page_response(200, "https://gemini.google.com/faq", ""),
+            "Геоблок"
+        );
+    }
+
+    #[test]
+    fn gemini_without_region_and_without_geoblock_returns_no_access() {
+        assert_eq!(
+            parse_gemini_page_response(200, "https://gemini.google.com/", "<html>empty</html>"),
+            "Нет доступа"
+        );
+    }
+
+    #[test]
+    fn primary_scan_skips_reserve_nodes_while_reserve_scan_selects_only_reserve() {
+        let mk = |tag: &str, role: NodeRole, is_reserve: bool| Node {
+            id: tag.into(),
+            key: tag.into(),
+            tag: tag.into(),
+            name: tag.into(),
+            display_name: tag.into(),
+            country_code: "XX".into(),
+            country_name_ru: "Тест".into(),
+            subscription_id: "sub".into(),
+            subscription_name: "sub".into(),
+            is_reserve,
+            server: "example.invalid".into(),
+            port: 443,
+            auto_role: role,
+            role,
+            protocol: "vless".into(),
+            needs_xray_bridge: false,
+            backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
+        };
+
+        let nodes = vec![
+            mk("DE-1", NodeRole::Eu, false),
+            mk("RU-1", NodeRole::Direct, false),
+            mk("WL-Reserve", NodeRole::Bypass, true),
+        ];
+
+        let primary = select_nodes_for_job(&nodes, &ScanJobKind::PrimaryFull).unwrap();
+        assert_eq!(primary.len(), 1);
+        assert_eq!(primary[0].tag, "DE-1");
+
+        let ping_only = select_nodes_for_job(&nodes, &ScanJobKind::PrimaryPhase1Only).unwrap();
+        assert_eq!(ping_only.len(), 1);
+        assert_eq!(ping_only[0].tag, "DE-1");
+
+        let reserve = select_nodes_for_job(&nodes, &ScanJobKind::ReservePhase1Only).unwrap();
+        assert_eq!(reserve.len(), 1);
+        assert_eq!(reserve[0].tag, "WL-Reserve");
+    }
+}

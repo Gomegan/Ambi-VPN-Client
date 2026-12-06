@@ -1,0 +1,1650 @@
+use crate::app_icons::AppIconCache;
+use crate::platform::{
+    is_autostart_enabled, open_file_with_shell, open_folder_in_explorer, set_autostart_enabled,
+    spawn_reset_network_ps1,
+};
+use rf_vpn_core::app_rules::{
+    active_apps_list_mut, build_folder_regex_from_str, compute_app_rules_hash,
+    list_running_processes, normalize_exe_input, preset_entries, upsert_app_rule, AppPresetId,
+    RunningProcessInfo,
+};
+use rf_vpn_core::backup::{
+    apply_backup, build_backup, parse_and_validate_backup, summarize_backup, AmbiBackupV1,
+    BackupImportSummary,
+};
+use rf_vpn_core::clash_api::{
+    apply_selector_plan_via_clash, close_connections_for_domain, get_proxies_state,
+};
+use rf_vpn_core::geo_update::{read_geo_rules_updated_at, update_rf_geo_databases};
+use rf_vpn_core::ipc::send_control_request;
+use rf_vpn_core::models::{
+    AppMode, AppRuleEntry, AppState, ControlInfo, Node, NodePublicView, NodeRole, RoleOverride,
+    RoutePolicy, ScanSnapshot, SubscriptionEntry, SubscriptionPriority, TrafficScenario, TunStack,
+};
+use rf_vpn_core::parser::parse_subscription_text;
+use rf_vpn_core::runner::{
+    detect_core_versions, read_active_control, read_active_vpn_control,
+    start_background_from_state, stop_active, zashboard_url, CoreVersions, Paths,
+};
+use rf_vpn_core::scanner::ScannerManager;
+use rf_vpn_core::service_ipc::is_service_available;
+use rf_vpn_core::singbox_gen::{build_selector_plan, random_hex, SelectorPlan};
+use rf_vpn_core::store::{
+    add_user_rule_domain, build_node_public_views, load_state, read_user_rule_domains,
+    remove_user_rule_domain, reset_user_rule_files_to_defaults, resolve_nodes_from_state,
+    save_state,
+};
+use rf_vpn_core::subscriptions::{
+    apply_fetched_userinfo, clean_host_fallback, fetch_subscription_with_fallback,
+    is_subscription_due_for_auto_update, normalize_ua_profile, resolve_subscription_input,
+    SubscriptionFetchOptions,
+};
+use rf_vpn_core::win_net::{detect_physical_nic, open_url_smart};
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn lock_or_recover<'a, T>(m: &'a Mutex<T>) -> MutexGuard<'a, T> {
+    match m.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+struct BusyGuard<'a>(&'a AtomicBool);
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DomainRulesView {
+    pub direct: Vec<String>,
+    pub eu: Vec<String>,
+    pub us: Vec<String>,
+    pub block: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubscriptionQuotaView {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+    pub expire_at: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubscriptionPublicView {
+    pub id: String,
+    pub name: String,
+    pub source_type: String,
+    pub has_url: bool,
+    pub node_count: usize,
+    pub updated_at: Option<u64>,
+    pub last_error: Option<String>,
+    pub ua_profile: String,
+    pub custom_ua: String,
+    pub priority: SubscriptionPriority,
+    pub priority_manual: bool,
+    pub userinfo: Option<SubscriptionQuotaView>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedRoutesCache {
+    pub eu_now: Option<String>,
+    pub ai_now: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DiagnosticsLogs {
+    pub runner_log: String,
+    pub singbox_log: String,
+    pub xray_log: String,
+    pub tray_log: String,
+    pub report_text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppSnapshot {
+    pub connected: bool,
+    pub busy: bool,
+    pub status_text: String,
+    pub mode: AppMode,
+    pub active_mode: Option<AppMode>,
+    pub stack: TunStack,
+    pub route_policy: RoutePolicy,
+    pub active_scenario: TrafficScenario,
+    pub selected_main_tag: Option<String>,
+    pub selected_bypass_tag: Option<String>,
+    pub selected_ai_tag: Option<String>,
+    pub resolved_eu_now: Option<String>,
+    pub resolved_ai_now: Option<String>,
+    pub direct_dns: String,
+    pub device_hwid: String,
+    pub minimize_to_tray: bool,
+    pub auto_connect_on_launch: bool,
+    pub auto_update_subscriptions: bool,
+    pub sub_update_interval_hours: u32,
+    pub autostart_enabled: bool,
+    pub is_portable: bool,
+    pub has_uninstaller: bool,
+    pub geo_rules_updated_at: Option<u64>,
+    pub geo_updating: bool,
+    pub singbox_version: String,
+    pub xray_version: String,
+    pub service_available: bool,
+    pub subscriptions: Vec<SubscriptionPublicView>,
+    pub nodes: Vec<NodePublicView>,
+    pub scan: ScanSnapshot,
+    pub variant_a_count: usize,
+    pub variant_b_count: usize,
+    pub app_rules_dirty: bool,
+    pub variant_a_apps: Vec<AppRuleEntry>,
+    pub variant_b_excluded_apps: Vec<AppRuleEntry>,
+    pub domain_rules: DomainRulesView,
+    pub elevated_runner: bool,
+    pub runner_pid: Option<u32>,
+    pub mixed_port: Option<u16>,
+    pub clash_port: Option<u16>,
+    pub has_xray_bridge: bool,
+    pub adapter_summary: String,
+    pub data_root: String,
+    pub last_error: Option<String>,
+    pub up_bps: u64,
+    pub down_bps: u64,
+}
+
+pub struct SharedApp {
+    pub paths: Paths,
+    pub state_lock: Mutex<()>,
+    pub busy: AtomicBool,
+    pub exit_requested: AtomicBool,
+    pub scanner: ScannerManager,
+    pub last_error: Mutex<Option<String>>,
+    pub resolved_routes: Mutex<ResolvedRoutesCache>,
+    pub traffic_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    pub traffic_stats: Mutex<(u64, u64)>,
+    pub app_icons_cache: Mutex<AppIconCache>,
+    pub adapter_summary_cache: Mutex<Option<String>>,
+    pub service_available_cache: Mutex<Option<(Instant, bool)>>,
+    pub core_versions_cache: OnceLock<CoreVersions>,
+    pub auto_sub_updating: AtomicBool,
+    pub geo_updating: AtomicBool,
+}
+
+impl SharedApp {
+    pub fn lock_state(&self) -> MutexGuard<'_, ()> {
+        lock_or_recover(&self.state_lock)
+    }
+
+    pub fn is_service_available_cached(&self) -> bool {
+        let ttl = Duration::from_secs(10);
+        {
+            let guard = lock_or_recover(&self.service_available_cache);
+            if let Some((checked_at, avail)) = *guard {
+                if checked_at.elapsed() < ttl {
+                    return avail;
+                }
+            }
+        }
+        let avail = is_service_available();
+        *lock_or_recover(&self.service_available_cache) = Some((Instant::now(), avail));
+        avail
+    }
+
+    pub fn invalidate_service_cache(&self) {
+        *lock_or_recover(&self.service_available_cache) = None;
+    }
+}
+
+pub fn check_live_control(paths: &Paths) -> Option<ControlInfo> {
+    let ctrl = read_active_vpn_control(paths)?;
+    if send_control_request(&ctrl, "GET", "/health").is_ok() {
+        Some(ctrl)
+    } else {
+        None
+    }
+}
+
+fn build_subscription_views(subs: &[SubscriptionEntry]) -> Vec<SubscriptionPublicView> {
+    subs.iter()
+        .map(|s| SubscriptionPublicView {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            source_type: s.source_type.clone(),
+            has_url: s.url.as_ref().map(|u| !u.trim().is_empty()).unwrap_or(false),
+            node_count: s.node_count,
+            updated_at: s.updated_at,
+            last_error: s.last_error.clone(),
+            ua_profile: s.ua_profile.clone(),
+            custom_ua: s.custom_ua.clone(),
+            priority: s.priority,
+            priority_manual: s.priority_manual,
+            userinfo: s.userinfo.as_ref().map(|q| SubscriptionQuotaView {
+                used_bytes: q.used_bytes(),
+                total_bytes: q.total_bytes,
+                expire_at: q.expire_at,
+            }),
+        })
+        .collect()
+}
+
+pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
+    let st = {
+        let _g = shared.lock_state();
+        load_state(&shared.paths)
+    };
+    let (nodes, _) = resolve_nodes_from_state(&shared.paths, &st)
+        .unwrap_or_else(|_| (Vec::new(), false));
+    let node_views = build_node_public_views(&nodes, &st);
+
+    let ctrl = check_live_control(&shared.paths);
+    let busy = shared.busy.load(Ordering::Relaxed);
+    let autostart_enabled = is_autostart_enabled();
+    let last_error = lock_or_recover(&shared.last_error).clone();
+    let resolved = lock_or_recover(&shared.resolved_routes).clone();
+    let (up_bps, down_bps) = if ctrl.is_some() {
+        *lock_or_recover(&shared.traffic_stats)
+    } else {
+        (0, 0)
+    };
+    let scan = shared.scanner.get_snapshot();
+
+    let status_text = if busy {
+        "Переключение…".to_string()
+    } else if ctrl.is_some() {
+        "Подключено".to_string()
+    } else {
+        "Отключено".to_string()
+    };
+
+    let expected_app_hash = compute_app_rules_hash(&st);
+    let app_rules_dirty = ctrl
+        .as_ref()
+        .map(|c| {
+            c.mode == AppMode::Tun
+                && c.app_rules_hash
+                    .as_deref()
+                    .map(|h| h != expected_app_hash)
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let domain_rules = DomainRulesView {
+        direct: read_user_rule_domains(&shared.paths, "direct").unwrap_or_default(),
+        eu: read_user_rule_domains(&shared.paths, "eu").unwrap_or_default(),
+        us: read_user_rule_domains(&shared.paths, "us").unwrap_or_default(),
+        block: read_user_rule_domains(&shared.paths, "block").unwrap_or_default(),
+    };
+
+    let core_versions = shared
+        .core_versions_cache
+        .get_or_init(|| detect_core_versions(&shared.paths));
+    let geo_rules_updated_at = read_geo_rules_updated_at(&shared.paths);
+    let geo_updating = shared.geo_updating.load(Ordering::Relaxed);
+    let service_available = shared.is_service_available_cached();
+    let has_uninstaller = shared.paths.bin_root.join("Uninstall.exe").is_file();
+
+    AppSnapshot {
+        connected: ctrl.is_some(),
+        busy,
+        status_text,
+        mode: st.mode,
+        active_mode: ctrl.as_ref().map(|c| c.mode),
+        stack: st.stack,
+        route_policy: st.route_policy,
+        active_scenario: st.active_scenario,
+        selected_main_tag: st.selected_main_tag.clone(),
+        selected_bypass_tag: st.selected_bypass_tag.clone(),
+        selected_ai_tag: st.selected_ai_tag.clone(),
+        resolved_eu_now: if ctrl.is_some() { resolved.eu_now } else { None },
+        resolved_ai_now: if ctrl.is_some() { resolved.ai_now } else { None },
+        direct_dns: st.direct_dns.clone(),
+        device_hwid: st.device_hwid.clone(),
+        minimize_to_tray: st.minimize_to_tray,
+        auto_connect_on_launch: st.auto_connect_on_launch,
+        auto_update_subscriptions: st.auto_update_subscriptions,
+        sub_update_interval_hours: st.sub_update_interval_hours.clamp(1, 168),
+        autostart_enabled,
+        is_portable: shared.paths.is_portable(),
+        has_uninstaller,
+        geo_rules_updated_at,
+        geo_updating,
+        singbox_version: core_versions.singbox.clone(),
+        xray_version: core_versions.xray.clone(),
+        service_available,
+        subscriptions: build_subscription_views(&st.subscriptions),
+        nodes: node_views,
+        scan,
+        variant_a_count: st.variant_a_apps.len(),
+        variant_b_count: st.variant_b_excluded_apps.len(),
+        app_rules_dirty,
+        variant_a_apps: st.variant_a_apps,
+        variant_b_excluded_apps: st.variant_b_excluded_apps,
+        domain_rules,
+        elevated_runner: ctrl.as_ref().map(|c| c.elevated).unwrap_or(false),
+        runner_pid: ctrl.as_ref().map(|c| c.pid),
+        mixed_port: ctrl.as_ref().map(|c| c.mixed_port),
+        clash_port: ctrl.as_ref().map(|c| c.clash_port),
+        has_xray_bridge: ctrl.as_ref().map(|c| c.has_xray_bridge).unwrap_or(false),
+        adapter_summary: {
+            let mut guard = lock_or_recover(&shared.adapter_summary_cache);
+            if let Some(ref cached) = *guard {
+                cached.clone()
+            } else {
+                let detected = detect_physical_nic()
+                    .map(|n| format!("{} ({})", n.alias, n.description))
+                    .unwrap_or_else(|_| "Не определён".to_string());
+                *guard = Some(detected.clone());
+                detected
+            }
+        },
+        data_root: shared.paths.root.to_string_lossy().into_owned(),
+        last_error,
+        up_bps,
+        down_bps,
+    }
+}
+
+pub async fn refresh_clash_resolved_routes(shared: &SharedApp, ctrl: &ControlInfo) {
+    let Ok(proxies) = get_proxies_state(ctrl).await else {
+        return;
+    };
+
+    let resolve_chain = |group: &str| -> Option<String> {
+        let mut cur = proxies.get(group)?.now.clone()?;
+        for _ in 0..3 {
+            if let Some(sub) = proxies.get(&cur) {
+                if let Some(ref inner) = sub.now {
+                    cur = inner.clone();
+                    continue;
+                }
+            }
+            break;
+        }
+        Some(cur)
+    };
+
+    let cache = ResolvedRoutesCache {
+        eu_now: resolve_chain("proxy-eu"),
+        ai_now: resolve_chain("proxy-ai"),
+    };
+    *lock_or_recover(&shared.resolved_routes) = cache;
+}
+
+fn compute_plan_for_state(
+    paths: &Paths,
+    state: &AppState,
+) -> Result<(Vec<Node>, SelectorPlan), String> {
+    let (nodes, _) = resolve_nodes_from_state(paths, state)?;
+    let plan = build_selector_plan(&nodes, state)?;
+    Ok((nodes, plan))
+}
+
+fn validate_bypass_plan_available(
+    nodes: &[Node],
+    state: &AppState,
+    plan: &SelectorPlan,
+) -> Result<(), String> {
+    if state.active_scenario != TrafficScenario::Bypass || plan.has_auto_bypass {
+        return Ok(());
+    }
+    let manual_valid = state
+        .selected_bypass_tag
+        .as_deref()
+        .map(|t| nodes.iter().any(|n| n.tag == t && n.role == NodeRole::Bypass))
+        .unwrap_or(false);
+    if manual_valid {
+        return Ok(());
+    }
+    let has_reserve_bypass = nodes
+        .iter()
+        .any(|n| n.role == NodeRole::Bypass && n.is_reserve);
+    if has_reserve_bypass {
+        Err("Нет безлимитных узлов обхода. Лимитный узел обхода выберите вручную на карточке маршрута или в «Серверах».".to_string())
+    } else {
+        Err("В подписках не найдено узлов обхода белых списков (WL/LTE/Мост).".to_string())
+    }
+}
+
+pub async fn connect_vpn(shared: Arc<SharedApp>, mode: Option<AppMode>) -> Result<(), String> {
+    if shared
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Выполняется другая сетевая операция".to_string());
+    }
+    *lock_or_recover(&shared.last_error) = None;
+    shared.scanner.request_stop();
+    shared.invalidate_service_cache();
+
+    let sh_block = Arc::clone(&shared);
+    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _guard = BusyGuard(&sh_block.busy);
+        let (st, target_mode) = {
+            let _g = sh_block.lock_state();
+            let mut s = load_state(&sh_block.paths);
+            let m = mode.unwrap_or(s.mode);
+            s.mode = m;
+            let (nodes, plan) = compute_plan_for_state(&sh_block.paths, &s)?;
+            validate_bypass_plan_available(&nodes, &s, &plan)?;
+            save_state(&sh_block.paths, &s)?;
+            (s, m)
+        };
+        if read_active_control(&sh_block.paths).is_some() {
+            stop_active(&sh_block.paths)?;
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let _ = start_background_from_state(&sh_block.paths, &st, target_mode, true)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока подключения: {e}"))?;
+
+    if let Some(ctrl) = check_live_control(&shared.paths) {
+        refresh_clash_resolved_routes(&shared, &ctrl).await;
+    }
+    res
+}
+
+pub async fn disconnect_vpn(shared: Arc<SharedApp>) -> Result<(), String> {
+    if shared
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Выполняется другая сетевая операция".to_string());
+    }
+    *lock_or_recover(&shared.last_error) = None;
+
+    let sh_block = Arc::clone(&shared);
+    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _guard = BusyGuard(&sh_block.busy);
+        let stop_res = stop_active(&sh_block.paths);
+        *lock_or_recover(&sh_block.resolved_routes) = ResolvedRoutesCache::default();
+        *lock_or_recover(&sh_block.traffic_stats) = (0, 0);
+        if let Some(prev) = lock_or_recover(&sh_block.traffic_cancel).take() {
+            prev.store(true, Ordering::SeqCst);
+        }
+        stop_res
+    })
+    .await
+    .map_err(|e| format!("Ошибка остановки: {e}"))?;
+
+    if let Err(ref e) = res {
+        *lock_or_recover(&shared.last_error) = Some(e.clone());
+    }
+    res
+}
+
+pub async fn validate_and_apply_scenario(
+    shared: Arc<SharedApp>,
+    scenario: TrafficScenario,
+) -> Result<(), String> {
+    *lock_or_recover(&shared.last_error) = None;
+    let Some(ctrl) = check_live_control(&shared.paths) else {
+        let _g = shared.lock_state();
+        let mut s = load_state(&shared.paths);
+        s.active_scenario = scenario;
+        return save_state(&shared.paths, &s);
+    };
+
+    let plan = {
+        let _g = shared.lock_state();
+        let mut s = load_state(&shared.paths);
+        s.active_scenario = scenario;
+        let (nodes, plan) = compute_plan_for_state(&shared.paths, &s)?;
+        validate_bypass_plan_available(&nodes, &s, &plan)?;
+        plan
+    };
+
+    apply_selector_plan_via_clash(&ctrl, &plan).await?;
+    refresh_clash_resolved_routes(&shared, &ctrl).await;
+
+    {
+        let _g = shared.lock_state();
+        let mut s = load_state(&shared.paths);
+        s.active_scenario = scenario;
+        save_state(&shared.paths, &s)?;
+    }
+
+    Ok(())
+}
+
+pub async fn select_main_node_impl(
+    shared: Arc<SharedApp>,
+    target_tag: Option<String>,
+    scenario_override: Option<TrafficScenario>,
+) -> Result<(), String> {
+    *lock_or_recover(&shared.last_error) = None;
+    let ctrl = check_live_control(&shared.paths);
+    if target_tag.is_none() && ctrl.is_none() {
+        let _g = shared.lock_state();
+        let mut s = load_state(&shared.paths);
+        if let Some(sc) = scenario_override {
+            s.active_scenario = sc;
+        }
+        match s.active_scenario {
+            TrafficScenario::Normal => s.selected_main_tag = None,
+            TrafficScenario::Bypass => s.selected_bypass_tag = None,
+        }
+        return save_state(&shared.paths, &s);
+    }
+
+    let plan = {
+        let _g = shared.lock_state();
+        let mut s = load_state(&shared.paths);
+        if let Some(sc) = scenario_override {
+            s.active_scenario = sc;
+        }
+        let (nodes, _) = resolve_nodes_from_state(&shared.paths, &s)?;
+        if let Some(ref tag) = target_tag {
+            if !nodes.iter().any(|n| n.tag == *tag && n.role != NodeRole::Direct) {
+                return Err("Выбранный сервер не найден".to_string());
+            }
+        }
+        match s.active_scenario {
+            TrafficScenario::Normal => s.selected_main_tag = target_tag.clone(),
+            TrafficScenario::Bypass => s.selected_bypass_tag = target_tag.clone(),
+        }
+        let plan = build_selector_plan(&nodes, &s)?;
+        if s.active_scenario == TrafficScenario::Bypass
+            && target_tag.is_none()
+            && !plan.has_auto_bypass
+        {
+            return Err("Нет основных безлимитных узлов для авто-обхода".to_string());
+        }
+        save_state(&shared.paths, &s)?;
+        plan
+    };
+
+    if let Some(ctrl) = ctrl {
+        apply_selector_plan_via_clash(&ctrl, &plan).await?;
+        refresh_clash_resolved_routes(&shared, &ctrl).await;
+    }
+    Ok(())
+}
+
+pub async fn select_ai_node_impl(
+    shared: Arc<SharedApp>,
+    target_tag: Option<String>,
+) -> Result<(), String> {
+    *lock_or_recover(&shared.last_error) = None;
+    let ctrl = check_live_control(&shared.paths);
+    if target_tag.is_none() && ctrl.is_none() {
+        let _g = shared.lock_state();
+        let mut s = load_state(&shared.paths);
+        s.selected_ai_tag = None;
+        return save_state(&shared.paths, &s);
+    }
+
+    let plan = {
+        let _g = shared.lock_state();
+        let mut s = load_state(&shared.paths);
+        let (nodes, _) = resolve_nodes_from_state(&shared.paths, &s)?;
+        if let Some(ref tag) = target_tag {
+            if !nodes.iter().any(|n| n.tag == *tag && n.role != NodeRole::Direct) {
+                return Err("Выбранный сервер для ИИ не найден".to_string());
+            }
+        }
+        s.selected_ai_tag = target_tag;
+        let plan = build_selector_plan(&nodes, &s)?;
+        save_state(&shared.paths, &s)?;
+        plan
+    };
+
+    if let Some(ctrl) = ctrl {
+        apply_selector_plan_via_clash(&ctrl, &plan).await?;
+        refresh_clash_resolved_routes(&shared, &ctrl).await;
+    }
+    Ok(())
+}
+
+pub async fn add_subscription_impl(
+    shared: Arc<SharedApp>,
+    name: String,
+    source_type: String,
+    url_or_raw: String,
+    ua_profile: String,
+    custom_ua: String,
+    force_reserve: Option<bool>,
+) -> Result<(), String> {
+    let clean_name = name.trim().to_string();
+    let clean_input = url_or_raw.trim().to_string();
+    if clean_input.is_empty() {
+        return Err("Укажите ссылку на подписку или вставьте список серверов".to_string());
+    }
+    let mut ua_norm = normalize_ua_profile(&ua_profile);
+    let custom_ua_clean = custom_ua.trim().to_string();
+    let hwid = {
+        let _g = shared.lock_state();
+        load_state(&shared.paths).device_hwid
+    };
+    let active_mixed = check_live_control(&shared.paths).map(|c| c.mixed_port);
+
+    let entry = if source_type == "raw" {
+        let parsed = parse_subscription_text(&clean_input)?;
+        let derived_name = if clean_name.is_empty() {
+            format!("Ручной список ({})", parsed.len())
+        } else {
+            clean_name
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        SubscriptionEntry {
+            id: format!("sub-{}", random_hex(4)),
+            name: derived_name,
+            source_type: "raw".to_string(),
+            url: None,
+            raw_content: clean_input,
+            node_count: parsed.len(),
+            updated_at: Some(now),
+            last_via: "manual".to_string(),
+            last_error: None,
+            ua_profile: ua_norm,
+            custom_ua: custom_ua_clean,
+            priority: if force_reserve == Some(true) {
+                SubscriptionPriority::Reserve
+            } else {
+                SubscriptionPriority::Primary
+            },
+            priority_manual: force_reserve.is_some(),
+            userinfo: None,
+            update_interval_hours: None,
+        }
+    } else {
+        let resolved = resolve_subscription_input(&clean_input)?;
+        if resolved.from_incy_crypt && ua_norm == "happ" {
+            ua_norm = "incy".to_string();
+        }
+        let opts = SubscriptionFetchOptions {
+            ua_profile: &ua_norm,
+            custom_ua: &custom_ua_clean,
+            device_hwid: &hwid,
+        };
+        let fetched =
+            fetch_subscription_with_fallback(&resolved.fetch_url, active_mixed, opts).await?;
+        let derived_name = if !clean_name.is_empty() {
+            clean_name
+        } else {
+            resolved
+                .suggested_name
+                .or(fetched.profile_title)
+                .unwrap_or_else(|| clean_host_fallback(&resolved.fetch_url))
+        };
+        let mut sub = SubscriptionEntry {
+            id: format!("sub-{}", random_hex(4)),
+            name: derived_name,
+            source_type: "url".to_string(),
+            url: Some(resolved.fetch_url),
+            raw_content: fetched.raw_content,
+            node_count: fetched.node_count,
+            updated_at: Some(fetched.updated_at),
+            last_via: fetched.via,
+            last_error: None,
+            ua_profile: ua_norm,
+            custom_ua: custom_ua_clean,
+            priority: if force_reserve == Some(true) {
+                SubscriptionPriority::Reserve
+            } else {
+                SubscriptionPriority::Primary
+            },
+            priority_manual: force_reserve.is_some(),
+            userinfo: None,
+            update_interval_hours: fetched.update_interval_hours,
+        };
+        apply_fetched_userinfo(&mut sub, fetched.userinfo);
+        sub
+    };
+
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.subscriptions.push(entry);
+    save_state(&shared.paths, &s)
+}
+
+pub async fn refresh_subscription_impl(
+    shared: Arc<SharedApp>,
+    sub_id: String,
+) -> Result<(), String> {
+    let (target_url, ua_profile, custom_ua, hwid) = {
+        let _g = shared.lock_state();
+        let s = load_state(&shared.paths);
+        let sub = s
+            .subscriptions
+            .iter()
+            .find(|x| x.id == sub_id)
+            .ok_or_else(|| "Подписка не найдена".to_string())?;
+        let url = sub
+            .url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .ok_or_else(|| "У этой подписки нет URL для обновления".to_string())?;
+        (
+            url,
+            sub.ua_profile.clone(),
+            sub.custom_ua.clone(),
+            s.device_hwid.clone(),
+        )
+    };
+
+    let resolved = resolve_subscription_input(&target_url)?;
+    let effective_ua = if resolved.from_incy_crypt && ua_profile == "happ" {
+        "incy".to_string()
+    } else {
+        ua_profile
+    };
+    let active_mixed = check_live_control(&shared.paths).map(|c| c.mixed_port);
+    let opts = SubscriptionFetchOptions {
+        ua_profile: &effective_ua,
+        custom_ua: &custom_ua,
+        device_hwid: &hwid,
+    };
+    let res = fetch_subscription_with_fallback(&resolved.fetch_url, active_mixed, opts).await;
+
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    let Some(sub) = s.subscriptions.iter_mut().find(|x| x.id == sub_id) else {
+        return Err("Подписка была удалена".to_string());
+    };
+    sub.url = Some(resolved.fetch_url);
+    sub.ua_profile = effective_ua;
+    match res {
+        Ok(fetched) => {
+            if sub.name.trim().is_empty() {
+                if let Some(title) = resolved.suggested_name.or(fetched.profile_title) {
+                    sub.name = title;
+                }
+            }
+            sub.raw_content = fetched.raw_content;
+            sub.node_count = fetched.node_count;
+            sub.updated_at = Some(fetched.updated_at);
+            sub.last_via = fetched.via;
+            sub.last_error = None;
+            if fetched.update_interval_hours.is_some() {
+                sub.update_interval_hours = fetched.update_interval_hours;
+            }
+            apply_fetched_userinfo(sub, fetched.userinfo);
+            save_state(&shared.paths, &s)
+        }
+        Err(err) => {
+            sub.last_error = Some(err.clone());
+            let _ = save_state(&shared.paths, &s);
+            Err(err)
+        }
+    }
+}
+
+pub async fn refresh_all_subscriptions_impl(shared: Arc<SharedApp>) -> Result<(), String> {
+    let ids: Vec<String> = {
+        let _g = shared.lock_state();
+        load_state(&shared.paths)
+            .subscriptions
+            .into_iter()
+            .filter(|s| s.url.as_ref().map(|u| !u.trim().is_empty()).unwrap_or(false))
+            .map(|s| s.id)
+            .collect()
+    };
+    let mut first_err: Option<String> = None;
+    for id in ids {
+        if let Err(e) = refresh_subscription_impl(Arc::clone(&shared), id).await {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        Err(e)
+    } else {
+        Ok(())
+    }
+}
+
+pub async fn update_subscription_settings_impl(
+    shared: Arc<SharedApp>,
+    sub_id: String,
+    name: String,
+    ua_profile: String,
+    custom_ua: String,
+    new_url_or_raw: Option<String>,
+    force_reserve: Option<bool>,
+) -> Result<(), String> {
+    let should_refresh = {
+        let _g = shared.lock_state();
+        let mut s = load_state(&shared.paths);
+        let sub = s
+            .subscriptions
+            .iter_mut()
+            .find(|x| x.id == sub_id)
+            .ok_or_else(|| "Подписка не найдена".to_string())?;
+        let trimmed_name = name.trim();
+        if !trimmed_name.is_empty() {
+            sub.name = trimmed_name.to_string();
+        }
+        let new_ua_norm = normalize_ua_profile(&ua_profile);
+        let new_custom_ua = custom_ua.trim().to_string();
+        let ua_changed = sub.ua_profile != new_ua_norm || sub.custom_ua != new_custom_ua;
+        sub.ua_profile = new_ua_norm;
+        sub.custom_ua = new_custom_ua;
+        if let Some(res) = force_reserve {
+            sub.priority = if res {
+                SubscriptionPriority::Reserve
+            } else {
+                SubscriptionPriority::Primary
+            };
+            sub.priority_manual = true;
+        } else {
+            sub.priority_manual = false;
+        }
+
+        let mut need_remote_fetch = false;
+        if let Some(u) = new_url_or_raw {
+            let t = u.trim();
+            if !t.is_empty() {
+                if sub.source_type == "raw" {
+                    let parsed = parse_subscription_text(t)?;
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    sub.raw_content = t.to_string();
+                    sub.node_count = parsed.len();
+                    sub.updated_at = Some(now);
+                    sub.last_via = "manual".to_string();
+                    sub.last_error = None;
+                } else {
+                    let resolved = resolve_subscription_input(t)?;
+                    if resolved.from_incy_crypt && sub.ua_profile == "happ" {
+                        sub.ua_profile = "incy".to_string();
+                    }
+                    let url_changed = sub.url.as_deref() != Some(resolved.fetch_url.as_str());
+                    sub.source_type = "url".to_string();
+                    sub.url = Some(resolved.fetch_url);
+                    if trimmed_name.is_empty() {
+                        if let Some(suggested) = resolved.suggested_name {
+                            sub.name = suggested;
+                        }
+                    }
+                    if url_changed {
+                        sub.priority_manual = force_reserve.is_some();
+                        sub.userinfo = None;
+                    }
+                    need_remote_fetch = true;
+                }
+            }
+        } else if sub.source_type == "url" && ua_changed && sub.url.is_some() {
+            need_remote_fetch = true;
+        }
+
+        save_state(&shared.paths, &s)?;
+        need_remote_fetch
+    };
+
+    if should_refresh {
+        refresh_subscription_impl(shared, sub_id).await?;
+    }
+    Ok(())
+}
+
+pub fn delete_subscription_impl(shared: &SharedApp, sub_id: &str) -> Result<(), String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.subscriptions.retain(|x| x.id != sub_id);
+    save_state(&shared.paths, &s)
+}
+
+pub fn set_node_role_impl(
+    shared: &SharedApp,
+    node_key: String,
+    role: RoleOverride,
+) -> Result<(), String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    if role == RoleOverride::Auto {
+        s.role_overrides.remove(&node_key);
+    } else {
+        s.role_overrides.insert(node_key, role);
+    }
+    save_state(&shared.paths, &s)
+}
+
+fn mutate_active_apps_list<T>(
+    shared: &SharedApp,
+    f: impl FnOnce(&mut Vec<AppRuleEntry>) -> Result<T, String>,
+) -> Result<T, String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    let out = {
+        let list = active_apps_list_mut(&mut s);
+        f(list)?
+    };
+    save_state(&shared.paths, &s)?;
+    Ok(out)
+}
+
+pub fn add_app_rule_exe_impl(
+    shared: &SharedApp,
+    exe_path_or_name: &str,
+    custom_label: Option<&str>,
+) -> Result<(), String> {
+    let (label, exe_name) = normalize_exe_input(exe_path_or_name, custom_label)?;
+    mutate_active_apps_list(shared, |list| {
+        upsert_app_rule(
+            list,
+            label,
+            rf_vpn_core::models::AppMatchKind::ProcessName,
+            exe_name,
+        );
+        Ok(())
+    })
+}
+
+pub fn add_app_rule_folder_impl(shared: &SharedApp, folder_path: &str) -> Result<(), String> {
+    let clean = folder_path.trim().trim_matches('"');
+    if !Path::new(clean).is_dir() {
+        return Err("Выбранный путь не является папкой".to_string());
+    }
+    let (label, regex) = build_folder_regex_from_str(clean)?;
+    mutate_active_apps_list(shared, |list| {
+        upsert_app_rule(
+            list,
+            label,
+            rf_vpn_core::models::AppMatchKind::ProcessPathRegex,
+            regex,
+        );
+        Ok(())
+    })
+}
+
+pub fn apply_app_preset_impl(shared: &SharedApp, preset: AppPresetId) -> Result<usize, String> {
+    let entries = preset_entries(preset);
+    mutate_active_apps_list(shared, |list| {
+        let mut changed = 0usize;
+        for (label, kind, pattern) in entries {
+            if upsert_app_rule(list, label, kind, pattern) {
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    })
+}
+
+pub fn toggle_app_rule_impl(
+    shared: &SharedApp,
+    rule_id: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    mutate_active_apps_list(shared, |list| {
+        let entry = list
+            .iter_mut()
+            .find(|r| r.id == rule_id)
+            .ok_or_else(|| "Правило программы не найдено".to_string())?;
+        entry.enabled = enabled;
+        Ok(())
+    })
+}
+
+pub fn delete_app_rule_impl(shared: &SharedApp, rule_id: &str) -> Result<(), String> {
+    mutate_active_apps_list(shared, |list| {
+        let before = list.len();
+        list.retain(|r| r.id != rule_id);
+        if list.len() == before {
+            return Err("Правило программы не найдено".to_string());
+        }
+        Ok(())
+    })
+}
+
+pub async fn add_domain_rule_impl(
+    shared: Arc<SharedApp>,
+    list_name: String,
+    raw_domain: String,
+) -> Result<(), String> {
+    let (normalized, _) = {
+        let _g = shared.lock_state();
+        add_user_rule_domain(&shared.paths, &list_name, &raw_domain)?
+    };
+    if let Some(ctrl) = check_live_control(&shared.paths) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = close_connections_for_domain(&ctrl, &normalized).await;
+    }
+    Ok(())
+}
+
+pub async fn remove_domain_rule_impl(
+    shared: Arc<SharedApp>,
+    list_name: String,
+    domain: String,
+) -> Result<(), String> {
+    {
+        let _g = shared.lock_state();
+        let _ = remove_user_rule_domain(&shared.paths, &list_name, &domain)?;
+    }
+    if let Some(ctrl) = check_live_control(&shared.paths) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = close_connections_for_domain(&ctrl, &domain).await;
+    }
+    Ok(())
+}
+
+pub fn start_primary_scan_impl(shared: &SharedApp) -> Result<(), String> {
+    let st = {
+        let _g = shared.lock_state();
+        load_state(&shared.paths)
+    };
+    let handle = tokio::runtime::Handle::current();
+    shared.scanner.start_scan(&handle, shared.paths.clone(), st)
+}
+
+pub fn start_ping_scan_impl(shared: &SharedApp) -> Result<(), String> {
+    let st = {
+        let _g = shared.lock_state();
+        load_state(&shared.paths)
+    };
+    let handle = tokio::runtime::Handle::current();
+    shared
+        .scanner
+        .start_ping_scan(&handle, shared.paths.clone(), st)
+}
+
+pub fn start_reserve_scan_impl(shared: &SharedApp) -> Result<(), String> {
+    let st = {
+        let _g = shared.lock_state();
+        load_state(&shared.paths)
+    };
+    let handle = tokio::runtime::Handle::current();
+    shared
+        .scanner
+        .start_reserve_scan(&handle, shared.paths.clone(), st)
+}
+
+pub fn start_single_speed_test_impl(shared: &SharedApp, node_tag: String) -> Result<(), String> {
+    let st = {
+        let _g = shared.lock_state();
+        load_state(&shared.paths)
+    };
+    let handle = tokio::runtime::Handle::current();
+    shared
+        .scanner
+        .start_single_speed_test(&handle, shared.paths.clone(), st, node_tag)
+}
+
+pub fn stop_scan_impl(shared: &SharedApp) {
+    shared.scanner.request_stop();
+}
+
+pub async fn list_running_processes_async() -> Result<Vec<RunningProcessInfo>, String> {
+    tokio::task::spawn_blocking(list_running_processes)
+        .await
+        .map_err(|e| format!("Ошибка чтения процессов: {e}"))?
+}
+
+pub fn set_mode_impl(shared: &SharedApp, mode: AppMode) -> Result<(), String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.mode = mode;
+    save_state(&shared.paths, &s)
+}
+
+pub fn set_stack_impl(shared: &SharedApp, stack: TunStack) -> Result<(), String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.stack = stack;
+    save_state(&shared.paths, &s)
+}
+
+pub fn set_route_policy_impl(shared: &SharedApp, policy: RoutePolicy) -> Result<(), String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.route_policy = policy;
+    save_state(&shared.paths, &s)
+}
+
+pub fn set_minimize_to_tray_impl(shared: &SharedApp, enabled: bool) -> Result<(), String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.minimize_to_tray = enabled;
+    save_state(&shared.paths, &s)
+}
+
+pub fn set_auto_connect_on_launch_impl(shared: &SharedApp, enabled: bool) -> Result<(), String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.auto_connect_on_launch = enabled;
+    save_state(&shared.paths, &s)
+}
+
+pub fn set_autostart_impl(enabled: bool) -> Result<(), String> {
+    set_autostart_enabled(enabled)
+}
+
+pub fn set_auto_update_subscriptions_impl(
+    shared: &SharedApp,
+    enabled: bool,
+) -> Result<(), String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.auto_update_subscriptions = enabled;
+    save_state(&shared.paths, &s)
+}
+
+pub fn set_sub_update_interval_hours_impl(
+    shared: &SharedApp,
+    hours: u32,
+) -> Result<(), String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.sub_update_interval_hours = hours.clamp(1, 168);
+    save_state(&shared.paths, &s)
+}
+
+pub async fn auto_refresh_due_subscriptions_impl(shared: Arc<SharedApp>) -> usize {
+    if shared
+        .auto_sub_updating
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return 0;
+    }
+    let _guard = BusyGuard(&shared.auto_sub_updating);
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let due_ids: Vec<String> = {
+        let _g = shared.lock_state();
+        let st = load_state(&shared.paths);
+        if !st.auto_update_subscriptions {
+            Vec::new()
+        } else {
+            st.subscriptions
+                .iter()
+                .filter(|sub| {
+                    is_subscription_due_for_auto_update(sub, st.sub_update_interval_hours, now_secs)
+                })
+                .map(|sub| sub.id.clone())
+                .collect()
+        }
+    };
+
+    let mut refreshed = 0usize;
+    for id in due_ids {
+        if refresh_subscription_impl(Arc::clone(&shared), id)
+            .await
+            .is_ok()
+        {
+            refreshed += 1;
+        }
+    }
+    refreshed
+}
+
+pub async fn update_rf_geo_databases_impl(shared: Arc<SharedApp>) -> Result<String, String> {
+    if shared
+        .geo_updating
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Обновление баз РФ уже выполняется".to_string());
+    }
+    let _guard = BusyGuard(&shared.geo_updating);
+
+    let active_mixed = check_live_control(&shared.paths).map(|c| c.mixed_port);
+    let summary = update_rf_geo_databases(&shared.paths, active_mixed).await?;
+    Ok(format!(
+        "Базы РФ обновлены (geoip: {} КБ, geosite: {} КБ)",
+        summary.geoip_bytes / 1024,
+        summary.geosite_bytes / 1024
+    ))
+}
+
+pub fn export_backup_to_file_impl(
+    shared: &SharedApp,
+    target_path: &Path,
+    include_subscriptions: bool,
+) -> Result<String, String> {
+    let backup = {
+        let _g = shared.lock_state();
+        let st = load_state(&shared.paths);
+        build_backup(&shared.paths, &st, include_subscriptions)?
+    };
+    let text = serde_json::to_string_pretty(&backup)
+        .map_err(|e| format!("Ошибка сериализации резервной копии: {e}"))?;
+    fs::write(target_path, text.as_bytes())
+        .map_err(|e| format!("Не удалось записать файл {}: {e}", target_path.display()))?;
+    Ok(if include_subscriptions {
+        "Настройки и подписки экспортированы".to_string()
+    } else {
+        "Настройки экспортированы (без ссылок подписок)".to_string()
+    })
+}
+
+pub fn load_and_validate_backup_file(
+    source_path: &Path,
+) -> Result<(AmbiBackupV1, BackupImportSummary), String> {
+    let raw = fs::read_to_string(source_path)
+        .map_err(|e| format!("Не удалось прочитать файл {}: {e}", source_path.display()))?;
+    let backup = parse_and_validate_backup(&raw)?;
+    let summary = summarize_backup(&backup);
+    Ok((backup, summary))
+}
+
+pub fn apply_backup_impl(
+    shared: &SharedApp,
+    backup: AmbiBackupV1,
+) -> Result<String, String> {
+    let _g = shared.lock_state();
+    let mut st = load_state(&shared.paths);
+    let sum = apply_backup(&shared.paths, &mut st, &backup)?;
+    if sum.subscriptions_imported > 0 {
+        Ok(format!(
+            "Импортировано: программ {}, доменов {}, подписок {}",
+            sum.apps_count, sum.domains_count, sum.subscriptions_imported
+        ))
+    } else {
+        Ok(format!(
+            "Импортировано: программ {}, доменов {} (текущие подписки сохранены)",
+            sum.apps_count, sum.domains_count
+        ))
+    }
+}
+
+pub fn open_third_party_notices_impl(shared: &SharedApp) -> Result<(), String> {
+    let candidate = shared.paths.bin_root.join("THIRD_PARTY_NOTICES.txt");
+    let path = if candidate.exists() {
+        candidate
+    } else {
+        shared.paths.root.join("THIRD_PARTY_NOTICES.txt")
+    };
+    open_file_with_shell(&path)
+}
+
+pub fn reset_all_settings_impl(
+    shared: &SharedApp,
+    delete_subscriptions: bool,
+) -> Result<(), String> {
+    if check_live_control(&shared.paths).is_some() {
+        let _ = stop_active(&shared.paths);
+    }
+    let _ = set_autostart_enabled(false);
+
+    {
+        let _g = shared.lock_state();
+        let cur = load_state(&shared.paths);
+        let mut fresh = AppState::default();
+        if !delete_subscriptions {
+            fresh.subscriptions = cur.subscriptions;
+            if !cur.device_hwid.trim().is_empty() {
+                fresh.device_hwid = cur.device_hwid;
+            }
+        }
+        save_state(&shared.paths, &fresh)?;
+        reset_user_rule_files_to_defaults(&shared.paths)?;
+    }
+
+    let _ = fs::remove_file(shared.paths.runtime_dir.join("scan-cache.json"));
+    shared.scanner.load_cached_results(&shared.paths, &load_state(&shared.paths));
+    *lock_or_recover(&shared.resolved_routes) = ResolvedRoutesCache::default();
+    *lock_or_recover(&shared.last_error) = None;
+    *lock_or_recover(&shared.traffic_stats) = (0, 0);
+    if let Some(prev) = lock_or_recover(&shared.traffic_cancel).take() {
+        prev.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// Stops active VPN & autostart and either launches NSIS `Uninstall.exe` (returning `Ok(true)` so UI exits)
+/// or opens the portable folder (returning `Ok(false)`).
+pub fn uninstall_ambi_impl(shared: &SharedApp) -> Result<bool, String> {
+    if check_live_control(&shared.paths).is_some() {
+        let _ = stop_active(&shared.paths);
+    }
+    let _ = set_autostart_enabled(false);
+    *lock_or_recover(&shared.traffic_stats) = (0, 0);
+    if let Some(prev) = lock_or_recover(&shared.traffic_cancel).take() {
+        prev.store(true, Ordering::SeqCst);
+    }
+
+    let uninst = shared.paths.bin_root.join("Uninstall.exe");
+    if uninst.is_file() {
+        open_file_with_shell(&uninst)?;
+        Ok(true)
+    } else {
+        open_folder_in_explorer(&shared.paths.root);
+        Ok(false)
+    }
+}
+
+pub fn reset_device_hwid_impl(shared: &SharedApp) -> Result<String, String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.device_hwid = random_hex(16);
+    save_state(&shared.paths, &s)?;
+    Ok(s.device_hwid)
+}
+
+pub fn set_device_hwid_impl(shared: &SharedApp, hwid: &str) -> Result<String, String> {
+    let valid = validate_device_hwid(hwid)?;
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.device_hwid = valid.clone();
+    save_state(&shared.paths, &s)?;
+    Ok(valid)
+}
+
+pub fn set_direct_dns_impl(shared: &SharedApp, dns: &str) -> Result<String, String> {
+    let valid = validate_direct_dns(dns)?;
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.direct_dns = valid.clone();
+    save_state(&shared.paths, &s)?;
+    Ok(valid)
+}
+
+pub fn open_zashboard_impl(shared: &SharedApp) -> Result<(), String> {
+    let ctrl = check_live_control(&shared.paths)
+        .ok_or_else(|| "VPN не подключён: Zashboard недоступен".to_string())?;
+    let url = zashboard_url(ctrl.clash_port, &ctrl.clash_secret);
+    open_url_smart(&url, Some(&shared.paths.tray_log));
+    Ok(())
+}
+
+pub fn open_data_dir_impl(shared: &SharedApp) {
+    open_folder_in_explorer(&shared.paths.root);
+}
+
+pub fn reset_network_impl(shared: &SharedApp) -> Result<(), String> {
+    spawn_reset_network_ps1(&shared.paths)
+}
+
+pub fn validate_direct_dns(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let ip: std::net::Ipv4Addr = trimmed
+        .parse()
+        .map_err(|_| "Введите корректный IPv4-адрес DNS (например, 77.88.8.8)".to_string())?;
+    if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+        return Err("Укажите рабочий адрес DNS-сервера (например, 77.88.8.8 или 1.1.1.1)".to_string());
+    }
+    Ok(ip.to_string())
+}
+
+pub fn validate_device_hwid(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 || trimmed.len() > 64 {
+        return Err("HWID должен содержать от 4 до 64 символов".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii() && !c.is_whitespace() && !c.is_control())
+    {
+        return Err("HWID должен состоять только из ASCII-символов без пробелов".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn read_sanitized_log_tail(path: &Path, max_lines: usize) -> String {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..]
+        .iter()
+        .map(|l| sanitize_log_line(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn strip_ansi_csi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for n in chars.by_ref() {
+                    if n.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn looks_like_uuid(slice: &str) -> bool {
+    if slice.len() < 36 {
+        return false;
+    }
+    let bytes = slice.as_bytes();
+    for (idx, &b) in bytes[..36].iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    slice
+        .as_bytes()
+        .get(36)
+        .map(|b| !b.is_ascii_hexdigit())
+        .unwrap_or(true)
+}
+
+pub fn sanitize_log_line(line: &str) -> String {
+    let plain = strip_ansi_csi(line);
+    let mut out = String::with_capacity(plain.len());
+    let mut i = 0usize;
+    let bytes = plain.as_bytes();
+
+    while i < bytes.len() {
+        let rest = &plain[i..];
+        let rest_low = rest.to_ascii_lowercase();
+
+        if rest_low.starts_with("bearer ") {
+            out.push_str("Bearer [REDACTED]");
+            i += 7;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+
+        let matched_proxy_scheme = [
+            "vless://",
+            "vmess://",
+            "trojan://",
+            "hysteria2://",
+            "hy2://",
+            "shadowsocks://",
+            "ss://",
+            "socks5://",
+            "socks://",
+        ]
+        .iter()
+        .find(|&&sch| rest_low.starts_with(sch));
+
+        if let Some(&sch) = matched_proxy_scheme {
+            out.push_str(sch);
+            out.push_str("[REDACTED]");
+            i += sch.len();
+            while i < bytes.len()
+                && bytes[i].is_ascii()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'"' | b'\'' | b',' | b')' | b']' | b'}')
+            {
+                i += 1;
+            }
+            continue;
+        }
+
+        if rest_low.starts_with("https://") || rest_low.starts_with("http://") {
+            let is_local = rest_low.starts_with("http://127.0.0.1")
+                || rest_low.starts_with("http://localhost");
+            let mut end = i;
+            while end < bytes.len()
+                && bytes[end].is_ascii()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b'}')
+            {
+                end += 1;
+            }
+            if is_local {
+                let uri = &plain[i..end];
+                if let Some((before_q, _)) = uri.split_once('?') {
+                    out.push_str(before_q);
+                    out.push_str("?[REDACTED]");
+                } else {
+                    out.push_str(uri);
+                }
+            } else {
+                out.push_str("[REDACTED_URL]");
+            }
+            i = end;
+            continue;
+        }
+
+        if rest_low.starts_with("secret=") || rest_low.starts_with("token=") {
+            let eq = rest.find('=').unwrap_or(0) + 1;
+            out.push_str(&rest[..eq]);
+            out.push_str("[REDACTED]");
+            i += eq;
+            while i < bytes.len()
+                && bytes[i].is_ascii()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'&' | b'"' | b'\'' | b',' | b')')
+            {
+                i += 1;
+            }
+            continue;
+        }
+
+        if looks_like_uuid(rest) {
+            out.push_str("[REDACTED_UUID]");
+            i += 36;
+            continue;
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
+    let paths = &shared.paths;
+    let runner_log = read_sanitized_log_tail(&paths.runner_log, 120);
+    let singbox_log = read_sanitized_log_tail(&paths.singbox_log, 120);
+    let xray_log = read_sanitized_log_tail(&paths.xray_log, 80);
+    let tray_log = read_sanitized_log_tail(&paths.tray_log, 60);
+
+    let st = {
+        let _g = shared.lock_state();
+        load_state(paths)
+    };
+    let ctrl = check_live_control(paths);
+    let adapter = detect_physical_nic()
+        .map(|n| format!("{} ({})", n.alias, n.description))
+        .unwrap_or_else(|_| "Не определён".to_string());
+    let status_line = if ctrl.is_some() { "Подключено" } else { "Отключено" };
+    let mode_line = match ctrl.as_ref().map(|c| c.mode).unwrap_or(st.mode) {
+        AppMode::Tun => "TUN",
+        AppMode::Proxy => "System Proxy",
+    };
+    let stack_line = match st.stack {
+        TunStack::Gvisor => "gVisor",
+        TunStack::Mixed => "Mixed",
+    };
+    let policy_line = match st.route_policy {
+        RoutePolicy::VariantA => "Выбранные программы",
+        RoutePolicy::VariantB => "Все программы",
+    };
+    let pkg_kind = if paths.is_portable() {
+        "Portable"
+    } else {
+        "Installed"
+    };
+
+    let report_text = format!(
+        "Ambi v{APP_VERSION} ({pkg_kind}) — Диагностический отчёт\n\
+         Статус: {status_line}\n\
+         Режим: {mode_line} (стек TUN: {stack_line})\n\
+         Охват: {policy_line}\n\
+         Прямой РФ DNS: {}\n\
+         Адаптер: {adapter}\n\
+         Папка данных: {}\n\
+         PID раннера: {}\n\
+         Xray-мост: {}\n\n\
+         === runner.log ===\n{}\n\n\
+         === sing-box.log ===\n{}\n\n\
+         === xray.log ===\n{}\n",
+        st.direct_dns,
+        paths.root.display(),
+        ctrl.as_ref()
+            .map(|c| c.pid.to_string())
+            .unwrap_or_else(|| "—".to_string()),
+        ctrl.as_ref()
+            .map(|c| if c.has_xray_bridge { "активен" } else { "не требуется" })
+            .unwrap_or("—"),
+        if runner_log.is_empty() { "пуст" } else { &runner_log },
+        if singbox_log.is_empty() { "пуст" } else { &singbox_log },
+        if xray_log.is_empty() { "пуст" } else { &xray_log },
+    );
+
+    DiagnosticsLogs {
+        runner_log,
+        singbox_log,
+        xray_log,
+        tray_log,
+        report_text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_urls_uuids_bearer_and_secrets_in_logs() {
+        let raw = "\x1b[31mERROR\x1b[0m GET https://sub.example.invalid/api/v1/sub?token=secret123 vless://12345678-1234-4321-8765-1234567890ab@1.2.3.4:443#Node Bearer topsecretjwt http://127.0.0.1:19097/ui/?secret=xyz";
+        let clean = sanitize_log_line(raw);
+        assert!(!clean.contains("sub.example.invalid"));
+        assert!(!clean.contains("secret123"));
+        assert!(!clean.contains("12345678-1234-4321-8765-1234567890ab"));
+        assert!(!clean.contains("topsecretjwt"));
+        assert!(!clean.contains("secret=xyz"));
+        assert!(!clean.contains("\x1b["));
+        assert!(clean.contains("ERROR"));
+        assert!(clean.contains("[REDACTED_URL]"));
+        assert!(clean.contains("http://127.0.0.1:19097/ui/?[REDACTED]"));
+    }
+
+    #[test]
+    fn validates_direct_dns_and_hwid() {
+        assert_eq!(validate_direct_dns(" 77.88.8.8 ").unwrap(), "77.88.8.8");
+        assert!(validate_direct_dns("0.0.0.0").is_err());
+        assert!(validate_direct_dns("abc.def").is_err());
+
+        assert_eq!(validate_device_hwid(" PC-WIN11-01 ").unwrap(), "PC-WIN11-01");
+        assert!(validate_device_hwid("abc").is_err());
+        assert!(validate_device_hwid("bad hwid").is_err());
+    }
+}

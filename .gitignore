@@ -1,0 +1,23 @@
+# Build & release outputs
+/target/
+/dist-release/
+/Ambi.exe
+/rf-vpn-runner.exe
+
+# Local user state, subscriptions, logs, and generated configs (NEVER COMMIT)
+/data/
+/runtime/
+/portable.flag
+
+# External core binaries (fetched via scripts/fetch-cores.ps1)
+/bin/*
+!/bin/.gitkeep
+
+# OS / IDE / temp files
+*.pdb
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

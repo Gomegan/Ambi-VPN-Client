@@ -1,0 +1,18 @@
+{
+  "version": 3,
+  "rules": [
+    {
+      "domain_suffix": [
+        "youtube.com",
+        "googlevideo.com",
+        "ytimg.com",
+        "discord.com",
+        "discordapp.com",
+        "discord.gg",
+        "discord.media",
+        "telegram.org",
+        "t.me"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,352 @@
+use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum AppMode {
+    Proxy,
+    Tun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum TunStack {
+    Gvisor,
+    Mixed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutePolicy {
+    VariantA,
+    VariantB,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficScenario {
+    #[default]
+    Normal,
+    Bypass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionPriority {
+    #[default]
+    Primary,
+    Reserve,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubscriptionQuota {
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub total_bytes: u64,
+    pub expire_at: Option<u64>,
+    pub fetched_at: u64,
+}
+
+impl SubscriptionQuota {
+    pub fn used_bytes(&self) -> u64 {
+        self.upload_bytes.saturating_add(self.download_bytes)
+    }
+
+    pub fn remaining_bytes(&self) -> u64 {
+        if self.total_bytes == 0 {
+            0
+        } else {
+            self.total_bytes.saturating_sub(self.used_bytes())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeRole {
+    Eu,
+    AiUs,
+    Bypass,
+    Voice,
+    Other,
+    Direct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoleOverride {
+    Auto,
+    Eu,
+    AiUs,
+    Bypass,
+    Voice,
+    Direct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppMatchKind {
+    ProcessName,
+    ProcessPathRegex,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppRuleEntry {
+    pub id: String,
+    pub label: String,
+    pub kind: AppMatchKind,
+    pub pattern: String,
+    pub enabled: bool,
+}
+
+fn default_ua_profile() -> String {
+    "happ".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionEntry {
+    pub id: String,
+    pub name: String,
+    pub source_type: String, // "url" or "raw"
+    pub url: Option<String>,
+    pub raw_content: String,
+    pub node_count: usize,
+    pub updated_at: Option<u64>,
+    pub last_via: String,
+    pub last_error: Option<String>,
+    #[serde(default = "default_ua_profile")]
+    pub ua_profile: String,
+    #[serde(default)]
+    pub custom_ua: String,
+    #[serde(default)]
+    pub priority: SubscriptionPriority,
+    #[serde(default)]
+    pub priority_manual: bool,
+    #[serde(default)]
+    pub userinfo: Option<SubscriptionQuota>,
+    #[serde(default)]
+    pub update_interval_hours: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum NodeBackend {
+    SingBox(serde_json::Value),
+    XrayJson { outbound: serde_json::Value },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Node {
+    pub id: String,
+    pub key: String,
+    pub tag: String,
+    pub name: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub country_code: String,
+    #[serde(default)]
+    pub country_name_ru: String,
+    #[serde(default)]
+    pub subscription_id: String,
+    #[serde(default)]
+    pub subscription_name: String,
+    #[serde(default)]
+    pub is_reserve: bool,
+    pub server: String,
+    pub port: u16,
+    pub auto_role: NodeRole,
+    pub role: NodeRole,
+    pub protocol: String,
+    pub needs_xray_bridge: bool,
+    pub backend: NodeBackend,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodePublicView {
+    pub id: String,
+    pub key: String,
+    pub tag: String,
+    pub raw_name: String,
+    pub display_name: String,
+    pub country_code: String,
+    pub country_name_ru: String,
+    pub subscription_id: String,
+    pub subscription_name: String,
+    pub is_reserve: bool,
+    pub server: String,
+    pub port: u16,
+    pub auto_role: NodeRole,
+    pub role: NodeRole,
+    pub override_role: RoleOverride,
+    pub protocol: String,
+    pub needs_xray_bridge: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XrayBridgeRoute {
+    pub node_id: String,
+    pub outbound_tag: String,
+    pub username: String,
+    pub password: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlInfo {
+    pub pid: u32,
+    pub port: u16,
+    pub token: String,
+    pub mixed_port: u16,
+    pub test_socks_port: u16,
+    pub test_socks_password: String,
+    pub clash_port: u16,
+    pub clash_secret: String,
+    pub mode: AppMode,
+    pub route_policy: RoutePolicy,
+    pub elevated: bool,
+    pub has_xray_bridge: bool,
+    pub system_proxy_applied: bool,
+    #[serde(default)]
+    pub active_node_tags: Vec<String>,
+    #[serde(default)]
+    pub app_rules_hash: Option<String>,
+    #[serde(default)]
+    pub managed_by_service: bool,
+    #[serde(default)]
+    pub scan_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlPublicView {
+    pub pid: u32,
+    pub mixed_port: u16,
+    pub test_socks_port: u16,
+    pub clash_port: u16,
+    pub mode: AppMode,
+    pub route_policy: RoutePolicy,
+    pub elevated: bool,
+    pub has_xray_bridge: bool,
+    pub system_proxy_applied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhysicalNicInfo {
+    pub interface_index: u32,
+    pub alias: String,
+    pub description: String,
+    pub dns_servers: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_sub_update_interval_hours() -> u32 {
+    24
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppState {
+    pub mode: AppMode,
+    pub stack: TunStack,
+    pub route_policy: RoutePolicy,
+    pub direct_dns: String,
+    #[serde(default)]
+    pub device_hwid: String,
+    #[serde(default)]
+    pub gemini_domains_migrated_v1: bool,
+    #[serde(default)]
+    pub us_cleaned_2ip_v1: bool,
+    #[serde(default)]
+    pub google_ai_migrated_v1: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub auto_connect_on_launch: bool,
+    #[serde(default = "default_true")]
+    pub auto_update_subscriptions: bool,
+    #[serde(default = "default_sub_update_interval_hours")]
+    pub sub_update_interval_hours: u32,
+    #[serde(default)]
+    pub active_scenario: TrafficScenario,
+    #[serde(default)]
+    pub selected_main_tag: Option<String>,
+    #[serde(default)]
+    pub selected_bypass_tag: Option<String>,
+    #[serde(default)]
+    pub selected_ai_tag: Option<String>,
+    pub subscriptions: Vec<SubscriptionEntry>,
+    pub role_overrides: HashMap<String, RoleOverride>,
+    pub variant_a_apps: Vec<AppRuleEntry>,
+    pub variant_b_excluded_apps: Vec<AppRuleEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeScanMetrics {
+    pub tag: String,
+    #[serde(default)]
+    pub key: String,
+    pub name: String,
+    pub status_text: String,
+    pub ttfb_ms: Option<u64>,
+    pub probe_bytes: usize,
+    pub anti_tspu_ok: Option<bool>,
+    pub exit_ip: Option<String>,
+    pub country: Option<String>,
+    pub gemini_status: Option<String>,
+    pub openai_status: Option<String>,
+    pub phase2_mbps: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanSnapshot {
+    pub running: bool,
+    pub phase: String,
+    pub message: String,
+    pub completed: usize,
+    pub total: usize,
+    pub results: HashMap<String, NodeScanMetrics>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_legacy_state_json_without_hwid_or_ua_fields() {
+        let legacy = r#"{
+          "mode": "tun",
+          "stack": "gvisor",
+          "route_policy": "variant_a",
+          "direct_dns": "77.88.8.8",
+          "subscriptions": [{
+            "id": "sub-1",
+            "name": "Legacy",
+            "source_type": "url",
+            "url": "https://example.invalid/sub",
+            "raw_content": "",
+            "node_count": 0,
+            "updated_at": null,
+            "last_via": "direct",
+            "last_error": null
+          }],
+          "role_overrides": {},
+          "variant_a_apps": [],
+          "variant_b_excluded_apps": []
+        }"#;
+        let st: AppState = serde_json::from_str(legacy).expect("legacy AppState must parse");
+        assert_eq!(st.device_hwid, "");
+        assert!(st.minimize_to_tray);
+        assert!(st.auto_update_subscriptions);
+        assert_eq!(st.sub_update_interval_hours, 24);
+        assert_eq!(st.active_scenario, TrafficScenario::Normal);
+        assert_eq!(st.subscriptions[0].ua_profile, "happ");
+        assert_eq!(st.subscriptions[0].custom_ua, "");
+        assert_eq!(st.subscriptions[0].priority, SubscriptionPriority::Primary);
+        assert!(!st.subscriptions[0].priority_manual);
+        assert!(st.subscriptions[0].userinfo.is_none());
+        assert!(st.subscriptions[0].update_interval_hours.is_none());
+    }
+}

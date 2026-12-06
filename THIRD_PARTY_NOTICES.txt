@@ -1,0 +1,48 @@
+Ambi
+Copyright (C) 2026 Ambi Contributors
+License: GNU General Public License v3.0 or later (GPL-3.0-or-later) — see LICENSE
+
+Сторонние компоненты и лицензии (Third-Party Notices)
+=====================================================
+
+1. sing-box
+   Copyright (C) SagerNet / nekohasekai
+   License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
+   Repository: https://github.com/SagerNet/sing-box
+
+2. Xray-core
+   Copyright (C) XTLS Project
+   License: Mozilla Public License Version 2.0 (MPL-2.0)
+   Repository: https://github.com/XTLS/Xray-core
+
+3. Wintun (wintun.dll)
+   Copyright (C) WireGuard LLC
+   License: GPL-2.0 / Prebuilt Binary License
+   Website: https://www.wintun.net/
+
+4. Zashboard
+   Copyright (C) Zephyruso and contributors
+   License: MIT License
+   Repository: https://github.com/Zephyruso/zashboard
+
+5. Open Sans Font
+   Copyright (C) 2020 The Open Sans Project Authors
+   License: SIL Open Font License 1.1 (OFL-1.1)
+   Website: https://fonts.google.com/specimen/Open+Sans
+
+6. iced GUI framework
+   Copyright (C) Héctor Ramón, Iced contributors
+   License: MIT License
+   Repository: https://github.com/iced-rs/iced
+
+7. Основные Rust-зависимости
+   - tokio (MIT License)
+   - reqwest (MIT / Apache-2.0)
+   - serde / serde_json (MIT / Apache-2.0)
+   - rfd (MIT License)
+   - windows-rs (MIT / Apache-2.0)
+   - clap / url / base64 / rand (MIT / Apache-2.0)
+
+8. Гео-базы РФ (SagerNet rule-sets)
+   geoip-ru.srs / geosite-category-ru.srs (CC0-1.0 / SagerNet distribution)
+   Repository: https://github.com/SagerNet/sing-geoip , https://github.com/SagerNet/sing-geosite

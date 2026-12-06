@@ -1,0 +1,933 @@
+use crate::models::{
+    AppMatchKind, AppMode, AppRuleEntry, AppState, Node, NodeBackend, NodeRole, RoutePolicy,
+    TrafficScenario, TunStack, XrayBridgeRoute,
+};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::Path;
+
+pub const DEFAULT_MIXED_INBOUND_PORT: u16 = 17808;
+pub const DEFAULT_TEST_SOCKS_PORT: u16 = 17899;
+pub const DEFAULT_CLASH_API_PORT: u16 = 19097;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct RuntimePorts {
+    pub mixed_port: u16,
+    pub test_socks_port: u16,
+    pub clash_port: u16,
+    pub xray_bridge_port: u16,
+}
+
+pub fn random_hex(len_bytes: usize) -> String {
+    let mut rng = rand::thread_rng();
+    (0..len_bytes)
+        .map(|_| format!("{:02x}", rng.gen::<u8>()))
+        .collect()
+}
+
+pub fn load_or_create_clash_secret(runtime_dir: &Path) -> Result<String, String> {
+    let secret_path = runtime_dir.join("clash-secret.txt");
+    if let Ok(existing) = fs::read_to_string(&secret_path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() && trimmed.len() >= 16 {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let secret = random_hex(16);
+    fs::write(&secret_path, secret.as_bytes())
+        .map_err(|e| format!("Не удалось сохранить clash-secret.txt: {e}"))?;
+    Ok(secret)
+}
+
+pub struct GeneratedSingBox {
+    pub config: Value,
+    pub clash_secret: String,
+    pub test_socks_password: String,
+    pub all_tags: Vec<String>,
+}
+
+fn build_tun_app_matcher(entries: &[AppRuleEntry], invert: bool) -> Option<Value> {
+    let mut names: Vec<String> = Vec::new();
+    let mut regexes: Vec<String> = Vec::new();
+
+    for e in entries {
+        if !e.enabled || e.pattern.trim().is_empty() {
+            continue;
+        }
+        match e.kind {
+            AppMatchKind::ProcessName => names.push(e.pattern.trim().to_string()),
+            AppMatchKind::ProcessPathRegex => regexes.push(e.pattern.trim().to_string()),
+        }
+    }
+
+    let mut subrules = Vec::new();
+    if !names.is_empty() {
+        subrules.push(json!({ "process_name": names }));
+    }
+    if !regexes.is_empty() {
+        subrules.push(json!({ "process_path_regex": regexes }));
+    }
+
+    if subrules.is_empty() {
+        return None;
+    }
+
+    let app_filter = json!({
+        "type": "logical",
+        "mode": "or",
+        "invert": invert,
+        "rules": subrules
+    });
+
+    // Scope strictly to `tun-in` so subscription downloads via `mixed-in` (127.0.0.1:mixed_port)
+    // from rf-vpn.exe are NEVER bypassed to `direct` by Variant A's `invert: true` rule!
+    Some(json!({
+        "type": "logical",
+        "mode": "and",
+        "rules": [
+            { "inbound": ["tun-in"] },
+            app_filter
+        ]
+    }))
+}
+
+fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectorPlan {
+    pub has_auto_eu: bool,
+    pub has_auto_bypass: bool,
+    pub auto_eu_tags: Vec<String>,
+    pub auto_bypass_tags: Vec<String>,
+    pub eu_target: String,
+    pub ai_target: String,
+    pub voice_target: String,
+    pub eu_outbounds: Vec<String>,
+    pub ai_outbounds: Vec<String>,
+    pub voice_outbounds: Vec<String>,
+}
+
+/// Computes `proxy-eu`, `proxy-ai`, `proxy-voice` outbound lists and targets identically
+/// for both initial `sing-box.json` generation and live Clash API switching.
+/// Reserve/limited nodes are NEVER placed into `auto-eu` or `auto-bypass` urltest groups.
+pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorPlan, String> {
+    let mut all_active_tags: Vec<String> = Vec::new();
+    let mut primary_active_tags: Vec<String> = Vec::new();
+    let mut eu_urltest_tags: Vec<String> = Vec::new();
+    let mut bypass_urltest_tags: Vec<String> = Vec::new();
+    let mut all_bypass_tags: Vec<String> = Vec::new();
+    let mut primary_ai_tags: Vec<String> = Vec::new();
+    let mut all_ai_tags: Vec<String> = Vec::new();
+    let mut primary_voice_tags: Vec<String> = Vec::new();
+    let mut all_voice_tags: Vec<String> = Vec::new();
+
+    for node in nodes {
+        if node.role == NodeRole::Direct {
+            continue;
+        }
+        let sb_tag = node.tag.clone();
+        let is_tiktok = node.name.to_lowercase().contains("tiktok")
+            || sb_tag.to_lowercase().contains("tiktok");
+        all_active_tags.push(sb_tag.clone());
+        if !node.is_reserve {
+            primary_active_tags.push(sb_tag.clone());
+        }
+
+        match node.role {
+            NodeRole::Eu => {
+                if !is_tiktok && !node.is_reserve {
+                    eu_urltest_tags.push(sb_tag);
+                }
+            }
+            NodeRole::Bypass => {
+                all_bypass_tags.push(sb_tag.clone());
+                if !node.is_reserve {
+                    bypass_urltest_tags.push(sb_tag);
+                }
+            }
+            NodeRole::AiUs => {
+                all_ai_tags.push(sb_tag.clone());
+                if !node.is_reserve {
+                    primary_ai_tags.push(sb_tag);
+                }
+            }
+            NodeRole::Voice => {
+                all_voice_tags.push(sb_tag.clone());
+                if !node.is_reserve {
+                    primary_voice_tags.push(sb_tag);
+                }
+            }
+            NodeRole::Other | NodeRole::Direct => {}
+        }
+    }
+
+    if all_active_tags.is_empty() {
+        return Err("Нет ни одного активного прокси-узла (все узлы помечены как Direct)".to_string());
+    }
+
+    if eu_urltest_tags.is_empty() {
+        eu_urltest_tags = primary_active_tags
+            .iter()
+            .filter(|t| {
+                !t.to_lowercase().contains("tiktok") && !bypass_urltest_tags.contains(*t)
+            })
+            .cloned()
+            .collect();
+        if eu_urltest_tags.is_empty() {
+            eu_urltest_tags = primary_active_tags.clone();
+        }
+    }
+
+    let has_auto_eu = !eu_urltest_tags.is_empty();
+    let has_auto_bypass = !bypass_urltest_tags.is_empty();
+
+    let mut eu_outbounds = Vec::new();
+    if has_auto_eu {
+        eu_outbounds.push("auto-eu".to_string());
+    }
+    if has_auto_bypass {
+        eu_outbounds.push("auto-bypass".to_string());
+    }
+    for t in &eu_urltest_tags {
+        push_unique(&mut eu_outbounds, t.clone());
+    }
+    for t in &all_bypass_tags {
+        push_unique(&mut eu_outbounds, t.clone());
+    }
+    for t in &all_active_tags {
+        push_unique(&mut eu_outbounds, t.clone());
+    }
+
+    let mut ai_outbounds = Vec::new();
+    if has_auto_bypass {
+        ai_outbounds.push("auto-bypass".to_string());
+    }
+    for t in &all_ai_tags {
+        push_unique(&mut ai_outbounds, t.clone());
+    }
+    push_unique(&mut ai_outbounds, "proxy-eu".to_string());
+    for t in &all_bypass_tags {
+        push_unique(&mut ai_outbounds, t.clone());
+    }
+    for t in &all_active_tags {
+        push_unique(&mut ai_outbounds, t.clone());
+    }
+
+    let mut voice_outbounds = Vec::new();
+    if has_auto_bypass {
+        voice_outbounds.push("auto-bypass".to_string());
+    }
+    for t in &all_voice_tags {
+        push_unique(&mut voice_outbounds, t.clone());
+    }
+    push_unique(&mut voice_outbounds, "proxy-eu".to_string());
+    for t in &all_bypass_tags {
+        push_unique(&mut voice_outbounds, t.clone());
+    }
+    for t in &all_active_tags {
+        push_unique(&mut voice_outbounds, t.clone());
+    }
+
+    let fallback_eu = if has_auto_eu {
+        "auto-eu".to_string()
+    } else {
+        eu_outbounds[0].clone()
+    };
+
+    let (eu_target, ai_target, voice_target) = match state.active_scenario {
+        TrafficScenario::Normal => {
+            let eu = state
+                .selected_main_tag
+                .as_deref()
+                .filter(|tag| eu_outbounds.iter().any(|x| x == tag))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| fallback_eu.clone());
+            let ai = state
+                .selected_ai_tag
+                .as_deref()
+                .filter(|tag| ai_outbounds.iter().any(|x| x == tag))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    primary_ai_tags
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "proxy-eu".to_string())
+                });
+            let voice = primary_voice_tags
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "proxy-eu".to_string());
+            (eu, ai, voice)
+        }
+        TrafficScenario::Bypass => {
+            let manual_bypass = state
+                .selected_bypass_tag
+                .as_deref()
+                .filter(|tag| eu_outbounds.iter().any(|x| x == tag))
+                .map(|s| s.to_string());
+            if let Some(tag) = manual_bypass {
+                let ai_route = if has_auto_bypass && all_bypass_tags.iter().all(|b| b != &tag) {
+                    "auto-bypass".to_string()
+                } else if ai_outbounds.iter().any(|x| x == &tag) {
+                    tag.clone()
+                } else if has_auto_bypass {
+                    "auto-bypass".to_string()
+                } else {
+                    "proxy-eu".to_string()
+                };
+                let voice_route = if voice_outbounds.iter().any(|x| x == &tag) {
+                    tag.clone()
+                } else if has_auto_bypass {
+                    "auto-bypass".to_string()
+                } else {
+                    "proxy-eu".to_string()
+                };
+                (tag, ai_route, voice_route)
+            } else if has_auto_bypass {
+                (
+                    "auto-bypass".to_string(),
+                    "auto-bypass".to_string(),
+                    "auto-bypass".to_string(),
+                )
+            } else {
+                // Never auto-switch onto Reserve without explicit user action
+                (fallback_eu.clone(), "proxy-eu".to_string(), "proxy-eu".to_string())
+            }
+        }
+    };
+
+    Ok(SelectorPlan {
+        has_auto_eu,
+        has_auto_bypass,
+        auto_eu_tags: eu_urltest_tags,
+        auto_bypass_tags: bypass_urltest_tags,
+        eu_target,
+        ai_target,
+        voice_target,
+        eu_outbounds,
+        ai_outbounds,
+        voice_outbounds,
+    })
+}
+
+pub fn generate_singbox_config(
+    project_root: &Path,
+    nodes: &[Node],
+    xray_routes: &[XrayBridgeRoute],
+    state: &AppState,
+    mode: AppMode,
+    ports: RuntimePorts,
+    clash_secret: String,
+) -> Result<GeneratedSingBox, String> {
+    generate_singbox_config_with_ui(
+        project_root,
+        &project_root.join("ui"),
+        nodes,
+        xray_routes,
+        state,
+        mode,
+        ports,
+        clash_secret,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_singbox_config_with_ui(
+    project_root: &Path,
+    ui_dir: &Path,
+    nodes: &[Node],
+    xray_routes: &[XrayBridgeRoute],
+    state: &AppState,
+    mode: AppMode,
+    ports: RuntimePorts,
+    clash_secret: String,
+) -> Result<GeneratedSingBox, String> {
+    let test_socks_password = random_hex(12);
+    let bridge_map: HashMap<&str, &XrayBridgeRoute> = xray_routes
+        .iter()
+        .map(|r| (r.node_id.as_str(), r))
+        .collect();
+
+    let mut outbounds: Vec<Value> = Vec::new();
+    let mut all_tags: Vec<String> = Vec::new();
+    let mut server_domains: BTreeSet<String> = BTreeSet::new();
+
+    for node in nodes {
+        if node.server.parse::<std::net::IpAddr>().is_err() {
+            server_domains.insert(node.server.clone());
+        }
+
+        let sb_tag = node.tag.clone();
+        let outbound_val = if node.needs_xray_bridge {
+            let route = bridge_map
+                .get(node.id.as_str())
+                .ok_or_else(|| format!("Отсутствует маршрут xray-моста для {}", node.tag))?;
+            json!({
+                "type": "socks",
+                "tag": sb_tag,
+                "server": "127.0.0.1",
+                "server_port": route.port,
+                "version": "5",
+                "username": route.username,
+                "password": route.password
+            })
+        } else if let NodeBackend::SingBox(val) = &node.backend {
+            let mut v = val.clone();
+            v["tag"] = json!(sb_tag);
+            v
+        } else {
+            continue;
+        };
+
+        outbounds.push(outbound_val);
+        all_tags.push(sb_tag);
+    }
+
+    let plan = build_selector_plan(nodes, state)?;
+
+    if plan.has_auto_eu {
+        outbounds.push(json!({
+            "type": "urltest",
+            "tag": "auto-eu",
+            "outbounds": plan.auto_eu_tags,
+            "url": "https://cp.cloudflare.com/generate_204",
+            "interval": "5m",
+            "tolerance": 40
+        }));
+    }
+
+    if plan.has_auto_bypass {
+        outbounds.push(json!({
+            "type": "urltest",
+            "tag": "auto-bypass",
+            "outbounds": plan.auto_bypass_tags,
+            "url": "https://cp.cloudflare.com/generate_204",
+            "interval": "5m",
+            "tolerance": 60
+        }));
+    }
+
+    outbounds.push(json!({
+        "type": "selector",
+        "tag": "proxy-eu",
+        "outbounds": plan.eu_outbounds,
+        "default": plan.eu_target
+    }));
+
+    outbounds.push(json!({
+        "type": "selector",
+        "tag": "proxy-ai",
+        "outbounds": plan.ai_outbounds,
+        "default": plan.ai_target
+    }));
+
+    outbounds.push(json!({
+        "type": "selector",
+        "tag": "proxy-voice",
+        "outbounds": plan.voice_outbounds,
+        "default": plan.voice_target
+    }));
+
+    outbounds.push(json!({
+        "type": "direct",
+        "tag": "direct"
+    }));
+
+    // Dedicated socks-test inbound with shared per-run password for isolated node probes
+    let mut test_users = Vec::new();
+    let mut test_rules = Vec::new();
+    for tag in &all_tags {
+        test_users.push(json!({
+            "username": tag,
+            "password": test_socks_password
+        }));
+        test_rules.push(json!({
+            "inbound": ["socks-test"],
+            "auth_user": [tag],
+            "outbound": tag
+        }));
+    }
+
+    let mut inbounds = vec![
+        json!({
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": ports.mixed_port
+        }),
+        json!({
+            "type": "socks",
+            "tag": "socks-test",
+            "listen": "127.0.0.1",
+            "listen_port": ports.test_socks_port,
+            "users": test_users
+        }),
+    ];
+
+    if mode == AppMode::Tun {
+        let stack_str = match state.stack {
+            TunStack::Gvisor => "gvisor",
+            TunStack::Mixed => "mixed",
+        };
+        inbounds.insert(
+            0,
+            json!({
+                "type": "tun",
+                "tag": "tun-in",
+                "interface_name": "rfvpn-tun",
+                "address": ["172.19.10.1/30"],
+                "mtu": 1480,
+                "auto_route": true,
+                "strict_route": true,
+                "stack": stack_str,
+                "route_exclude_address": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "127.0.0.0/8",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ]
+            }),
+        );
+    }
+
+    let direct_dns_ip = if state.direct_dns.trim().is_empty() {
+        "77.88.8.8"
+    } else {
+        state.direct_dns.trim()
+    };
+
+    let mut dns_rules: Vec<Value> = vec![json!({
+        "process_name": ["xray.exe"],
+        "server": "dns-direct"
+    })];
+    if !server_domains.is_empty() {
+        dns_rules.push(json!({
+            "domain": server_domains.into_iter().collect::<Vec<_>>(),
+            "server": "dns-direct"
+        }));
+    }
+
+    if mode == AppMode::Tun {
+        match state.route_policy {
+            RoutePolicy::VariantA => {
+                if let Some(mut m) = build_tun_app_matcher(&state.variant_a_apps, true) {
+                    m["server"] = json!("dns-direct");
+                    dns_rules.push(m);
+                } else {
+                    // No selected apps in VariantA: keep all TUN DNS queries on direct DNS
+                    dns_rules.push(json!({
+                        "inbound": ["tun-in"],
+                        "server": "dns-direct"
+                    }));
+                }
+            }
+            RoutePolicy::VariantB => {
+                if let Some(mut m) = build_tun_app_matcher(&state.variant_b_excluded_apps, false) {
+                    m["server"] = json!("dns-direct");
+                    dns_rules.push(m);
+                }
+            }
+        }
+    }
+
+    dns_rules.push(json!({
+        "query_type": ["HTTPS"],
+        "action": "predefined",
+        "rcode": "NOERROR"
+    }));
+    dns_rules.push(json!({
+        "rule_set": ["user-direct"],
+        "server": "dns-direct"
+    }));
+    dns_rules.push(json!({
+        "rule_set": ["user-us"],
+        "server": "dns-proxy"
+    }));
+    dns_rules.push(json!({
+        "rule_set": ["user-eu"],
+        "server": "dns-proxy"
+    }));
+    dns_rules.push(json!({
+        "rule_set": ["geosite-category-ru"],
+        "server": "dns-direct"
+    }));
+
+    let dns = json!({
+        "servers": [
+            {
+                "type": "udp",
+                "tag": "dns-direct",
+                "server": direct_dns_ip
+            },
+            {
+                "type": "https",
+                "tag": "dns-proxy",
+                "server": "1.1.1.1",
+                "path": "/dns-query",
+                "detour": "proxy-eu"
+            }
+        ],
+        "rules": dns_rules,
+        "final": "dns-proxy",
+        "strategy": "ipv4_only"
+    });
+
+    let mut rules: Vec<Value> = vec![
+        json!({"action": "sniff"}),
+        json!({"protocol": "dns", "action": "hijack-dns"}),
+    ];
+    rules.extend(test_rules);
+
+    rules.push(json!({
+        "process_name": ["xray.exe"],
+        "outbound": "direct"
+    }));
+    rules.push(json!({
+        "ip_is_private": true,
+        "outbound": "direct"
+    }));
+    rules.push(json!({
+        "protocol": "bittorrent",
+        "outbound": "direct"
+    }));
+    rules.push(json!({
+        "rule_set": ["user-block"],
+        "action": "reject"
+    }));
+
+    if mode == AppMode::Tun {
+        match state.route_policy {
+            RoutePolicy::VariantA => {
+                if let Some(mut m) = build_tun_app_matcher(&state.variant_a_apps, true) {
+                    m["outbound"] = json!("direct");
+                    rules.push(m);
+                } else {
+                    // No selected apps in VariantA: bypass all TUN traffic directly instead of proxying everything
+                    rules.push(json!({
+                        "inbound": ["tun-in"],
+                        "outbound": "direct"
+                    }));
+                }
+            }
+            RoutePolicy::VariantB => {
+                if let Some(mut m) = build_tun_app_matcher(&state.variant_b_excluded_apps, false) {
+                    m["outbound"] = json!("direct");
+                    rules.push(m);
+                }
+            }
+        }
+    }
+
+    rules.push(json!({
+        "rule_set": ["user-direct"],
+        "outbound": "direct"
+    }));
+    // Reject HTTP/3 QUIC for Gemini/AI domains so Chrome falls back to TCP rules reliably
+    rules.push(json!({
+        "rule_set": ["user-us"],
+        "network": ["udp"],
+        "port": [443],
+        "action": "reject"
+    }));
+    // Reject HTTP/3 QUIC for YouTube so playback stays on smooth TCP/HTTP2 without UDP-over-TCP drops
+    rules.push(json!({
+        "domain_suffix": ["youtube.com", "googlevideo.com", "ytimg.com"],
+        "network": ["udp"],
+        "port": [443],
+        "action": "reject"
+    }));
+    rules.push(json!({
+        "rule_set": ["user-us"],
+        "outbound": "proxy-ai"
+    }));
+    rules.push(json!({
+        "rule_set": ["user-eu"],
+        "outbound": "proxy-eu"
+    }));
+    rules.push(json!({
+        "rule_set": ["geosite-category-ru", "geoip-ru"],
+        "outbound": "direct"
+    }));
+
+    // Separate VOICE-UDP outbound for Discord UDP calls
+    rules.push(json!({
+        "type": "logical",
+        "mode": "and",
+        "rules": [
+            {"network": ["udp"]},
+            {"process_path_regex": [r"(?i).*\\discord\\.*\.exe$"]}
+        ],
+        "outbound": "proxy-voice"
+    }));
+
+    let rules_dir = project_root.join("rules");
+    let path_str = |p: &Path| p.to_string_lossy().replace('\\', "/");
+
+    let route = json!({
+        "auto_detect_interface": true,
+        "default_domain_resolver": "dns-direct",
+        "rule_set": [
+            {
+                "tag": "geosite-category-ru",
+                "type": "local",
+                "format": "binary",
+                "path": path_str(&rules_dir.join("geosite-category-ru.srs"))
+            },
+            {
+                "tag": "geoip-ru",
+                "type": "local",
+                "format": "binary",
+                "path": path_str(&rules_dir.join("geoip-ru.srs"))
+            },
+            {
+                "tag": "user-direct",
+                "type": "local",
+                "format": "source",
+                "path": path_str(&rules_dir.join("user-direct.json"))
+            },
+            {
+                "tag": "user-eu",
+                "type": "local",
+                "format": "source",
+                "path": path_str(&rules_dir.join("user-eu.json"))
+            },
+            {
+                "tag": "user-us",
+                "type": "local",
+                "format": "source",
+                "path": path_str(&rules_dir.join("user-us.json"))
+            },
+            {
+                "tag": "user-block",
+                "type": "local",
+                "format": "source",
+                "path": path_str(&rules_dir.join("user-block.json"))
+            }
+        ],
+        "rules": rules,
+        "final": "proxy-eu"
+    });
+
+    let log_level = if std::env::var("AMBI_VERBOSE_LOGS").as_deref() == Ok("1") {
+        "info"
+    } else {
+        "error"
+    };
+
+    let config = json!({
+        "log": {
+            "level": log_level,
+            "timestamp": true
+        },
+        "dns": dns,
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": route,
+        "experimental": {
+            "clash_api": {
+                "external_controller": format!("127.0.0.1:{}", ports.clash_port),
+                "external_ui": path_str(ui_dir),
+                "secret": clash_secret
+            }
+        }
+    });
+
+    Ok(GeneratedSingBox {
+        config,
+        clash_secret,
+        test_socks_password,
+        all_tags,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{Node, NodeBackend, NodeRole};
+
+    fn mk_node(id: &str, tag: &str, role: NodeRole, is_reserve: bool) -> Node {
+        Node {
+            id: id.into(),
+            key: tag.into(),
+            tag: tag.into(),
+            name: tag.into(),
+            display_name: tag.into(),
+            country_code: "XX".into(),
+            country_name_ru: "Тест".into(),
+            subscription_id: if is_reserve { "res".into() } else { "pri".into() },
+            subscription_name: "test".into(),
+            is_reserve,
+            server: "example.invalid".into(),
+            port: 443,
+            auto_role: role,
+            role,
+            protocol: "vless".into(),
+            needs_xray_bridge: false,
+            backend: NodeBackend::SingBox(json!({
+                "type": "vless",
+                "tag": tag,
+                "server": "example.invalid",
+                "server_port": 443,
+                "uuid": "11111111-1111-4111-8111-111111111111"
+            })),
+        }
+    }
+
+    #[test]
+    fn excludes_direct_ru_nodes_from_auto_eu_defaults_proxy_eu_and_rejects_quic_for_us() {
+        let nodes = vec![
+            mk_node("n0", "SE-shvetsiya", NodeRole::Eu, false),
+            mk_node("n1", "US-ssha-ii-Gemini", NodeRole::AiUs, false),
+            mk_node("n2", "RU-rossiya", NodeRole::Direct, false),
+            mk_node("n3", "WL-LTE-1", NodeRole::Bypass, false),
+            mk_node("n4", "EU-TikTok-PL", NodeRole::Eu, false),
+            mk_node("n5", "DE-reserve", NodeRole::Eu, true),
+            mk_node("n6", "WL-Poland-reserve", NodeRole::Bypass, true),
+        ];
+        let mut state = AppState::default();
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            test_socks_port: 17899,
+            clash_port: 19097,
+            xray_bridge_port: 20170,
+        };
+        let gen = generate_singbox_config(
+            Path::new("."),
+            &nodes,
+            &[],
+            &state,
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+
+        let outbounds = gen.config["outbounds"].as_array().unwrap();
+        let auto_eu = outbounds.iter().find(|o| o["tag"] == "auto-eu").unwrap();
+        let auto_list: Vec<&str> = auto_eu["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(auto_list, vec!["SE-shvetsiya"]);
+        assert!(!auto_list.contains(&"RU-rossiya"));
+        assert!(!auto_list.contains(&"WL-LTE-1"));
+        assert!(!auto_list.contains(&"EU-TikTok-PL"));
+        assert!(!auto_list.contains(&"DE-reserve"));
+
+        let auto_bypass = outbounds.iter().find(|o| o["tag"] == "auto-bypass").unwrap();
+        let bypass_list: Vec<&str> = auto_bypass["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(bypass_list, vec!["WL-LTE-1"]);
+        assert!(!bypass_list.contains(&"WL-Poland-reserve"));
+
+        let proxy_eu = outbounds.iter().find(|o| o["tag"] == "proxy-eu").unwrap();
+        assert_eq!(proxy_eu["default"], "auto-eu");
+        let eu_sel: Vec<&str> = proxy_eu["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!eu_sel.contains(&"RU-rossiya"));
+        assert!(eu_sel.contains(&"auto-bypass"));
+        assert!(eu_sel.contains(&"WL-LTE-1"));
+        assert!(eu_sel.contains(&"DE-reserve"));
+        assert!(eu_sel.contains(&"WL-Poland-reserve"));
+
+        // Bypass scenario must route eu, ai, and voice through auto-bypass while remembering normal choice
+        state.active_scenario = TrafficScenario::Bypass;
+        let plan_bypass = build_selector_plan(&nodes, &state).unwrap();
+        assert_eq!(plan_bypass.eu_target, "auto-bypass");
+        assert_eq!(plan_bypass.ai_target, "auto-bypass");
+        assert_eq!(plan_bypass.voice_target, "auto-bypass");
+
+        let rules = gen.config["route"]["rules"].as_array().unwrap();
+        let quic_idx = rules
+            .iter()
+            .position(|r| {
+                r["rule_set"] == json!(["user-us"])
+                    && r["network"] == json!(["udp"])
+                    && r["port"] == json!([443])
+                    && r["action"] == "reject"
+            })
+            .expect("QUIC reject rule for user-us missing");
+        let ai_idx = rules
+            .iter()
+            .position(|r| r["rule_set"] == json!(["user-us"]) && r["outbound"] == "proxy-ai")
+            .expect("proxy-ai rule missing");
+        let yt_quic_idx = rules
+            .iter()
+            .position(|r| {
+                r["domain_suffix"] == json!(["youtube.com", "googlevideo.com", "ytimg.com"])
+                    && r["network"] == json!(["udp"])
+                    && r["port"] == json!([443])
+                    && r["action"] == "reject"
+            })
+            .expect("QUIC reject rule for YouTube missing");
+        let eu_idx = rules
+            .iter()
+            .position(|r| r["rule_set"] == json!(["user-eu"]) && r["outbound"] == "proxy-eu")
+            .expect("proxy-eu rule missing");
+        assert!(quic_idx < ai_idx, "QUIC reject must come before proxy-ai");
+        assert!(yt_quic_idx < eu_idx, "YouTube QUIC reject must come before proxy-eu");
+    }
+
+    #[test]
+    fn empty_variant_a_bypasses_all_tun_traffic_to_direct() {
+        let nodes = vec![mk_node("n1", "SE-shvetsiya", NodeRole::Eu, false)];
+        let mut state = AppState::default();
+        assert!(
+            state.variant_a_apps.is_empty(),
+            "default variant_a_apps must be empty"
+        );
+        state.route_policy = RoutePolicy::VariantA;
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            test_socks_port: 17899,
+            clash_port: 19097,
+            xray_bridge_port: 20170,
+        };
+        let gen = generate_singbox_config(
+            Path::new("."),
+            &nodes,
+            &[],
+            &state,
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+
+        let rules = gen.config["route"]["rules"].as_array().unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["inbound"] == json!(["tun-in"]) && r["outbound"] == "direct"),
+            "empty VariantA must direct all tun-in traffic"
+        );
+
+        let dns_rules = gen.config["dns"]["rules"].as_array().unwrap();
+        assert!(
+            dns_rules
+                .iter()
+                .any(|r| r["inbound"] == json!(["tun-in"]) && r["server"] == "dns-direct"),
+            "empty VariantA must direct all tun-in DNS queries"
+        );
+    }
+}

@@ -1,0 +1,645 @@
+use crate::models::{
+    AppMatchKind, AppMode, AppRuleEntry, AppState, Node, NodeRole, NodeScanMetrics, RoleOverride,
+    RoutePolicy, SubscriptionPriority, TrafficScenario, TunStack,
+};
+use crate::parser::{
+    assign_unique_readable_tags, deduplicate_display_names, parse_subscription_text,
+    populate_node_display_metadata,
+};
+use crate::runner::Paths;
+use crate::singbox_gen::random_hex;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+pub fn default_variant_a_apps() -> Vec<AppRuleEntry> {
+    Vec::new()
+}
+
+pub fn default_variant_b_excluded_apps() -> Vec<AppRuleEntry> {
+    vec![
+        AppRuleEntry {
+            id: "b-steam".into(),
+            label: "Steam (клиент и загрузки)".into(),
+            kind: AppMatchKind::ProcessPathRegex,
+            pattern: r"(?i).*\\steam\\.*\.exe$".into(),
+            enabled: true,
+        },
+        AppRuleEntry {
+            id: "b-cs2".into(),
+            label: "Counter-Strike 2".into(),
+            kind: AppMatchKind::ProcessName,
+            pattern: "cs2.exe".into(),
+            enabled: true,
+        },
+        AppRuleEntry {
+            id: "b-faceit".into(),
+            label: "FACEIT Client / AC".into(),
+            kind: AppMatchKind::ProcessName,
+            pattern: "faceitclient.exe".into(),
+            enabled: true,
+        },
+        AppRuleEntry {
+            id: "b-qbit".into(),
+            label: "qBittorrent".into(),
+            kind: AppMatchKind::ProcessName,
+            pattern: "qbittorrent.exe".into(),
+            enabled: true,
+        },
+    ]
+}
+
+fn generate_device_hwid() -> String {
+    random_hex(16)
+}
+
+const DEFAULT_GEMINI_US_DOMAINS: &[&str] = &[
+    "google.com",
+    "gemini.google.com",
+    "clients6.google.com",
+    "ogs.google.com",
+    "aistudio.google.com",
+    "generativelanguage.googleapis.com",
+    "proactivebackend-pa.googleapis.com",
+    "geller-pa.googleapis.com",
+    "aisandbox-pa.googleapis.com",
+    "notebooklm.google.com",
+    "jules.google.com",
+];
+
+fn ensure_user_us_domains_migrated(paths: &Paths) {
+    let us_path = paths.root.join("rules").join("user-us.json");
+    if !us_path.exists() {
+        let initial = json!({
+            "version": 3,
+            "rules": [{
+                "domain_suffix": DEFAULT_GEMINI_US_DOMAINS
+            }]
+        });
+        if let Ok(s) = serde_json::to_string_pretty(&initial) {
+            let _ = atomic_write_with_retry(&us_path, s.as_bytes());
+        }
+        return;
+    }
+
+    for dom in DEFAULT_GEMINI_US_DOMAINS {
+        let _ = add_user_rule_domain(paths, "us", dom);
+    }
+}
+
+pub fn reset_user_rule_files_to_defaults(paths: &Paths) -> Result<(), String> {
+    let dst_rules = paths.root.join("rules");
+    fs::create_dir_all(&dst_rules)
+        .map_err(|e| format!("Не удалось создать папку rules: {e}"))?;
+
+    let src_rules = paths.bin_root.join("rules");
+    let user_files = [
+        "user-direct.json",
+        "user-eu.json",
+        "user-us.json",
+        "user-block.json",
+    ];
+
+    if paths.root != paths.bin_root && src_rules.is_dir() {
+        for name in user_files {
+            let src = src_rules.join(name);
+            let dst = dst_rules.join(name);
+            if src.is_file() {
+                let data = fs::read(&src)
+                    .map_err(|e| format!("Не удалось прочитать {}: {e}", src.display()))?;
+                atomic_write_with_retry(&dst, &data)?;
+                continue;
+            }
+            let empty = json!({ "version": 3, "rules": [{ "domain_suffix": [] }] });
+            if let Ok(s) = serde_json::to_string_pretty(&empty) {
+                atomic_write_with_retry(&dst, s.as_bytes())?;
+            }
+        }
+        return Ok(());
+    }
+
+    for name in ["user-direct.json", "user-eu.json", "user-block.json"] {
+        let dst = dst_rules.join(name);
+        let empty = json!({ "version": 3, "rules": [{ "domain_suffix": [] }] });
+        if let Ok(s) = serde_json::to_string_pretty(&empty) {
+            atomic_write_with_retry(&dst, s.as_bytes())?;
+        }
+    }
+    let us_dst = dst_rules.join("user-us.json");
+    let us_default = json!({
+        "version": 3,
+        "rules": [{ "domain_suffix": DEFAULT_GEMINI_US_DOMAINS }]
+    });
+    if let Ok(s) = serde_json::to_string_pretty(&us_default) {
+        atomic_write_with_retry(&us_dst, s.as_bytes())?;
+    }
+    Ok(())
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            mode: AppMode::Tun,
+            stack: TunStack::Gvisor,
+            route_policy: RoutePolicy::VariantA,
+            direct_dns: "77.88.8.8".to_string(),
+            device_hwid: generate_device_hwid(),
+            gemini_domains_migrated_v1: true,
+            us_cleaned_2ip_v1: true,
+            google_ai_migrated_v1: true,
+            minimize_to_tray: true,
+            auto_connect_on_launch: false,
+            auto_update_subscriptions: true,
+            sub_update_interval_hours: 24,
+            active_scenario: TrafficScenario::Normal,
+            selected_main_tag: None,
+            selected_bypass_tag: None,
+            selected_ai_tag: None,
+            subscriptions: Vec::new(),
+            role_overrides: HashMap::new(),
+            variant_a_apps: default_variant_a_apps(),
+            variant_b_excluded_apps: default_variant_b_excluded_apps(),
+        }
+    }
+}
+
+pub fn load_state(paths: &Paths) -> AppState {
+    if let Ok(raw) = fs::read_to_string(&paths.state_file) {
+        let trimmed = raw.trim_start_matches('\u{feff}');
+        if let Ok(mut st) = serde_json::from_str::<AppState>(trimmed) {
+            let mut dirty = false;
+            if st.device_hwid.trim().is_empty() {
+                st.device_hwid = generate_device_hwid();
+                dirty = true;
+            }
+            if !st.gemini_domains_migrated_v1 {
+                ensure_user_us_domains_migrated(paths);
+                st.gemini_domains_migrated_v1 = true;
+                dirty = true;
+            }
+            if !st.us_cleaned_2ip_v1 {
+                let _ = remove_user_rule_domain(paths, "us", "2ip.ru");
+                let _ = remove_user_rule_domain(paths, "us", "2ip.io");
+                st.us_cleaned_2ip_v1 = true;
+                dirty = true;
+            }
+            if !st.google_ai_migrated_v1 {
+                let _ = add_user_rule_domain(paths, "us", "google.com");
+                st.google_ai_migrated_v1 = true;
+                dirty = true;
+            }
+            for sub in &mut st.subscriptions {
+                if sub.ua_profile.trim().is_empty() {
+                    sub.ua_profile = "happ".to_string();
+                    dirty = true;
+                }
+                if !sub.priority_manual && sub.userinfo.is_some() {
+                    let prev = sub.priority;
+                    crate::subscriptions::apply_fetched_userinfo(sub, None);
+                    if sub.priority != prev {
+                        dirty = true;
+                    }
+                }
+            }
+            if dirty {
+                let _ = save_state(paths, &st);
+            }
+            return st;
+        }
+    }
+    ensure_user_us_domains_migrated(paths);
+    let st = AppState::default();
+    let _ = save_state(paths, &st);
+    st
+}
+
+pub fn save_state(paths: &Paths, state: &AppState) -> Result<(), String> {
+    fs::create_dir_all(&paths.data_dir)
+        .map_err(|e| format!("Не удалось создать папку data: {e}"))?;
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("Ошибка сериализации state.json: {e}"))?;
+    atomic_write_with_retry(&paths.state_file, json.as_bytes())
+}
+
+/// Atomic file write with retry loop against Windows ERROR_SHARING_VIOLATION
+/// when sing-box fsnotify reads the file concurrently.
+pub fn atomic_write_with_retry(target: &Path, content: &[u8]) -> Result<(), String> {
+    let tmp = target.with_extension("json.tmp");
+    fs::write(&tmp, content).map_err(|e| format!("Ошибка записи {}: {e}", tmp.display()))?;
+
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // On Windows rename over existing can fail on sharing violation; fallback copy+remove
+                if fs::write(target, content).is_ok() {
+                    let _ = fs::remove_file(&tmp);
+                    return Ok(());
+                }
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "Не удалось атомарно обновить {}: {:?}",
+        target.display(),
+        last_err
+    ))
+}
+
+pub fn resolve_nodes_from_state(paths: &Paths, state: &AppState) -> Result<(Vec<Node>, bool), String> {
+    let mut all_nodes: Vec<Node> = Vec::new();
+    let mut using_templates = false;
+
+    for sub in &state.subscriptions {
+        if sub.raw_content.trim().is_empty() {
+            continue;
+        }
+        if let Ok(mut parsed) = parse_subscription_text(&sub.raw_content) {
+            let is_res = sub.priority == SubscriptionPriority::Reserve;
+            for node in &mut parsed {
+                node.subscription_id = sub.id.clone();
+                node.subscription_name = sub.name.clone();
+                node.is_reserve = is_res;
+            }
+            all_nodes.append(&mut parsed);
+        }
+    }
+
+    if all_nodes.is_empty() {
+        if paths.default_input.is_file() {
+            using_templates = true;
+            let raw = fs::read_to_string(&paths.default_input).map_err(|e| {
+                format!(
+                    "Не удалось прочитать {}: {e}",
+                    paths.default_input.display()
+                )
+            })?;
+            all_nodes = parse_subscription_text(&raw)?;
+            for node in &mut all_nodes {
+                node.subscription_id = "template".to_string();
+                node.subscription_name = "Шаблон".to_string();
+                node.is_reserve = false;
+            }
+        } else {
+            return Err(
+                "Нет активных подписок. Добавьте ссылку во вкладке «Серверы и подписки»."
+                    .to_string(),
+            );
+        }
+    }
+
+    // Re-assign stable sequential IDs, manual role overrides, clean display names, and globally unique tags
+    for (idx, node) in all_nodes.iter_mut().enumerate() {
+        node.id = format!("node-{idx}");
+        if let Some(ov) = state.role_overrides.get(&node.key) {
+            node.role = match ov {
+                RoleOverride::Auto => node.auto_role,
+                RoleOverride::Eu => NodeRole::Eu,
+                RoleOverride::AiUs => NodeRole::AiUs,
+                RoleOverride::Bypass => NodeRole::Bypass,
+                RoleOverride::Voice => NodeRole::Voice,
+                RoleOverride::Direct => NodeRole::Direct,
+            };
+        }
+        populate_node_display_metadata(node);
+    }
+    deduplicate_display_names(&mut all_nodes);
+    assign_unique_readable_tags(&mut all_nodes);
+    Ok((all_nodes, using_templates))
+}
+
+pub fn load_scan_cache(paths: &Paths) -> HashMap<String, NodeScanMetrics> {
+    let cache_path = paths.runtime_dir.join("scan-cache.json");
+    if let Ok(raw) = fs::read_to_string(cache_path) {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, NodeScanMetrics>>(&raw) {
+            return map;
+        }
+    }
+    HashMap::new()
+}
+
+pub fn save_scan_cache(paths: &Paths, cache: &HashMap<String, NodeScanMetrics>) {
+    let cache_path = paths.runtime_dir.join("scan-cache.json");
+    if let Ok(text) = serde_json::to_string_pretty(cache) {
+        let _ = atomic_write_with_retry(&cache_path, text.as_bytes());
+    }
+}
+
+pub fn build_node_public_views(
+    nodes: &[Node],
+    state: &AppState,
+) -> Vec<crate::models::NodePublicView> {
+    nodes
+        .iter()
+        .map(|n| {
+            let ov = state
+                .role_overrides
+                .get(&n.key)
+                .copied()
+                .unwrap_or(RoleOverride::Auto);
+            crate::models::NodePublicView {
+                id: n.id.clone(),
+                key: n.key.clone(),
+                tag: n.tag.clone(),
+                raw_name: n.name.clone(),
+                display_name: if n.display_name.is_empty() {
+                    n.name.clone()
+                } else {
+                    n.display_name.clone()
+                },
+                country_code: if n.country_code.is_empty() {
+                    "WW".to_string()
+                } else {
+                    n.country_code.clone()
+                },
+                country_name_ru: n.country_name_ru.clone(),
+                subscription_id: n.subscription_id.clone(),
+                subscription_name: n.subscription_name.clone(),
+                is_reserve: n.is_reserve,
+                server: n.server.clone(),
+                port: n.port,
+                auto_role: n.auto_role,
+                role: n.role,
+                override_role: ov,
+                protocol: n.protocol.clone(),
+                needs_xray_bridge: n.needs_xray_bridge,
+            }
+        })
+        .collect()
+}
+
+pub fn user_rule_path(paths: &Paths, list_name: &str) -> Result<std::path::PathBuf, String> {
+    let file = match list_name {
+        "direct" => "user-direct.json",
+        "eu" => "user-eu.json",
+        "us" => "user-us.json",
+        "block" => "user-block.json",
+        _ => return Err(format!("Неизвестный список правил: {list_name}")),
+    };
+    Ok(paths.root.join("rules").join(file))
+}
+
+pub fn normalize_domain(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("https://") {
+        s = rest.to_string();
+    } else if let Some(rest) = s.strip_prefix("http://") {
+        s = rest.to_string();
+    }
+    if let Some((host, _)) = s.split_once('/') {
+        s = host.to_string();
+    }
+    if let Some((host, _)) = s.split_once(':') {
+        s = host.to_string();
+    }
+    while let Some(rest) = s.strip_prefix("*.") {
+        s = rest.to_string();
+    }
+    let cleaned = s
+        .trim()
+        .trim_end_matches('.')
+        .to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned.contains(' ') || cleaned.contains('*') {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+pub fn read_user_rule_domains(paths: &Paths, list_name: &str) -> Result<Vec<String>, String> {
+    let path = user_rule_path(paths, list_name)?;
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("Не удалось прочитать {}: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Ошибка JSON в {}: {e}", path.display()))?;
+
+    let mut out = Vec::new();
+    if let Some(rules) = val.get("rules").and_then(|r| r.as_array()) {
+        for r in rules {
+            for field in ["domain_suffix", "domain"] {
+                if let Some(arr) = r.get(field).and_then(|a| a.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            if !out.contains(&s.to_string()) {
+                                out.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn add_user_rule_domain(
+    paths: &Paths,
+    list_name: &str,
+    raw_domain: &str,
+) -> Result<(String, Vec<String>), String> {
+    let dom = normalize_domain(raw_domain)
+        .ok_or_else(|| "Введите корректный домен (например, example.com или .ru)".to_string())?;
+    let path = user_rule_path(paths, list_name)?;
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut val: Value = if path.exists() {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| format!("Не удалось прочитать {}: {e}", path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("Ошибка JSON в {}: {e}", path.display()))?
+    } else {
+        json!({"version": 3, "rules": [{"domain_suffix": []}]})
+    };
+
+    ensure_rule_structure(&mut val);
+    let rule_obj = val["rules"][0]
+        .as_object_mut()
+        .ok_or_else(|| "Неверная структура rule_set".to_string())?;
+
+    let in_domain = rule_obj
+        .get("domain")
+        .and_then(|d| d.as_array())
+        .map(|a| a.iter().any(|x| x.as_str() == Some(dom.as_str())))
+        .unwrap_or(false);
+
+    let suffix_arr = rule_obj
+        .entry("domain_suffix")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| "domain_suffix не является массивом".to_string())?;
+
+    let already = in_domain || suffix_arr.iter().any(|x| x.as_str() == Some(dom.as_str()));
+
+    if !already {
+        suffix_arr.push(json!(dom));
+        let out_str = serde_json::to_string_pretty(&val).map_err(|e| format!("{e}"))?;
+        atomic_write_with_retry(&path, out_str.as_bytes())?;
+    }
+
+    let list = read_user_rule_domains(paths, list_name)?;
+    Ok((dom, list))
+}
+
+pub fn remove_user_rule_domain(
+    paths: &Paths,
+    list_name: &str,
+    domain: &str,
+) -> Result<Vec<String>, String> {
+    let path = user_rule_path(paths, list_name)?;
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("Не удалось прочитать {}: {e}", path.display()))?;
+    let mut val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Ошибка JSON в {}: {e}", path.display()))?;
+
+    let norm = normalize_domain(domain);
+    if let Some(rules) = val.get_mut("rules").and_then(|r| r.as_array_mut()) {
+        for r in rules {
+            for field in ["domain_suffix", "domain"] {
+                if let Some(arr) = r.get_mut(field).and_then(|a| a.as_array_mut()) {
+                    arr.retain(|x| {
+                        let s = x.as_str();
+                        s != Some(domain) && (norm.is_none() || s != norm.as_deref())
+                    });
+                }
+            }
+        }
+    }
+
+    let out_str = serde_json::to_string_pretty(&val).map_err(|e| format!("{e}"))?;
+    atomic_write_with_retry(&path, out_str.as_bytes())?;
+    read_user_rule_domains(paths, list_name)
+}
+
+fn ensure_rule_structure(val: &mut Value) {
+    if val.get("version").is_none() {
+        val["version"] = json!(3);
+    }
+    if !val.get("rules").map(|r| r.is_array()).unwrap_or(false)
+        || val["rules"].as_array().map(|a| a.is_empty()).unwrap_or(true)
+    {
+        val["rules"] = json!([{"domain_suffix": []}]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{SubscriptionEntry, SubscriptionQuota};
+
+    #[test]
+    fn load_state_auto_migrates_limited_subscription_to_reserve_when_not_manual() {
+        let tmp_root = std::env::temp_dir().join(format!("rf-vpn-test-store-{}", random_hex(4)));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let _ = fs::create_dir_all(tmp_root.join("rules"));
+        let paths = Paths::resolve_with_data_dir(Some(&tmp_root)).expect("paths should resolve");
+
+        let mut st = AppState::default();
+        st.subscriptions.push(SubscriptionEntry {
+            id: "sub-limited".into(),
+            name: "Ashley".into(),
+            source_type: "url".into(),
+            url: None,
+            raw_content: String::new(),
+            node_count: 5,
+            updated_at: Some(1700000000),
+            last_via: "direct".into(),
+            last_error: None,
+            ua_profile: "happ".into(),
+            custom_ua: String::new(),
+            priority: SubscriptionPriority::Primary,
+            priority_manual: false,
+            userinfo: Some(SubscriptionQuota {
+                upload_bytes: 0,
+                download_bytes: 500,
+                total_bytes: 53_687_091_200, // 50 GiB <= 200 GiB
+                expire_at: None,
+                fetched_at: 1700000000,
+            }),
+            update_interval_hours: None,
+        });
+        st.subscriptions.push(SubscriptionEntry {
+            id: "sub-manual".into(),
+            name: "LockedPrimary".into(),
+            source_type: "url".into(),
+            url: None,
+            raw_content: String::new(),
+            node_count: 5,
+            updated_at: Some(1700000000),
+            last_via: "direct".into(),
+            last_error: None,
+            ua_profile: "happ".into(),
+            custom_ua: String::new(),
+            priority: SubscriptionPriority::Primary,
+            priority_manual: true,
+            userinfo: Some(SubscriptionQuota {
+                upload_bytes: 0,
+                download_bytes: 500,
+                total_bytes: 53_687_091_200,
+                expire_at: None,
+                fetched_at: 1700000000,
+            }),
+            update_interval_hours: None,
+        });
+        save_state(&paths, &st).expect("save_state should succeed");
+
+        let loaded = load_state(&paths);
+        assert_eq!(loaded.subscriptions[0].priority, SubscriptionPriority::Reserve);
+        assert_eq!(loaded.subscriptions[1].priority, SubscriptionPriority::Primary);
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn google_com_added_to_us_rules_on_fresh_install_and_once_on_legacy_state() {
+        let tmp_fresh = std::env::temp_dir().join(format!("rf-vpn-test-google-fresh-{}", random_hex(4)));
+        let _ = fs::remove_dir_all(&tmp_fresh);
+        let _ = fs::create_dir_all(tmp_fresh.join("rules"));
+        let fresh_paths = Paths::resolve_with_data_dir(Some(&tmp_fresh)).expect("fresh paths");
+
+        let fresh_state = load_state(&fresh_paths);
+        assert!(fresh_state.google_ai_migrated_v1);
+        let fresh_us = read_user_rule_domains(&fresh_paths, "us").expect("read fresh us rules");
+        assert!(fresh_us.iter().any(|d| d == "google.com"));
+        let _ = fs::remove_dir_all(&tmp_fresh);
+
+        let tmp_legacy = std::env::temp_dir().join(format!("rf-vpn-test-google-legacy-{}", random_hex(4)));
+        let _ = fs::remove_dir_all(&tmp_legacy);
+        let _ = fs::create_dir_all(tmp_legacy.join("rules"));
+        let legacy_paths = Paths::resolve_with_data_dir(Some(&tmp_legacy)).expect("legacy paths");
+
+        let _ = add_user_rule_domain(&legacy_paths, "us", "gemini.google.com").unwrap();
+        let legacy = AppState {
+            google_ai_migrated_v1: false,
+            ..Default::default()
+        };
+        save_state(&legacy_paths, &legacy).expect("save legacy");
+
+        let migrated = load_state(&legacy_paths);
+        assert!(migrated.google_ai_migrated_v1);
+        let domains = read_user_rule_domains(&legacy_paths, "us").expect("read migrated us");
+        assert_eq!(domains.iter().filter(|d| d.as_str() == "google.com").count(), 1);
+
+        // Removing google.com afterward must stick because migration flag is now true.
+        let after_rm = remove_user_rule_domain(&legacy_paths, "us", "google.com").expect("remove google.com");
+        assert!(!after_rm.iter().any(|d| d == "google.com"));
+        let reloaded = load_state(&legacy_paths);
+        assert!(reloaded.google_ai_migrated_v1);
+        let final_domains = read_user_rule_domains(&legacy_paths, "us").expect("read final us");
+        assert!(!final_domains.iter().any(|d| d == "google.com"));
+        let _ = fs::remove_dir_all(&tmp_legacy);
+    }
+}

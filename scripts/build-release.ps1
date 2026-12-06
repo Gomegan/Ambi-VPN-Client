@@ -1,0 +1,183 @@
+﻿[CmdletBinding()]
+param(
+    [string]$Version = "1.0.0",
+    [switch]$SkipCargoBuild,
+    [string]$NsisPath = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+$Root = Split-Path -Parent $PSScriptRoot
+$DistDir = Join-Path $Root "dist-release"
+$StagingCommon = Join-Path $DistDir "staging-common"
+$StagingPortable = Join-Path $DistDir "staging-portable"
+$ControlJson = Join-Path $Root "runtime\control.json"
+
+function Resolve-MakeNsis {
+    param([string]$OverridePath)
+    $candidates = @()
+    if ($OverridePath) {
+        $candidates += $OverridePath
+    }
+    $cmd = Get-Command "makensis.exe" -ErrorAction SilentlyContinue
+    if ($cmd) {
+        $candidates += $cmd.Source
+    }
+    $candidates += @(
+        "C:\Program Files (x86)\NSIS\makensis.exe",
+        "C:\Program Files\NSIS\makensis.exe",
+        (Join-Path (Split-Path -Parent $Root) "tools\nsis\makensis.exe")
+    )
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) {
+            return (Resolve-Path -LiteralPath $c).Path
+        }
+    }
+    throw "makensis.exe (NSIS) не найден. Установите NSIS или передайте -NsisPath."
+}
+
+if (Test-Path -LiteralPath $ControlJson) {
+    throw "Обнаружен активный runtime\control.json! Остановите Ambi перед сборкой и заменой бинарников."
+}
+
+if (-not $SkipCargoBuild) {
+    Write-Host "[1/5] Сборка release-бинарников (ambi-ui, rf-vpn-runner)..." -ForegroundColor Cyan
+    Push-Location $Root
+    try {
+        & cargo build --release -p ambi-ui -p rf-vpn-runner
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release завершился с кодом $LASTEXITCODE"
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
+$TargetAmbi = Join-Path $Root "target\release\Ambi.exe"
+$TargetRunner = Join-Path $Root "target\release\rf-vpn-runner.exe"
+if (-not (Test-Path -LiteralPath $TargetAmbi) -or -not (Test-Path -LiteralPath $TargetRunner)) {
+    throw "Не найдены собранные release-бинарники в target\release\."
+}
+
+if (Test-Path -LiteralPath $ControlJson) {
+    throw "Обнаружен runtime\control.json перед копированием бинарников в корень проекта."
+}
+
+$RootAmbi = Join-Path $Root "Ambi.exe"
+if (-not (Test-Path -LiteralPath $RootAmbi) -or ((Get-FileHash -LiteralPath $TargetAmbi).Hash -ne (Get-FileHash -LiteralPath $RootAmbi).Hash)) {
+    Copy-Item -LiteralPath $TargetAmbi -Destination $RootAmbi -Force
+}
+$RootRunner = Join-Path $Root "rf-vpn-runner.exe"
+if (-not (Test-Path -LiteralPath $RootRunner) -or ((Get-FileHash -LiteralPath $TargetRunner).Hash -ne (Get-FileHash -LiteralPath $RootRunner).Hash)) {
+    Copy-Item -LiteralPath $TargetRunner -Destination $RootRunner -Force
+}
+
+$MakeNsis = Resolve-MakeNsis -OverridePath $NsisPath
+Write-Host "NSIS найден: $MakeNsis" -ForegroundColor DarkGray
+
+Write-Host "[2/5] Подготовка чистого staging-каталога..." -ForegroundColor Cyan
+if (Test-Path -LiteralPath $DistDir) {
+    Remove-Item -LiteralPath $DistDir -Recurse -Force
+}
+New-Item -ItemType Directory -Path $StagingCommon -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $StagingCommon "bin") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $StagingCommon "rules") -Force | Out-Null
+
+Copy-Item -LiteralPath $TargetAmbi -Destination (Join-Path $StagingCommon "Ambi.exe") -Force
+Copy-Item -LiteralPath $TargetRunner -Destination (Join-Path $StagingCommon "rf-vpn-runner.exe") -Force
+
+# Top-level release files (strictly without Start-*.cmd, Stop-VPN.cmd, templates/, data/, runtime/, src-tauri/, frontend/)
+foreach ($f in @("THIRD_PARTY_NOTICES.txt", "reset-network.ps1", "Reset-Network.cmd")) {
+    $src = Join-Path $Root $f
+    if (-not (Test-Path -LiteralPath $src)) {
+        throw "Отсутствует обязательный файл релиза: $src"
+    }
+    Copy-Item -LiteralPath $src -Destination (Join-Path $StagingCommon $f) -Force
+}
+
+# Cores
+foreach ($b in @("sing-box.exe", "xray.exe", "wintun.dll")) {
+    $src = Join-Path $Root "bin\$b"
+    if (-not (Test-Path -LiteralPath $src)) {
+        throw "Отсутствует обязательный бинарник ядра: $src"
+    }
+    Copy-Item -LiteralPath $src -Destination (Join-Path $StagingCommon "bin\$b") -Force
+}
+
+# Initial rule-sets and user rule templates
+foreach ($r in @("geoip-ru.srs", "geosite-category-ru.srs", "user-direct.json", "user-eu.json", "user-us.json", "user-block.json")) {
+    $src = Join-Path $Root "rules\$r"
+    if (-not (Test-Path -LiteralPath $src)) {
+        throw "Отсутствует файл правил: $src"
+    }
+    Copy-Item -LiteralPath $src -Destination (Join-Path $StagingCommon "rules\$r") -Force
+}
+
+# Zashboard UI (trimmed of unused heavy fonts and Earth globe textures)
+$UiSrc = Join-Path $Root "ui"
+if (Test-Path -LiteralPath $UiSrc) {
+    $UiDst = Join-Path $StagingCommon "ui"
+    Copy-Item -LiteralPath $UiSrc -Destination $UiDst -Recurse -Force
+    Get-ChildItem -LiteralPath $UiDst -Recurse -File | Where-Object {
+        $_.Name -like "SarasaUiSC-*" -or $_.Name -like "*earth*"
+    } | Remove-Item -Force
+}
+
+# Verify zero dev garbage in staging
+foreach ($forbidden in @("src-tauri", "frontend", "data", "runtime", "templates", "Start-Tray.cmd", "Start-TUN.cmd", "Start-Proxy.cmd", "Stop-VPN.cmd")) {
+    if (Test-Path -LiteralPath (Join-Path $StagingCommon $forbidden)) {
+        throw "В staging обнаружен лишний dev-артефакт: $forbidden"
+    }
+}
+
+Write-Host "[3/5] Сборка Portable ZIP..." -ForegroundColor Cyan
+Copy-Item -LiteralPath $StagingCommon -Destination $StagingPortable -Recurse -Force
+Set-Content -LiteralPath (Join-Path $StagingPortable "portable.flag") -Value "portable" -NoNewline -Encoding ASCII
+
+$PortableZipName = "Ambi-$Version-win64-portable.zip"
+$PortableZipPath = Join-Path $DistDir $PortableZipName
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $StagingPortable,
+    $PortableZipPath,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $false
+)
+
+Write-Host "[4/5] Сборка NSIS-установщика..." -ForegroundColor Cyan
+$SetupExeName = "Ambi-$Version-win64-setup.exe"
+$SetupExePath = Join-Path $DistDir $SetupExeName
+$NsiScript = Join-Path $Root "installer\ambi.nsi"
+$IconFile = Join-Path $Root "assets\icon.ico"
+
+& $MakeNsis `
+    "/INPUTCHARSET" "UTF8" `
+    "/DVERSION=$Version" `
+    "/DSTAGING_DIR=$StagingCommon" `
+    "/DOUT_FILE=$SetupExePath" `
+    "/DICON_FILE=$IconFile" `
+    "$NsiScript"
+if ($LASTEXITCODE -ne 0) {
+    throw "makensis завершился с кодом $LASTEXITCODE"
+}
+
+Write-Host "[5/5] Генерация SHA256SUMS.txt и очистка staging..." -ForegroundColor Cyan
+Remove-Item -LiteralPath $StagingCommon -Recurse -Force
+Remove-Item -LiteralPath $StagingPortable -Recurse -Force
+
+$hashLines = @()
+foreach ($artifactName in @($PortableZipName, $SetupExeName)) {
+    $artifactPath = Join-Path $DistDir $artifactName
+    if (-not (Test-Path -LiteralPath $artifactPath)) {
+        throw "Не найден релизный артефакт: $artifactPath"
+    }
+    $hash = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hashLines += "$hash  $artifactName"
+}
+$SumsPath = Join-Path $DistDir "SHA256SUMS.txt"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($SumsPath, ($hashLines -join "`n") + "`n", $utf8NoBom)
+
+Write-Host "Готово! Артефакты в $DistDir :" -ForegroundColor Green
+Get-ChildItem -LiteralPath $DistDir | Select-Object Name, Length
+Get-Content -LiteralPath $SumsPath
