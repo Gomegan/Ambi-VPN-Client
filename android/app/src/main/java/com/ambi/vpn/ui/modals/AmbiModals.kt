@@ -1,0 +1,926 @@
+package com.ambi.vpn.ui.modals
+
+import android.content.ClipboardManager
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Android
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.ambi.vpn.core.AppIconCache
+import com.ambi.vpn.core.AppSnapshot
+import com.ambi.vpn.core.InstalledAppInfo
+import com.ambi.vpn.core.NodePublicView
+import com.ambi.vpn.core.NodeRoles
+import com.ambi.vpn.core.RoleOverrides
+import com.ambi.vpn.core.RoutePolicies
+import com.ambi.vpn.core.SubscriptionPriorities
+import com.ambi.vpn.core.SubscriptionPublicView
+import com.ambi.vpn.core.TrafficScenarios
+import com.ambi.vpn.ui.theme.AmbiBadge
+import com.ambi.vpn.ui.theme.AmbiColors
+import com.ambi.vpn.ui.theme.AmbiFilterPill
+import com.ambi.vpn.ui.theme.AmbiSegmentedControl
+import com.ambi.vpn.ui.theme.BadgeTone
+import com.ambi.vpn.ui.theme.CountryCodeFlag
+import com.ambi.vpn.ui.theme.geminiBadgeLabel
+import com.ambi.vpn.ui.theme.isGeminiOk
+import com.ambi.vpn.ui.theme.nodeScanMetrics
+
+enum class PickerTarget {
+    MAIN,
+    AI,
+}
+
+@Composable
+private fun AmbiDialogContainer(
+    title: String,
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 24.dp),
+            shape = RoundedCornerShape(14.dp),
+            color = Color(0xFF1C1C21),
+            border = BorderStroke(1.dp, Color(0xFF2C2C35)),
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = title,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = AmbiColors.TextPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Закрыть",
+                            tint = AmbiColors.TextSecondary,
+                        )
+                    }
+                }
+                content()
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ambiFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedContainerColor = AmbiColors.BgSurfaceMuted,
+    unfocusedContainerColor = AmbiColors.BgSurfaceMuted,
+    focusedBorderColor = AmbiColors.BorderAccent,
+    unfocusedBorderColor = AmbiColors.BorderStrong,
+    focusedTextColor = AmbiColors.TextPrimary,
+    unfocusedTextColor = AmbiColors.TextPrimary,
+    cursorColor = AmbiColors.TextPrimary,
+    focusedPlaceholderColor = AmbiColors.TextMuted,
+    unfocusedPlaceholderColor = AmbiColors.TextMuted,
+)
+
+@Composable
+fun ServerPickerDialog(
+    snapshot: AppSnapshot,
+    target: PickerTarget,
+    onSelect: (String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var search by remember { mutableStateOf("") }
+    val isAi = target == PickerTarget.AI
+    val scen = snapshot.activeScenario
+
+    val title = when {
+        isAi -> "Сервер для ИИ и сервисов"
+        scen == TrafficScenarios.BYPASS -> "Сервер обхода блокировок"
+        else -> "Основной сервер"
+    }
+
+    val currentSelection = remember(snapshot, target) {
+        if (isAi) {
+            snapshot.selectedAiTag?.takeIf { tag ->
+                scen == TrafficScenarios.BYPASS ||
+                    snapshot.nodes.any { it.tag == tag && it.role != NodeRoles.BYPASS }
+            }
+        } else if (scen == TrafficScenarios.BYPASS) {
+            snapshot.selectedBypassTag
+        } else {
+            snapshot.selectedMainTag?.takeIf { tag ->
+                snapshot.nodes.any { it.tag == tag && it.role != NodeRoles.BYPASS }
+            }
+        }
+    }
+
+    val filtered = remember(snapshot, target, search) {
+        val q = search.trim().lowercase()
+        val base = snapshot.nodes
+            .asSequence()
+            .filter { it.role != NodeRoles.DIRECT }
+            .filter { n ->
+                if (!isAi && scen == TrafficScenarios.BYPASS) {
+                    n.role == NodeRoles.BYPASS
+                } else if (scen == TrafficScenarios.NORMAL) {
+                    n.role != NodeRoles.BYPASS
+                } else {
+                    true
+                }
+            }
+            .filter { n ->
+                q.isEmpty() ||
+                    n.displayName.lowercase().contains(q) ||
+                    n.countryNameRu.lowercase().contains(q) ||
+                    n.countryCode.lowercase().contains(q) ||
+                    n.subscriptionName.lowercase().contains(q)
+            }
+            .toList()
+
+        when {
+            isAi -> base.sortedWith(
+                compareBy<NodePublicView>(
+                    { if (isGeminiOk(nodeScanMetrics(snapshot, it))) 0 else 1 },
+                    { if (it.role == NodeRoles.AI_US) 0 else 1 },
+                    { nodeScanMetrics(snapshot, it)?.ttfbMs ?: Long.MAX_VALUE },
+                ),
+            )
+
+            scen == TrafficScenarios.BYPASS -> base.sortedWith(
+                compareBy<NodePublicView>(
+                    { if (it.role == NodeRoles.BYPASS) 0 else 1 },
+                    { if (it.isReserve) 1 else 0 },
+                    { nodeScanMetrics(snapshot, it)?.ttfbMs ?: Long.MAX_VALUE },
+                ),
+            )
+
+            else -> base.sortedWith(
+                compareBy<NodePublicView>(
+                    { if (it.isReserve) 1 else 0 },
+                    { nodeScanMetrics(snapshot, it)?.ttfbMs ?: Long.MAX_VALUE },
+                ),
+            )
+        }
+    }
+
+    AmbiDialogContainer(title = title, onDismiss = onDismiss) {
+        OutlinedTextField(
+            value = search,
+            onValueChange = { search = it },
+            placeholder = { Text("Поиск по названию или стране…", fontSize = 13.sp) },
+            singleLine = true,
+            colors = ambiFieldColors(),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        val autoSubtitle = when {
+            isAi -> "Лучший сервер для ИИ"
+            scen == TrafficScenarios.BYPASS -> "Только серверы обхода блокировок"
+            else -> "Только основные серверы (без обхода БС)"
+        }
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 380.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item {
+                val isAuto = currentSelection == null
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isAuto) Color(0xFF1C2330) else AmbiColors.BgSurface,
+                    border = BorderStroke(1.dp, if (isAuto) AmbiColors.BorderAccent else AmbiColors.BorderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelect(null) },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (isAi) {
+                            CountryCodeFlag(countryCode = "", isAi = true)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Public,
+                                contentDescription = null,
+                                tint = AmbiColors.TextSecondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Автовыбор (лучший пинг)",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AmbiColors.TextPrimary,
+                            )
+                            Text(
+                                text = autoSubtitle,
+                                fontSize = 12.sp,
+                                color = AmbiColors.TextSecondary,
+                            )
+                        }
+                        if (isAuto) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = null,
+                                tint = AmbiColors.OkText,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            items(filtered, key = { it.tag }) { node ->
+                val selected = currentSelection == node.tag
+                val metrics = nodeScanMetrics(snapshot, node)
+                val gemini = geminiBadgeLabel(metrics)
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) Color(0xFF1C2330) else AmbiColors.BgSurface,
+                    border = BorderStroke(1.dp, if (selected) AmbiColors.BorderAccent else AmbiColors.BorderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelect(node.tag) },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CountryCodeFlag(countryCode = node.countryCode, isAi = isAi)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = node.displayName,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AmbiColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${node.subscriptionName} · ${node.protocol.uppercase()}",
+                                fontSize = 11.5.sp,
+                                color = AmbiColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            metrics?.ttfbMs?.let { ms ->
+                                Text(
+                                    text = "$ms мс",
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = AmbiColors.OkText,
+                                )
+                            }
+                            if (gemini != null) {
+                                AmbiBadge(text = gemini, tone = BadgeTone.OK)
+                            } else if (node.isReserve) {
+                                AmbiBadge(text = "Резерв", tone = BadgeTone.WARN)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private val UA_PROFILE_OPTIONS = listOf(
+    "happ" to "Happ",
+    "incy" to "INCY",
+    "ambi" to "Ambi",
+    "hiddify" to "Hiddify",
+    "v2rayn" to "v2rayN",
+    "clash" to "Clash",
+    "custom" to "Свой UA",
+)
+
+@Composable
+fun SubscriptionFormDialog(
+    editSub: SubscriptionPublicView?,
+    onSaveNew: (
+        name: String,
+        sourceType: String,
+        urlOrRaw: String,
+        uaProfile: String,
+        customUa: String,
+        forceReserve: Boolean?,
+    ) -> Unit,
+    onSaveEdit: (
+        id: String,
+        name: String,
+        uaProfile: String,
+        customUa: String,
+        priorityMode: String,
+    ) -> Unit,
+    isSaving: Boolean,
+    errorMessage: String?,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val isEdit = editSub != null
+    var sourceType by remember(editSub) { mutableStateOf("url") }
+    var name by remember(editSub) { mutableStateOf(editSub?.name.orEmpty()) }
+    var urlOrRaw by remember(editSub) { mutableStateOf("") }
+    var uaProfile by remember(editSub) { mutableStateOf(editSub?.uaProfile?.ifBlank { "happ" } ?: "happ") }
+    var customUa by remember(editSub) { mutableStateOf(editSub?.customUa.orEmpty()) }
+    var priorityMode by remember(editSub) {
+        mutableStateOf(
+            when {
+                editSub == null -> "auto"
+                !editSub.priorityManual -> "auto"
+                editSub.priority == SubscriptionPriorities.RESERVE -> "reserve"
+                else -> "primary"
+            },
+        )
+    }
+
+    AmbiDialogContainer(
+        title = if (isEdit) "Настройка подписки" else "Добавить подписку",
+        onDismiss = onDismiss,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 460.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (!isEdit) {
+                AmbiSegmentedControl(
+                    items = listOf("url" to "Ссылка / incy://", "raw" to "Список узлов"),
+                    selected = sourceType,
+                    onSelect = { sourceType = it },
+                )
+            }
+
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Название (необязательно)", fontSize = 12.sp) },
+                placeholder = { Text("Из подписки", fontSize = 13.sp) },
+                singleLine = true,
+                colors = ambiFieldColors(),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (!isEdit) {
+                OutlinedTextField(
+                    value = urlOrRaw,
+                    onValueChange = { urlOrRaw = it },
+                    label = {
+                        Text(
+                            if (sourceType == "raw") "Ссылки vless://, vmess://, hy2:// или JSON"
+                            else "Ссылка подписки (https://... или incy://crypt1/...)",
+                            fontSize = 12.sp,
+                        )
+                    },
+                    maxLines = if (sourceType == "raw") 4 else 2,
+                    colors = ambiFieldColors(),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedButton(
+                    onClick = {
+                        val cm = context.getSystemService(ClipboardManager::class.java)
+                        val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                        if (!clip.isNullOrBlank()) {
+                            urlOrRaw = clip.trim()
+                        }
+                    },
+                    shape = RoundedCornerShape(9.dp),
+                    border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
+                ) {
+                    Text("Вставить из буфера обмена", fontSize = 12.5.sp)
+                }
+            }
+
+            Text("Приоритет подписки", fontSize = 12.5.sp, color = AmbiColors.TextSecondary)
+            AmbiSegmentedControl(
+                items = listOf(
+                    "auto" to "Авто",
+                    "primary" to "Основная",
+                    "reserve" to "Резервная",
+                ),
+                selected = priorityMode,
+                onSelect = { priorityMode = it },
+            )
+
+            if (!isEdit || editSub?.hasUrl == true) {
+                if (sourceType == "url" || isEdit) {
+                    Text("Профиль User-Agent", fontSize = 12.5.sp, color = AmbiColors.TextSecondary)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        for ((id, label) in UA_PROFILE_OPTIONS) {
+                            AmbiFilterPill(
+                                text = label,
+                                selected = uaProfile == id,
+                                onClick = { uaProfile = id },
+                            )
+                        }
+                    }
+
+                    if (uaProfile == "custom") {
+                        OutlinedTextField(
+                            value = customUa,
+                            onValueChange = { customUa = it },
+                            label = { Text("Свой User-Agent", fontSize = 12.sp) },
+                            singleLine = true,
+                            colors = ambiFieldColors(),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+
+            if (!errorMessage.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = AmbiColors.DangerBg,
+                    border = BorderStroke(1.dp, AmbiColors.DangerBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = errorMessage,
+                        fontSize = 12.5.sp,
+                        color = AmbiColors.DangerText,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    enabled = !isSaving,
+                    shape = RoundedCornerShape(9.dp),
+                    border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextSecondary),
+                ) {
+                    Text("Отмена")
+                }
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    onClick = {
+                        if (editSub != null) {
+                            onSaveEdit(editSub.id, name, uaProfile, customUa, priorityMode)
+                        } else {
+                            val forceReserve = when (priorityMode) {
+                                "reserve" -> true
+                                "primary" -> false
+                                else -> null
+                            }
+                            onSaveNew(name, sourceType, urlOrRaw, uaProfile, customUa, forceReserve)
+                        }
+                    },
+                    enabled = !isSaving,
+                    shape = RoundedCornerShape(9.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary),
+                ) {
+                    if (isSaving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(if (isEdit) "Сохранить" else "Добавить")
+                }
+            }
+        }
+    }
+}
+
+private val ROLE_OVERRIDE_OPTIONS = listOf(
+    RoleOverrides.AUTO to "Автоопределение" to "Определяется автоматически по названию/стране",
+    RoleOverrides.EU to "Основной (EU)" to "Участвует в обычном основном маршруте",
+    RoleOverrides.AI_US to "ИИ и сервисы" to "Отдельный маршрут для ChatGPT / Gemini / Claude",
+    RoleOverrides.BYPASS to "Обход блокировок" to "Используется только в сценарии «Обход блокировок»",
+    RoleOverrides.VOICE to "Голос / игры" to "Приоритетный узел для Discord и голосовой связи",
+    RoleOverrides.DIRECT to "Скрыть узел" to "Исключён из списков маршрутизации",
+)
+
+@Composable
+fun NodeRoleDialog(
+    node: NodePublicView,
+    onSelectRole: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AmbiDialogContainer(
+        title = "Назначение узла",
+        onDismiss = onDismiss,
+    ) {
+        Text(
+            text = node.displayName,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = AmbiColors.TextSecondary,
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 360.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            for ((pair, desc) in ROLE_OVERRIDE_OPTIONS) {
+                val (roleValue, roleTitle) = pair
+                val selected = node.overrideRole == roleValue
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (selected) Color(0xFF1C2330) else AmbiColors.BgSurface,
+                    border = BorderStroke(1.dp, if (selected) AmbiColors.BorderAccent else AmbiColors.BorderSubtle),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelectRole(roleValue) },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = selected,
+                            onClick = { onSelectRole(roleValue) },
+                            colors = RadioButtonDefaults.colors(
+                                selectedColor = AmbiColors.AccentPrimary,
+                                unselectedColor = AmbiColors.TextMuted,
+                            ),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(roleTitle, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = AmbiColors.TextPrimary)
+                            Text(desc, fontSize = 11.5.sp, color = AmbiColors.TextSecondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun InstalledAppsPickerDialog(
+    allApps: List<InstalledAppInfo>,
+    isLoading: Boolean,
+    initialSelected: Set<String>,
+    routePolicy: String,
+    onSave: (Set<String>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var search by remember { mutableStateOf("") }
+    var showSystem by remember { mutableStateOf(false) }
+    var selected by remember(initialSelected) { mutableStateOf(initialSelected) }
+    val title = if (routePolicy == RoutePolicies.VARIANT_A) {
+        "Выбрать приложения для VPN"
+    } else {
+        "Исключить приложения из VPN"
+    }
+
+    val filtered = remember(allApps, search, showSystem) {
+        val q = search.trim().lowercase()
+        allApps.filter { app ->
+            (showSystem || !app.isSystemApp || app.packageName in selected) &&
+                (q.isEmpty() || app.label.lowercase().contains(q) || app.packageName.lowercase().contains(q))
+        }
+    }
+
+    AmbiDialogContainer(title = title, onDismiss = onDismiss) {
+        OutlinedTextField(
+            value = search,
+            onValueChange = { search = it },
+            placeholder = { Text("Поиск приложения или пакета…", fontSize = 13.sp) },
+            singleLine = true,
+            colors = ambiFieldColors(),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            AmbiFilterPill(
+                text = if (showSystem) "Системные: видны" else "Системные: скрыты",
+                selected = showSystem,
+                onClick = { showSystem = !showSystem },
+            )
+            OutlinedButton(
+                onClick = { selected = emptySet() },
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextSecondary),
+            ) {
+                Text("Очистить", fontSize = 12.sp)
+            }
+        }
+
+        if (isLoading) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(220.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(color = AmbiColors.AccentPrimary)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 330.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items(filtered, key = { it.packageName }) { app ->
+                    val checked = app.packageName in selected
+                    AppPickerRow(
+                        app = app,
+                        checked = checked,
+                        onToggle = {
+                            selected = if (checked) selected - app.packageName else selected + app.packageName
+                        },
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            OutlinedButton(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(9.dp),
+                border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextSecondary),
+            ) {
+                Text("Отмена")
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = { onSave(selected) },
+                shape = RoundedCornerShape(9.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary),
+            ) {
+                Text("Готово (${selected.size})")
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppPickerRow(
+    app: InstalledAppInfo,
+    checked: Boolean,
+    onToggle: () -> Unit,
+) {
+    val context = LocalContext.current
+    var icon by remember(app.packageName) { mutableStateOf<ImageBitmap?>(AppIconCache.getCached(app.packageName)) }
+    LaunchedEffect(app.packageName) {
+        if (icon == null) {
+            icon = AppIconCache.loadIcon(context, app.packageName)
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(9.dp))
+            .background(if (checked) Color(0xFF1C2330) else Color.Transparent)
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        val bmp = icon
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = null,
+                modifier = Modifier.size(30.dp),
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Default.Android,
+                contentDescription = null,
+                tint = AmbiColors.TextMuted,
+                modifier = Modifier.size(30.dp),
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = app.label,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = AmbiColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = app.packageName,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = AmbiColors.TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Checkbox(
+            checked = checked,
+            onCheckedChange = { onToggle() },
+            colors = CheckboxDefaults.colors(
+                checkedColor = AmbiColors.AccentPrimary,
+                uncheckedColor = AmbiColors.TextMuted,
+            ),
+        )
+    }
+}
+
+@Composable
+fun ExportBackupDialog(
+    onConfirmExport: (includeSubscriptions: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var includeSubs by remember { mutableStateOf(false) }
+
+    AmbiDialogContainer(title = "Экспорт резервной копии", onDismiss = onDismiss) {
+        Text(
+            text = "В файл будут сохранены списки приложений, домены, роли серверов, DNS, стек TUN и HWID.",
+            fontSize = 13.sp,
+            color = AmbiColors.TextSecondary,
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { includeSubs = !includeSubs }
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Checkbox(
+                checked = includeSubs,
+                onCheckedChange = { includeSubs = it },
+                colors = CheckboxDefaults.colors(
+                    checkedColor = AmbiColors.AccentPrimary,
+                    uncheckedColor = AmbiColors.TextMuted,
+                ),
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = "Включить подписки и ключи доступа",
+                fontSize = 13.5.sp,
+                color = AmbiColors.TextPrimary,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            OutlinedButton(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(9.dp),
+                border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextSecondary),
+            ) {
+                Text("Отмена")
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = { onConfirmExport(includeSubs) },
+                shape = RoundedCornerShape(9.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary),
+            ) {
+                Text("Сохранить файл…")
+            }
+        }
+    }
+}
+
+@Composable
+fun ConfirmActionDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    isDanger: Boolean = false,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AmbiDialogContainer(title = title, onDismiss = onDismiss) {
+        Text(text = message, fontSize = 13.5.sp, color = AmbiColors.TextSecondary)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            OutlinedButton(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(9.dp),
+                border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextSecondary),
+            ) {
+                Text("Отмена")
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = onConfirm,
+                shape = RoundedCornerShape(9.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isDanger) AmbiColors.Danger else AmbiColors.AccentPrimary,
+                ),
+            ) {
+                Text(confirmLabel)
+            }
+        }
+    }
+}

@@ -8,6 +8,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import com.ambi.vpn.service.AmbiTileService
 import com.ambi.vpn.service.AmbiVpnService
 import com.ambi.vpn.service.ServiceIpcContract
 import kotlinx.coroutines.CoroutineScope
@@ -27,6 +28,8 @@ import java.net.Socket
 class AmbiRepository private constructor(private val appContext: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private val prefs = appContext.getSharedPreferences("ambi_android_prefs", Context.MODE_PRIVATE)
+
     private val _snapshot = MutableStateFlow<AppSnapshot?>(null)
     val snapshot: StateFlow<AppSnapshot?> = _snapshot.asStateFlow()
 
@@ -36,8 +39,17 @@ class AmbiRepository private constructor(private val appContext: Context) {
     private val _initError = MutableStateFlow<String?>(null)
     val initError: StateFlow<String?> = _initError.asStateFlow()
 
+    private val _appRulesDirty = MutableStateFlow(false)
+    val appRulesDirty: StateFlow<Boolean> = _appRulesDirty.asStateFlow()
+
+    private val _autoConnectOnLaunch = MutableStateFlow(prefs.getBoolean(PREF_AUTO_CONNECT, false))
+    val autoConnectOnLaunch: StateFlow<Boolean> = _autoConnectOnLaunch.asStateFlow()
+
     @Volatile
     private var initialized = false
+    @Volatile
+    private var appliedTunnelRulesKey: String? = null
+    private var startupAutoRefreshStarted = false
     private var activeScanJob: Job? = null
 
     private val statusReceiver = object : BroadcastReceiver() {
@@ -62,6 +74,14 @@ class AmbiRepository private constructor(private val appContext: Context) {
                 hasXrayBridge = hasXray,
                 lastError = error,
             )
+
+            if (prevPhase != phase) {
+                if (phase == TunnelPhase.DISCONNECTED || phase == TunnelPhase.ERROR) {
+                    appliedTunnelRulesKey = null
+                }
+                recomputeDirtyFlags()
+                AmbiTileService.requestTileSync(appContext)
+            }
 
             if (prevPhase != phase && (phase == TunnelPhase.CONNECTED || phase == TunnelPhase.DISCONNECTED)) {
                 scope.launch {
@@ -100,11 +120,56 @@ class AmbiRepository private constructor(private val appContext: Context) {
             _initError.value = null
             initialized = true
             syncTunnelStateFromSnapshot(snap)
+            recomputeDirtyFlags()
+            maybeRunStartupSubAutoRefresh(snap)
             snap
         } catch (t: Throwable) {
             _initError.value = t.message ?: t.toString()
             throw t
         }
+    }
+
+    private fun buildRulesKey(
+        routePolicy: String,
+        selected: List<String>,
+        excluded: List<String>,
+    ): String {
+        return "$routePolicy|${selected.sorted().joinToString(",")}|${excluded.sorted().joinToString(",")}"
+    }
+
+    private fun recomputeDirtyFlags() {
+        val phase = _tunnelState.value.phase
+        val snap = _snapshot.value
+        val applied = appliedTunnelRulesKey
+        _appRulesDirty.value = (phase == TunnelPhase.CONNECTED && snap != null && applied != null &&
+            buildRulesKey(
+                snap.routePolicy,
+                snap.androidSelectedPackages,
+                snap.androidExcludedPackages,
+            ) != applied)
+    }
+
+    private fun maybeRunStartupSubAutoRefresh(snap: AppSnapshot) {
+        if (startupAutoRefreshStarted || !snap.autoUpdateSubscriptions) return
+        startupAutoRefreshStarted = true
+        val intervalSec = snap.subUpdateIntervalHours.coerceIn(1, 168) * 3600L
+        val nowSec = System.currentTimeMillis() / 1000L
+        val staleIds = snap.subscriptions
+            .filter { it.hasUrl && it.priority == SubscriptionPriorities.PRIMARY }
+            .filter { s -> s.updatedAt == null || (nowSec - s.updatedAt) >= intervalSec }
+            .map { it.id }
+        if (staleIds.isEmpty()) return
+
+        scope.launch {
+            for (subId in staleIds) {
+                runCatching { refreshSubscription(subId) }
+            }
+        }
+    }
+
+    fun setAutoConnectOnLaunch(enabled: Boolean) {
+        prefs.edit().putBoolean(PREF_AUTO_CONNECT, enabled).apply()
+        _autoConnectOnLaunch.value = enabled
     }
 
     private fun syncTunnelStateFromSnapshot(snap: AppSnapshot) {
@@ -119,6 +184,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
             phase = inferred,
             activeScenario = snap.activeScenario,
         )
+        recomputeDirtyFlags()
     }
 
     suspend fun refreshSnapshot(refreshLive: Boolean = false): AppSnapshot {
@@ -131,8 +197,15 @@ class AmbiRepository private constructor(private val appContext: Context) {
     suspend fun connectVpn(): PreparedTunnelPlan {
         ensureInitialized()
         _tunnelState.value = _tunnelState.value.copy(phase = TunnelPhase.CONNECTING, lastError = null)
+        AmbiTileService.requestTileSync(appContext)
         return try {
             val plan = AmbiCoreBridge.prepareTunnel(mode = AppModes.TUN, scanOnly = false)
+            appliedTunnelRulesKey = buildRulesKey(
+                plan.routePolicy,
+                plan.androidSelectedPackages,
+                plan.androidExcludedPackages,
+            )
+            recomputeDirtyFlags()
             val directDns = _snapshot.value?.directDns?.ifBlank { "77.88.8.8" } ?: "77.88.8.8"
             val intent = Intent(appContext, AmbiVpnService::class.java).apply {
                 action = ServiceIpcContract.ACTION_START_VPN
@@ -146,22 +219,34 @@ class AmbiRepository private constructor(private val appContext: Context) {
             }
             plan
         } catch (t: Throwable) {
+            appliedTunnelRulesKey = null
+            recomputeDirtyFlags()
             _tunnelState.value = _tunnelState.value.copy(
                 phase = TunnelPhase.ERROR,
                 lastError = t.message ?: "Ошибка запуска VPN",
             )
+            AmbiTileService.requestTileSync(appContext)
             throw t
         }
     }
 
     suspend fun disconnectVpn() {
         _tunnelState.value = _tunnelState.value.copy(phase = TunnelPhase.STOPPING)
+        appliedTunnelRulesKey = null
+        recomputeDirtyFlags()
+        AmbiTileService.requestTileSync(appContext)
         val intent = Intent(appContext, AmbiVpnService::class.java).apply {
             action = ServiceIpcContract.ACTION_STOP
         }
         appContext.startService(intent)
         runCatching { AmbiCoreBridge.notifyTunnelStopped() }
         runCatching { refreshSnapshot(refreshLive = false) }
+    }
+
+    suspend fun reconnectVpn(): PreparedTunnelPlan {
+        disconnectVpn()
+        delay(450L)
+        return connectVpn()
     }
 
     suspend fun setScenario(scenario: String): AppSnapshot {
@@ -242,12 +327,37 @@ class AmbiRepository private constructor(private val appContext: Context) {
     suspend fun setRoutePolicy(policy: String): AppSnapshot {
         val snap = AmbiCoreBridge.setRoutePolicy(policy)
         _snapshot.value = snap
+        recomputeDirtyFlags()
         return snap
     }
 
     suspend fun setAndroidPackages(selected: List<String>, excluded: List<String>): AppSnapshot {
         val snap = AmbiCoreBridge.setAndroidPackages(selected, excluded)
         _snapshot.value = snap
+        recomputeDirtyFlags()
+        return snap
+    }
+
+    suspend fun resetSettingsToDefaults(): AppSnapshot {
+        AmbiCoreBridge.setRoutePolicy(RoutePolicies.VARIANT_B)
+        AmbiCoreBridge.setAndroidPackages(emptyList(), emptyList())
+        AmbiCoreBridge.resetDomainRules()
+        AmbiCoreBridge.selectMainNode(null)
+        AmbiCoreBridge.selectAiNode(null)
+        AmbiCoreBridge.setScenario(TrafficScenarios.NORMAL)
+        val hwid = withContext(Dispatchers.IO) {
+            RuleAssetsSeeder.computeDefaultDeviceHwid(appContext)
+        }
+        val snap = AmbiCoreBridge.updateSettings(
+            directDns = "77.88.8.8",
+            stack = TunStacks.GVISOR,
+            deviceHwid = hwid,
+            autoUpdateSubscriptions = true,
+            subUpdateIntervalHours = 24,
+        )
+        setAutoConnectOnLaunch(false)
+        _snapshot.value = snap
+        recomputeDirtyFlags()
         return snap
     }
 
@@ -419,6 +529,8 @@ class AmbiRepository private constructor(private val appContext: Context) {
     }
 
     companion object {
+        private const val PREF_AUTO_CONNECT = "auto_connect_on_launch"
+
         @Volatile
         private var instance: AmbiRepository? = null
 

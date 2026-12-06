@@ -11,30 +11,26 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -43,44 +39,75 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.ambi.vpn.core.AmbiRepository
-import com.ambi.vpn.core.AppSnapshot
-import com.ambi.vpn.core.TrafficScenarios
+import com.ambi.vpn.core.DiagnosticsReport
+import com.ambi.vpn.core.InstalledAppInfo
+import com.ambi.vpn.core.NodePublicView
+import com.ambi.vpn.core.RoutePolicies
+import com.ambi.vpn.core.SubscriptionPublicView
 import com.ambi.vpn.core.TunnelPhase
-import com.ambi.vpn.core.TunnelRuntimeState
+import com.ambi.vpn.service.AmbiTileService
+import com.ambi.vpn.ui.modals.ConfirmActionDialog
+import com.ambi.vpn.ui.modals.ExportBackupDialog
+import com.ambi.vpn.ui.modals.InstalledAppsPickerDialog
+import com.ambi.vpn.ui.modals.NodeRoleDialog
+import com.ambi.vpn.ui.modals.PickerTarget
+import com.ambi.vpn.ui.modals.ServerPickerDialog
+import com.ambi.vpn.ui.modals.SubscriptionFormDialog
+import com.ambi.vpn.ui.screens.AppsScreen
+import com.ambi.vpn.ui.screens.ConnectScreen
+import com.ambi.vpn.ui.screens.ServersScreen
+import com.ambi.vpn.ui.screens.SettingsScreen
+import com.ambi.vpn.ui.theme.AmbiColors
+import com.ambi.vpn.ui.theme.AmbiTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-private val AmbiDarkColors = darkColorScheme(
-    primary = Color(0xFF3A7AFE),
-    onPrimary = Color.White,
-    background = Color(0xFF0F1117),
-    onBackground = Color(0xFFE9ECF2),
-    surface = Color(0xFF161A23),
-    onSurface = Color(0xFFE9ECF2),
-    surfaceVariant = Color(0xFF1D2330),
-    onSurfaceVariant = Color(0xFF9AA3B5),
-    error = Color(0xFFE24C4B),
-)
+private enum class MainTab(val title: String, val icon: ImageVector) {
+    CONNECT("Подключение", Icons.Default.PowerSettingsNew),
+    SERVERS("Серверы", Icons.Default.Dns),
+    APPS("Приложения", Icons.Default.Apps),
+    SETTINGS("Настройки", Icons.Default.Settings),
+}
+
+private sealed interface ActiveModal {
+    data class ServerPicker(val target: PickerTarget) : ActiveModal
+    data class SubscriptionForm(val editSub: SubscriptionPublicView?) : ActiveModal
+    data class NodeRole(val node: NodePublicView) : ActiveModal
+    data object AppsPicker : ActiveModal
+    data object ExportBackup : ActiveModal
+    data class DeleteSubscription(val sub: SubscriptionPublicView) : ActiveModal
+    data object ResetDomains : ActiveModal
+    data object ResetSettings : ActiveModal
+}
 
 class MainActivity : ComponentActivity() {
     private val pendingDeeplink = mutableStateOf<String?>(null)
+    private val pendingAutoConnect = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        extractDeeplink(intent)?.let { pendingDeeplink.value = it }
+        handleIncomingIntent(intent)
 
         setContent {
-            MaterialTheme(colorScheme = AmbiDarkColors) {
-                AmbiBootstrapScreen(
+            AmbiTheme {
+                AmbiAppShell(
                     incomingDeeplink = pendingDeeplink.value,
                     onDeeplinkConsumed = { pendingDeeplink.value = null },
+                    tileAutoConnect = pendingAutoConnect.value,
+                    onTileAutoConnectConsumed = { pendingAutoConnect.value = false },
                 )
             }
         }
@@ -89,27 +116,68 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        extractDeeplink(intent)?.let { pendingDeeplink.value = it }
+        handleIncomingIntent(intent)
     }
 
-    private fun extractDeeplink(intent: Intent?): String? {
-        if (intent?.action != Intent.ACTION_VIEW) return null
-        return intent.dataString?.trim()?.takeIf { it.isNotEmpty() }
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(AmbiTileService.EXTRA_AUTO_CONNECT, false)) {
+            pendingAutoConnect.value = true
+        }
+        if (intent.action == Intent.ACTION_VIEW) {
+            intent.dataString?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                pendingDeeplink.value = it
+            }
+        }
     }
 }
 
 @Composable
-private fun AmbiBootstrapScreen(
+private fun AmbiAppShell(
     incomingDeeplink: String?,
     onDeeplinkConsumed: () -> Unit,
+    tileAutoConnect: Boolean,
+    onTileAutoConnectConsumed: () -> Unit,
 ) {
     val context = LocalContext.current
     val repository = remember(context) { AmbiRepository.getInstance(context) }
     val snapshot by repository.snapshot.collectAsState()
     val tunnelState by repository.tunnelState.collectAsState()
     val initError by repository.initError.collectAsState()
+    val appRulesDirty by repository.appRulesDirty.collectAsState()
+    val autoConnectOnLaunch by repository.autoConnectOnLaunch.collectAsState()
+
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    var activeTab by remember { mutableStateOf(MainTab.CONNECT) }
+    var activeModal by remember { mutableStateOf<ActiveModal?>(null) }
+
+    var subSaving by remember { mutableStateOf(false) }
+    var subError by remember { mutableStateOf<String?>(null) }
+
+    var installedApps by remember { mutableStateOf<List<InstalledAppInfo>>(emptyList()) }
+    var appsLoading by remember { mutableStateOf(false) }
+
+    var geoUpdating by remember { mutableStateOf(false) }
+    var diagnostics by remember { mutableStateOf<DiagnosticsReport?>(null) }
+    var pendingBackupJson by remember { mutableStateOf<String?>(null) }
+    var coldAutoConnectChecked by remember { mutableStateOf(false) }
+
+    fun showToast(msg: String) {
+        scope.launch {
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    fun ensureAppsLoaded() {
+        if (installedApps.isNotEmpty() || appsLoading) return
+        appsLoading = true
+        scope.launch {
+            installedApps = runCatching { repository.loadInstalledApps() }.getOrDefault(emptyList())
+            appsLoading = false
+        }
+    }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -117,12 +185,23 @@ private fun AmbiBootstrapScreen(
         if (result.resultCode == Activity.RESULT_OK) {
             scope.launch {
                 runCatching { repository.connectVpn() }.onFailure { err ->
-                    snackbarHostState.showSnackbar(err.message ?: "Не удалось запустить VPN")
+                    showToast(err.message ?: "Не удалось запустить VPN")
                 }
             }
         } else {
+            showToast("Разрешение на создание VPN не предоставлено")
+        }
+    }
+
+    fun startVpnWithPermissionCheck() {
+        val prepareIntent = VpnService.prepare(context)
+        if (prepareIntent != null) {
+            vpnPermissionLauncher.launch(prepareIntent)
+        } else {
             scope.launch {
-                snackbarHostState.showSnackbar("Разрешение на создание VPN не предоставлено")
+                runCatching { repository.connectVpn() }.onFailure { err ->
+                    showToast(err.message ?: "Не удалось подключиться")
+                }
             }
         }
     }
@@ -130,6 +209,49 @@ private fun AmbiBootstrapScreen(
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { }
+
+    val exportDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        val json = pendingBackupJson
+        pendingBackupJson = null
+        if (uri == null || json == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: error("Не удалось открыть файл для записи")
+                }
+            }.onSuccess {
+                showToast("Резервная копия сохранена")
+            }.onFailure { err ->
+                showToast(err.message ?: "Ошибка сохранения файла")
+            }
+        }
+    }
+
+    val importDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                val raw = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)
+                        ?.use { it.readText() }
+                        ?: error("Не удалось прочитать выбранный файл")
+                }
+                repository.importBackup(raw)
+            }.onSuccess { res ->
+                showToast(
+                    "Импортировано: приложений ${res.appsCount}, доменов ${res.domainsCount}, подписок ${res.subscriptionsImported}",
+                )
+            }.onFailure { err ->
+                showToast(err.message ?: "Не удалось импортировать резервную копию")
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -141,260 +263,497 @@ private fun AmbiBootstrapScreen(
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        runCatching { repository.ensureInitialized() }
+        val snap = runCatching { repository.ensureInitialized() }.getOrNull()
+        if (snap != null && !coldAutoConnectChecked) {
+            coldAutoConnectChecked = true
+            if (autoConnectOnLaunch &&
+                snap.nodes.isNotEmpty() &&
+                tunnelState.phase == TunnelPhase.DISCONNECTED &&
+                VpnService.prepare(context) == null
+            ) {
+                runCatching { repository.connectVpn() }
+            }
+        }
+    }
+
+    LaunchedEffect(activeTab) {
+        if (activeTab == MainTab.APPS) {
+            ensureAppsLoaded()
+        }
     }
 
     LaunchedEffect(incomingDeeplink) {
         val uri = incomingDeeplink ?: return@LaunchedEffect
         onDeeplinkConsumed()
         runCatching { repository.importDeeplink(uri) }
-            .onSuccess { snackbarHostState.showSnackbar("Подписка импортирована") }
-            .onFailure { err -> snackbarHostState.showSnackbar(err.message ?: "Ошибка импорта") }
+            .onSuccess {
+                activeTab = MainTab.SERVERS
+                showToast("Подписка импортирована")
+            }
+            .onFailure { err ->
+                showToast(err.message ?: "Не удалось импортировать ссылку")
+            }
+    }
+
+    LaunchedEffect(tileAutoConnect) {
+        if (!tileAutoConnect) return@LaunchedEffect
+        onTileAutoConnectConsumed()
+        val snap = runCatching { repository.ensureInitialized() }.getOrNull()
+        if (snap != null && snap.nodes.isNotEmpty() && tunnelState.phase == TunnelPhase.DISCONNECTED) {
+            startVpnWithPermissionCheck()
+        }
     }
 
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF0F1117))
+            .background(AmbiColors.BgApp)
             .systemBarsPadding(),
-        containerColor = Color(0xFF0F1117),
+        containerColor = AmbiColors.BgApp,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        bottomBar = {
+            Column {
+                HorizontalDivider(color = AmbiColors.BorderSubtle)
+                NavigationBar(
+                    containerColor = AmbiColors.BgNav,
+                    contentColor = AmbiColors.TextPrimary,
+                ) {
+                    for (tab in MainTab.entries) {
+                        val selected = activeTab == tab
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = { activeTab = tab },
+                            icon = {
+                                Icon(
+                                    imageVector = tab.icon,
+                                    contentDescription = tab.title,
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = tab.title,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = AmbiColors.TextPrimary,
+                                selectedTextColor = AmbiColors.TextPrimary,
+                                unselectedIconColor = AmbiColors.TextMuted,
+                                unselectedTextColor = AmbiColors.TextMuted,
+                                indicatorColor = AmbiColors.BgElevated,
+                            ),
+                        )
+                    }
+                }
+            }
+        },
     ) { innerPadding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(innerPadding),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Ambi VPN",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFFE9ECF2),
-                )
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = Color(0xFF1D2330),
-                ) {
-                    Text(
-                        text = if (tunnelState.hasXrayBridge) "sing-box + Xray" else "sing-box",
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color(0xFF9AA3B5),
-                    )
-                }
-            }
-
-            if (initError != null) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF2B181C)),
-                    border = BorderStroke(1.dp, Color(0xFFE24C4B)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = "Ошибка ядра: $initError",
-                        modifier = Modifier.padding(14.dp),
-                        color = Color(0xFFFFB4B4),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-            }
-
-            ConnectionSummaryCard(
-                snapshot = snapshot,
-                tunnelState = tunnelState,
-                onConnectClick = {
-                    val isBusy = tunnelState.phase == TunnelPhase.CONNECTED ||
-                        tunnelState.phase == TunnelPhase.CONNECTING
-                    if (isBusy) {
-                        scope.launch { repository.disconnectVpn() }
-                    } else {
-                        val prepareIntent = VpnService.prepare(context)
-                        if (prepareIntent != null) {
-                            vpnPermissionLauncher.launch(prepareIntent)
+            when (activeTab) {
+                MainTab.CONNECT -> ConnectScreen(
+                    snapshot = snapshot,
+                    tunnelState = tunnelState,
+                    appRulesDirty = appRulesDirty,
+                    initError = initError,
+                    onToggleConnect = {
+                        val busy = tunnelState.phase == TunnelPhase.CONNECTED ||
+                            tunnelState.phase == TunnelPhase.CONNECTING
+                        if (busy) {
+                            scope.launch { repository.disconnectVpn() }
                         } else {
-                            scope.launch {
-                                runCatching { repository.connectVpn() }.onFailure { err ->
-                                    snackbarHostState.showSnackbar(err.message ?: "Ошибка подключения")
-                                }
+                            startVpnWithPermissionCheck()
+                        }
+                    },
+                    onReconnect = {
+                        scope.launch {
+                            runCatching { repository.reconnectVpn() }
+                                .onFailure { showToast(it.message ?: "Ошибка переподключения") }
+                        }
+                    },
+                    onScenarioChange = { scenario ->
+                        scope.launch {
+                            runCatching { repository.setScenario(scenario) }
+                                .onFailure { showToast(it.message ?: "Не удалось переключить сценарий") }
+                        }
+                    },
+                    onRoutePolicyChange = { policy ->
+                        scope.launch {
+                            runCatching { repository.setRoutePolicy(policy) }
+                                .onFailure { showToast(it.message ?: "Не удалось сменить политику") }
+                        }
+                    },
+                    onOpenPicker = { target ->
+                        activeModal = ActiveModal.ServerPicker(target)
+                    },
+                    onOpenAppsTab = { activeTab = MainTab.APPS },
+                )
+
+                MainTab.SERVERS -> ServersScreen(
+                    snapshot = snapshot,
+                    onOpenAddSubscription = {
+                        subError = null
+                        activeModal = ActiveModal.SubscriptionForm(editSub = null)
+                    },
+                    onOpenEditSubscription = { sub ->
+                        subError = null
+                        activeModal = ActiveModal.SubscriptionForm(editSub = sub)
+                    },
+                    onRefreshSubscription = { id ->
+                        scope.launch {
+                            runCatching { repository.refreshSubscription(id) }
+                                .onSuccess { showToast("Подписка обновлена") }
+                                .onFailure { showToast(it.message ?: "Ошибка обновления") }
+                        }
+                    },
+                    onRefreshAllSubscriptions = {
+                        scope.launch {
+                            runCatching { repository.refreshAllSubscriptions() }
+                                .onSuccess { showToast("Подписки обновлены") }
+                                .onFailure { showToast(it.message ?: "Ошибка обновления подписок") }
+                        }
+                    },
+                    onRequestDeleteSubscription = { sub ->
+                        activeModal = ActiveModal.DeleteSubscription(sub)
+                    },
+                    onStartScan = { kind, nodeTag ->
+                        scope.launch {
+                            runCatching { repository.startScan(kind, nodeTag) }
+                                .onFailure { showToast(it.message ?: "Не удалось запустить проверку") }
+                        }
+                    },
+                    onStopScan = {
+                        scope.launch { repository.stopScan() }
+                    },
+                    onSelectMainNode = { tag ->
+                        scope.launch {
+                            runCatching { repository.selectMainNode(tag) }
+                                .onFailure { showToast(it.message ?: "Не удалось выбрать сервер") }
+                        }
+                    },
+                    onSelectAiNode = { tag ->
+                        scope.launch {
+                            runCatching { repository.selectAiNode(tag) }
+                                .onFailure { showToast(it.message ?: "Не удалось выбрать ИИ-сервер") }
+                        }
+                    },
+                    onOpenNodeRole = { node ->
+                        activeModal = ActiveModal.NodeRole(node)
+                    },
+                )
+
+                MainTab.APPS -> AppsScreen(
+                    snapshot = snapshot,
+                    installedApps = installedApps,
+                    appRulesDirty = appRulesDirty,
+                    onRoutePolicyChange = { policy ->
+                        scope.launch {
+                            runCatching { repository.setRoutePolicy(policy) }
+                                .onFailure { showToast(it.message ?: "Не удалось сменить политику") }
+                        }
+                    },
+                    onOpenAppsPicker = {
+                        ensureAppsLoaded()
+                        activeModal = ActiveModal.AppsPicker
+                    },
+                    onUpdatePackages = { selected, excluded ->
+                        scope.launch {
+                            runCatching { repository.setAndroidPackages(selected, excluded) }
+                                .onFailure { showToast(it.message ?: "Не удалось сохранить список") }
+                        }
+                    },
+                    onReconnect = {
+                        scope.launch {
+                            runCatching { repository.reconnectVpn() }
+                                .onFailure { showToast(it.message ?: "Ошибка переподключения") }
+                        }
+                    },
+                    onAddDomainRule = { listName, domain ->
+                        scope.launch {
+                            runCatching { repository.addDomainRule(listName, domain) }
+                                .onFailure { showToast(it.message ?: "Некорректный домен") }
+                        }
+                    },
+                    onRemoveDomainRule = { listName, domain ->
+                        scope.launch {
+                            runCatching { repository.removeDomainRule(listName, domain) }
+                                .onFailure { showToast(it.message ?: "Не удалось удалить правило") }
+                        }
+                    },
+                    onRequestResetDomains = { activeModal = ActiveModal.ResetDomains },
+                    onApplyPresetMessage = { msg -> showToast(msg) },
+                )
+
+                MainTab.SETTINGS -> SettingsScreen(
+                    snapshot = snapshot,
+                    autoConnectOnLaunch = autoConnectOnLaunch,
+                    geoUpdating = geoUpdating,
+                    diagnostics = diagnostics,
+                    onSetStack = { stack ->
+                        val dns = snapshot?.directDns ?: "77.88.8.8"
+                        scope.launch {
+                            runCatching { repository.updateSettings(directDns = dns, stack = stack) }
+                                .onFailure { showToast(it.message ?: "Ошибка сохранения") }
+                        }
+                    },
+                    onSaveDirectDns = { dns ->
+                        scope.launch {
+                            runCatching { repository.updateSettings(directDns = dns) }
+                                .onSuccess { showToast("Прямой DNS обновлён") }
+                                .onFailure { showToast(it.message ?: "Некорректный DNS") }
+                        }
+                    },
+                    onSaveHwid = { hwid ->
+                        val dns = snapshot?.directDns ?: "77.88.8.8"
+                        scope.launch {
+                            runCatching { repository.updateSettings(directDns = dns, deviceHwid = hwid) }
+                                .onSuccess { showToast("HWID сохранён") }
+                                .onFailure { showToast(it.message ?: "Некорректный HWID") }
+                        }
+                    },
+                    onSetAutoConnect = { enabled ->
+                        repository.setAutoConnectOnLaunch(enabled)
+                    },
+                    onSetAutoUpdateSubs = { enabled ->
+                        val dns = snapshot?.directDns ?: "77.88.8.8"
+                        scope.launch {
+                            runCatching {
+                                repository.updateSettings(directDns = dns, autoUpdateSubscriptions = enabled)
                             }
                         }
+                    },
+                    onSetSubIntervalHours = { hours ->
+                        val dns = snapshot?.directDns ?: "77.88.8.8"
+                        scope.launch {
+                            runCatching {
+                                repository.updateSettings(directDns = dns, subUpdateIntervalHours = hours)
+                            }
+                        }
+                    },
+                    onUpdateGeoRules = {
+                        if (!geoUpdating) {
+                            geoUpdating = true
+                            scope.launch {
+                                runCatching { repository.updateGeoRules() }
+                                    .onSuccess { res ->
+                                        showToast("Базы РФ обновлены (${res.via})")
+                                    }
+                                    .onFailure { showToast(it.message ?: "Ошибка обновления баз РФ") }
+                                geoUpdating = false
+                            }
+                        }
+                    },
+                    onOpenExportBackup = { activeModal = ActiveModal.ExportBackup },
+                    onTriggerImportBackup = {
+                        importDocumentLauncher.launch(arrayOf("application/json", "*/*"))
+                    },
+                    onRequestResetSettings = { activeModal = ActiveModal.ResetSettings },
+                    onRefreshDiagnostics = {
+                        scope.launch {
+                            diagnostics = runCatching { repository.readDiagnostics(140) }.getOrNull()
+                        }
+                    },
+                    onToastMessage = { msg -> showToast(msg) },
+                )
+            }
+        }
+    }
+
+    // Active modal dispatcher
+    val snap = snapshot
+    when (val modal = activeModal) {
+        is ActiveModal.ServerPicker -> if (snap != null) {
+            ServerPickerDialog(
+                snapshot = snap,
+                target = modal.target,
+                onSelect = { tag ->
+                    activeModal = null
+                    scope.launch {
+                        val res = runCatching {
+                            if (modal.target == PickerTarget.AI) {
+                                repository.selectAiNode(tag)
+                            } else {
+                                repository.selectMainNode(tag)
+                            }
+                        }
+                        res.onFailure { showToast(it.message ?: "Не удалось выбрать сервер") }
                     }
                 },
-                onScenarioClick = { target ->
+                onDismiss = { activeModal = null },
+            )
+        }
+
+        is ActiveModal.SubscriptionForm -> {
+            SubscriptionFormDialog(
+                editSub = modal.editSub,
+                isSaving = subSaving,
+                errorMessage = subError,
+                onSaveNew = { name, sourceType, urlOrRaw, uaProfile, customUa, forceReserve ->
+                    subSaving = true
+                    subError = null
                     scope.launch {
-                        runCatching { repository.setScenario(target) }.onFailure { err ->
-                            snackbarHostState.showSnackbar(err.message ?: "Не удалось сменить режим")
+                        runCatching {
+                            repository.addSubscription(
+                                name = name,
+                                sourceType = sourceType,
+                                urlOrRaw = urlOrRaw,
+                                uaProfile = uaProfile,
+                                customUa = customUa,
+                                forceReserve = forceReserve,
+                            )
+                        }.onSuccess {
+                            subSaving = false
+                            activeModal = null
+                            showToast("Подписка добавлена")
+                        }.onFailure { err ->
+                            subSaving = false
+                            subError = err.message ?: "Ошибка добавления подписки"
                         }
                     }
                 },
+                onSaveEdit = { id, name, uaProfile, customUa, priorityMode ->
+                    subSaving = true
+                    subError = null
+                    scope.launch {
+                        runCatching {
+                            repository.updateSubscriptionMeta(id, name, uaProfile, customUa, priorityMode)
+                        }.onSuccess {
+                            subSaving = false
+                            activeModal = null
+                            showToast("Настройки подписки обновлены")
+                        }.onFailure { err ->
+                            subSaving = false
+                            subError = err.message ?: "Ошибка сохранения подписки"
+                        }
+                    }
+                },
+                onDismiss = {
+                    if (!subSaving) activeModal = null
+                },
             )
-
-            EngineStatsCard(snapshot = snapshot)
         }
-    }
-}
 
-@Composable
-private fun ConnectionSummaryCard(
-    snapshot: AppSnapshot?,
-    tunnelState: TunnelRuntimeState,
-    onConnectClick: () -> Unit,
-    onScenarioClick: (String) -> Unit,
-) {
-    val (statusTitle, statusColor) = when (tunnelState.phase) {
-        TunnelPhase.CONNECTED -> "Подключено" to Color(0xFF2CC87E)
-        TunnelPhase.CONNECTING -> "Подключение…" to Color(0xFF3A7AFE)
-        TunnelPhase.SCAN_ONLY -> "Тест серверов…" to Color(0xFFE8A938)
-        TunnelPhase.STOPPING -> "Отключение…" to Color(0xFF9AA3B5)
-        TunnelPhase.ERROR -> "Ошибка туннеля" to Color(0xFFE24C4B)
-        TunnelPhase.DISCONNECTED -> "Отключено" to Color(0xFF9AA3B5)
-    }
-
-    val activeScenario = snapshot?.activeScenario ?: tunnelState.activeScenario
-    val isConnected = tunnelState.phase == TunnelPhase.CONNECTED ||
-        tunnelState.phase == TunnelPhase.CONNECTING
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF161A23)),
-        border = BorderStroke(1.dp, Color(0xFF252B3A)),
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                text = statusTitle,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = statusColor,
+        is ActiveModal.NodeRole -> {
+            NodeRoleDialog(
+                node = modal.node,
+                onSelectRole = { role ->
+                    activeModal = null
+                    scope.launch {
+                        runCatching { repository.setNodeRole(modal.node.key, role) }
+                            .onFailure { showToast(it.message ?: "Не удалось изменить роль") }
+                    }
+                },
+                onDismiss = { activeModal = null },
             )
-
-            if (tunnelState.phase == TunnelPhase.CONNECTED) {
-                Text(
-                    text = "↓ ${formatSpeed(tunnelState.downBps)}   ↑ ${formatSpeed(tunnelState.upBps)}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Color(0xFF9AA3B5),
-                )
-            } else if (!tunnelState.lastError.isNullOrBlank()) {
-                Text(
-                    text = tunnelState.lastError,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFFFF9C9C),
-                )
-            }
-
-            Button(
-                onClick = onConnectClick,
-                enabled = snapshot != null && tunnelState.phase != TunnelPhase.STOPPING,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isConnected) Color(0xFFC94444) else Color(0xFF3A7AFE),
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-            ) {
-                Text(
-                    text = if (isConnected) "Отключить" else "Подключить",
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                ScenarioButton(
-                    label = "Обычный",
-                    selected = activeScenario == TrafficScenarios.NORMAL,
-                    modifier = Modifier.weight(1f),
-                    onClick = { onScenarioClick(TrafficScenarios.NORMAL) },
-                )
-                ScenarioButton(
-                    label = "Обход блокировок",
-                    selected = activeScenario == TrafficScenarios.BYPASS,
-                    modifier = Modifier.weight(1f),
-                    onClick = { onScenarioClick(TrafficScenarios.BYPASS) },
-                )
-            }
         }
-    }
-}
 
-@Composable
-private fun ScenarioButton(
-    label: String,
-    selected: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    OutlinedButton(
-        onClick = onClick,
-        modifier = modifier,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (selected) Color(0xFF3A7AFE) else Color(0xFF283042),
-        ),
-        colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = if (selected) Color(0xFF1D2942) else Color.Transparent,
-            contentColor = if (selected) Color(0xFFE9ECF2) else Color(0xFF9AA3B5),
-        ),
-    ) {
-        Text(text = label, maxLines = 1)
-    }
-}
-
-@Composable
-private fun EngineStatsCard(snapshot: AppSnapshot?) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF161A23)),
-        border = BorderStroke(1.dp, Color(0xFF252B3A)),
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = "Состояние ядра (каркас Этапа 4)",
-                style = MaterialTheme.typography.titleSmall,
-                color = Color(0xFFE9ECF2),
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            if (snapshot == null) {
-                Text("Инициализация Rust/Go ядер…", color = Color(0xFF9AA3B5))
+        is ActiveModal.AppsPicker -> if (snap != null) {
+            val isVarA = snap.routePolicy == RoutePolicies.VARIANT_A
+            val initialSet = if (isVarA) {
+                snap.androidSelectedPackages.toSet()
             } else {
-                val xrayNodes = snapshot.nodes.count { it.needsXrayBridge }
-                Text(
-                    text = "Подписки: ${snapshot.subscriptions.size} · Серверы: ${snapshot.nodes.size} (XHTTP/Xray: $xrayNodes)",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Color(0xFF9AA3B5),
-                )
-                Text(
-                    text = "Стек: ${snapshot.stack} · DNS: ${snapshot.directDns} · Политика: ${snapshot.routePolicy}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFF7D879B),
-                )
+                snap.androidExcludedPackages.toSet()
             }
+            InstalledAppsPickerDialog(
+                allApps = installedApps,
+                isLoading = appsLoading,
+                initialSelected = initialSet,
+                routePolicy = snap.routePolicy,
+                onSave = { chosen ->
+                    activeModal = null
+                    val sorted = chosen.sorted()
+                    val (sel, exc) = if (isVarA) {
+                        sorted to snap.androidExcludedPackages
+                    } else {
+                        snap.androidSelectedPackages to sorted
+                    }
+                    scope.launch {
+                        runCatching { repository.setAndroidPackages(sel, exc) }
+                            .onFailure { showToast(it.message ?: "Ошибка сохранения списка") }
+                    }
+                },
+                onDismiss = { activeModal = null },
+            )
         }
-    }
-}
 
-private fun formatSpeed(bps: Long): String {
-    return when {
-        bps < 1024L -> "${bps} Б/с"
-        bps < 1024L * 1024L -> "${bps / 1024L} КБ/с"
-        else -> String.format("%.1f МБ/с", bps / (1024.0 * 1024.0))
+        is ActiveModal.ExportBackup -> {
+            ExportBackupDialog(
+                onConfirmExport = { includeSubs ->
+                    activeModal = null
+                    scope.launch {
+                        runCatching { repository.exportBackup(includeSubs) }
+                            .onSuccess { res ->
+                                pendingBackupJson = res.backupJson
+                                val stamp = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+                                exportDocumentLauncher.launch("ambi-backup-$stamp.json")
+                            }
+                            .onFailure { showToast(it.message ?: "Ошибка подготовки копии") }
+                    }
+                },
+                onDismiss = { activeModal = null },
+            )
+        }
+
+        is ActiveModal.DeleteSubscription -> {
+            ConfirmActionDialog(
+                title = "Удалить подписку?",
+                message = "Подписка «${modal.sub.name}» и её серверы будут удалены с устройства.",
+                confirmLabel = "Удалить",
+                isDanger = true,
+                onConfirm = {
+                    activeModal = null
+                    scope.launch {
+                        runCatching { repository.deleteSubscription(modal.sub.id) }
+                            .onSuccess { showToast("Подписка удалена") }
+                            .onFailure { showToast(it.message ?: "Не удалось удалить") }
+                    }
+                },
+                onDismiss = { activeModal = null },
+            )
+        }
+
+        is ActiveModal.ResetDomains -> {
+            ConfirmActionDialog(
+                title = "Сбросить домены?",
+                message = "Списки пользовательских доменов (ИИ, Основной, Прямой, Блок) будут восстановлены к значениям по умолчанию.",
+                confirmLabel = "Сбросить",
+                isDanger = true,
+                onConfirm = {
+                    activeModal = null
+                    scope.launch {
+                        runCatching { repository.resetDomainRules() }
+                            .onSuccess { showToast("Списки доменов сброшены") }
+                            .onFailure { showToast(it.message ?: "Ошибка сброса") }
+                    }
+                },
+                onDismiss = { activeModal = null },
+            )
+        }
+
+        is ActiveModal.ResetSettings -> {
+            ConfirmActionDialog(
+                title = "Сбросить настройки?",
+                message = "Будут сброшены стек TUN, прямой DNS, политика приложений, домены и автоподключение. Подписки сохранятся.",
+                confirmLabel = "Сбросить",
+                isDanger = true,
+                onConfirm = {
+                    activeModal = null
+                    scope.launch {
+                        runCatching { repository.resetSettingsToDefaults() }
+                            .onSuccess { showToast("Настройки сброшены") }
+                            .onFailure { showToast(it.message ?: "Ошибка сброса настроек") }
+                    }
+                },
+                onDismiss = { activeModal = null },
+            )
+        }
+
+        null -> Unit
     }
 }

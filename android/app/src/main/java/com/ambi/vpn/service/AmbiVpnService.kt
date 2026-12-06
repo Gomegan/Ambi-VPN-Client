@@ -688,6 +688,9 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             }
         }
         sendBroadcast(intent)
+        if (downBps == 0L && upBps == 0L) {
+            AmbiTileService.requestTileSync(this)
+        }
     }
 
     private fun buildConnectedSummary(

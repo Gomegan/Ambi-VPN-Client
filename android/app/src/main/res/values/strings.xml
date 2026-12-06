@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Ambi</string>
+    <string name="qs_tile_label">Ambi VPN</string>
     <string name="notif_channel_tunnel_name">Состояние VPN Ambi</string>
     <string name="notif_status_connecting">Подключение…</string>
     <string name="notif_status_scanning">Проверка серверов…</string>
