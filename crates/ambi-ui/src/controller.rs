@@ -543,13 +543,32 @@ pub async fn select_main_node_impl(
         }
         let (nodes, _) = resolve_nodes_from_state(&shared.paths, &s)?;
         if let Some(ref tag) = target_tag {
-            if !nodes.iter().any(|n| n.tag == *tag && n.role != NodeRole::Direct) {
+            let Some(node) = nodes
+                .iter()
+                .find(|n| n.tag == *tag && n.role != NodeRole::Direct)
+            else {
                 return Err("Выбранный сервер не найден".to_string());
+            };
+            if node.role == NodeRole::Bypass {
+                if scenario_override == Some(TrafficScenario::Normal) {
+                    return Err(
+                        "Сервер обхода блокировок нельзя выбрать в обычном режиме".to_string(),
+                    );
+                }
+                s.selected_bypass_tag = Some(tag.clone());
+            } else {
+                if scenario_override == Some(TrafficScenario::Bypass) {
+                    return Err(
+                        "В режиме обхода блокировок выберите сервер с ролью «Обход»".to_string(),
+                    );
+                }
+                s.selected_main_tag = Some(tag.clone());
             }
-        }
-        match s.active_scenario {
-            TrafficScenario::Normal => s.selected_main_tag = target_tag.clone(),
-            TrafficScenario::Bypass => s.selected_bypass_tag = target_tag.clone(),
+        } else {
+            match s.active_scenario {
+                TrafficScenario::Normal => s.selected_main_tag = None,
+                TrafficScenario::Bypass => s.selected_bypass_tag = None,
+            }
         }
         let plan = build_selector_plan(&nodes, &s)?;
         if s.active_scenario == TrafficScenario::Bypass
@@ -587,8 +606,17 @@ pub async fn select_ai_node_impl(
         let mut s = load_state(&shared.paths);
         let (nodes, _) = resolve_nodes_from_state(&shared.paths, &s)?;
         if let Some(ref tag) = target_tag {
-            if !nodes.iter().any(|n| n.tag == *tag && n.role != NodeRole::Direct) {
+            let Some(node) = nodes
+                .iter()
+                .find(|n| n.tag == *tag && n.role != NodeRole::Direct)
+            else {
                 return Err("Выбранный сервер для ИИ не найден".to_string());
+            };
+            if s.active_scenario == TrafficScenario::Normal && node.role == NodeRole::Bypass {
+                return Err(
+                    "Сервер обхода блокировок нельзя назначить на ИИ в обычном режиме"
+                        .to_string(),
+                );
             }
         }
         s.selected_ai_tag = target_tag;

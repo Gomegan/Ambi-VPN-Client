@@ -186,6 +186,14 @@ fn server_card<'a>(
     } else if node.role != NodeRole::Eu {
         meta_row = meta_row.push(badge(role_label_ru(node.role).to_string(), BadgeTone::Neutral));
     }
+    if selected_main && !selected_ai {
+        let sel_label = if node.role == NodeRole::Bypass {
+            "Выбран (обход)"
+        } else {
+            "Выбран"
+        };
+        meta_row = meta_row.push(badge(sel_label.to_string(), BadgeTone::Ok));
+    }
     if let Some(g) = gemini_badge_label(metrics) {
         meta_row = meta_row.push(badge(g, BadgeTone::Ok));
     }
@@ -482,9 +490,15 @@ pub fn view_servers<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
         .iter()
         .filter(|n| match ctx.server_filter {
             ServerFilter::All => true,
-            ServerFilter::Primary => !n.is_reserve,
-            ServerFilter::Reserve => n.is_reserve,
-            ServerFilter::Ai => n.role == NodeRole::AiUs || is_gemini_ok(node_scan(ctx.snap, n)),
+            ServerFilter::Primary => {
+                !n.is_reserve && n.role != NodeRole::Bypass && n.role != NodeRole::Direct
+            }
+            ServerFilter::Reserve => n.is_reserve && n.role != NodeRole::Direct,
+            ServerFilter::Ai => {
+                (n.role == NodeRole::AiUs || is_gemini_ok(node_scan(ctx.snap, n)))
+                    && (ctx.snap.active_scenario == TrafficScenario::Bypass
+                        || n.role != NodeRole::Bypass)
+            }
             ServerFilter::Bypass => n.role == NodeRole::Bypass,
         })
         .filter(|n| {
@@ -518,13 +532,20 @@ pub fn view_servers<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
         }
     }
 
-    let selected_tag = if ctx.snap.active_scenario == TrafficScenario::Bypass {
-        ctx.snap.selected_bypass_tag.as_deref()
-    } else {
-        ctx.snap.selected_main_tag.as_deref()
-    };
     let selected_ai_tag = ctx.snap.selected_ai_tag.as_deref();
     let ai_filter_active = ctx.server_filter == ServerFilter::Ai;
+    let is_card_selected_main = |n: &NodePublicView| -> bool {
+        if n.role == NodeRole::Bypass {
+            ctx.snap.selected_bypass_tag.as_deref() == Some(n.tag.as_str())
+        } else {
+            ctx.snap.selected_main_tag.as_deref() == Some(n.tag.as_str())
+        }
+    };
+    let is_card_selected_ai = |n: &NodePublicView| -> bool {
+        selected_ai_tag == Some(n.tag.as_str())
+            && (ctx.snap.active_scenario == TrafficScenario::Bypass
+                || n.role != NodeRole::Bypass)
+    };
 
     let grid_col = if filtered.is_empty() {
         column![container(
@@ -539,8 +560,8 @@ pub fn view_servers<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
             let left = server_card(
                 ctx.snap,
                 pair[0],
-                selected_tag == Some(pair[0].tag.as_str()),
-                selected_ai_tag == Some(pair[0].tag.as_str()),
+                is_card_selected_main(pair[0]),
+                is_card_selected_ai(pair[0]),
                 ai_filter_active,
                 scan.running,
             );
@@ -548,8 +569,8 @@ pub fn view_servers<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                 server_card(
                     ctx.snap,
                     pair[1],
-                    selected_tag == Some(pair[1].tag.as_str()),
-                    selected_ai_tag == Some(pair[1].tag.as_str()),
+                    is_card_selected_main(pair[1]),
+                    is_card_selected_ai(pair[1]),
                     ai_filter_active,
                     scan.running,
                 )

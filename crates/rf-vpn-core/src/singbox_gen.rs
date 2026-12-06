@@ -119,7 +119,8 @@ pub struct SelectorPlan {
 /// Reserve/limited nodes are NEVER placed into `auto-eu` or `auto-bypass` urltest groups.
 pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorPlan, String> {
     let mut all_active_tags: Vec<String> = Vec::new();
-    let mut primary_active_tags: Vec<String> = Vec::new();
+    let mut non_bypass_active_tags: Vec<String> = Vec::new();
+    let mut primary_non_bypass_tags: Vec<String> = Vec::new();
     let mut eu_urltest_tags: Vec<String> = Vec::new();
     let mut bypass_urltest_tags: Vec<String> = Vec::new();
     let mut all_bypass_tags: Vec<String> = Vec::new();
@@ -136,8 +137,11 @@ pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorP
         let is_tiktok = node.name.to_lowercase().contains("tiktok")
             || sb_tag.to_lowercase().contains("tiktok");
         all_active_tags.push(sb_tag.clone());
-        if !node.is_reserve {
-            primary_active_tags.push(sb_tag.clone());
+        if node.role != NodeRole::Bypass {
+            non_bypass_active_tags.push(sb_tag.clone());
+            if !node.is_reserve {
+                primary_non_bypass_tags.push(sb_tag.clone());
+            }
         }
 
         match node.role {
@@ -173,15 +177,23 @@ pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorP
     }
 
     if eu_urltest_tags.is_empty() {
-        eu_urltest_tags = primary_active_tags
+        eu_urltest_tags = primary_non_bypass_tags
             .iter()
-            .filter(|t| {
-                !t.to_lowercase().contains("tiktok") && !bypass_urltest_tags.contains(*t)
-            })
+            .filter(|t| !t.to_lowercase().contains("tiktok"))
             .cloned()
             .collect();
         if eu_urltest_tags.is_empty() {
-            eu_urltest_tags = primary_active_tags.clone();
+            eu_urltest_tags = primary_non_bypass_tags.clone();
+        }
+        if eu_urltest_tags.is_empty() {
+            eu_urltest_tags = non_bypass_active_tags
+                .iter()
+                .filter(|t| !t.to_lowercase().contains("tiktok"))
+                .cloned()
+                .collect();
+        }
+        if eu_urltest_tags.is_empty() {
+            eu_urltest_tags = non_bypass_active_tags.clone();
         }
     }
 
@@ -235,24 +247,35 @@ pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorP
         push_unique(&mut voice_outbounds, t.clone());
     }
 
-    let fallback_eu = if has_auto_eu {
-        "auto-eu".to_string()
+    let fallback_normal_eu: Option<String> = if has_auto_eu {
+        Some("auto-eu".to_string())
     } else {
-        eu_outbounds[0].clone()
+        non_bypass_active_tags.first().cloned()
     };
 
     let (eu_target, ai_target, voice_target) = match state.active_scenario {
         TrafficScenario::Normal => {
+            let Some(norm_fallback) = fallback_normal_eu.clone() else {
+                return Err("Нет ни одного обычного (не-Обход) сервера. Переключите сценарий на «Обход блокировок» или добавьте обычный сервер.".to_string());
+            };
             let eu = state
                 .selected_main_tag
                 .as_deref()
-                .filter(|tag| eu_outbounds.iter().any(|x| x == tag))
+                .filter(|tag| {
+                    *tag != "auto-bypass"
+                        && !all_bypass_tags.iter().any(|b| b == *tag)
+                        && eu_outbounds.iter().any(|x| x == tag)
+                })
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| fallback_eu.clone());
+                .unwrap_or(norm_fallback);
             let ai = state
                 .selected_ai_tag
                 .as_deref()
-                .filter(|tag| ai_outbounds.iter().any(|x| x == tag))
+                .filter(|tag| {
+                    *tag != "auto-bypass"
+                        && !all_bypass_tags.iter().any(|b| b == *tag)
+                        && ai_outbounds.iter().any(|x| x == tag)
+                })
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| {
                     primary_ai_tags
@@ -270,7 +293,10 @@ pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorP
             let manual_bypass = state
                 .selected_bypass_tag
                 .as_deref()
-                .filter(|tag| eu_outbounds.iter().any(|x| x == tag))
+                .filter(|tag| {
+                    all_bypass_tags.iter().any(|b| b == *tag)
+                        && eu_outbounds.iter().any(|x| x == tag)
+                })
                 .map(|s| s.to_string());
             if let Some(tag) = manual_bypass {
                 let ai_route = if has_auto_bypass && all_bypass_tags.iter().all(|b| b != &tag) {
@@ -297,8 +323,9 @@ pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorP
                     "auto-bypass".to_string(),
                 )
             } else {
+                let fb = fallback_normal_eu.unwrap_or_else(|| eu_outbounds[0].clone());
                 // Never auto-switch onto Reserve without explicit user action
-                (fallback_eu.clone(), "proxy-eu".to_string(), "proxy-eu".to_string())
+                (fb, "proxy-eu".to_string(), "proxy-eu".to_string())
             }
         }
     };
@@ -929,5 +956,31 @@ mod tests {
                 .any(|r| r["inbound"] == json!(["tun-in"]) && r["server"] == "dns-direct"),
             "empty VariantA must direct all tun-in DNS queries"
         );
+    }
+
+    #[test]
+    fn normal_scenario_never_uses_bypass_nodes_even_if_selected_or_fallback() {
+        let state_with_normal = AppState {
+            active_scenario: TrafficScenario::Normal,
+            selected_main_tag: Some("wl-poland".to_string()),
+            selected_ai_tag: Some("wl-poland".to_string()),
+            ..AppState::default()
+        };
+
+        let bypass_only = vec![mk_node("n1", "wl-poland", NodeRole::Bypass, false)];
+
+        let err = build_selector_plan(&bypass_only, &state_with_normal)
+            .expect_err("Normal mode must refuse to run with only Bypass nodes");
+        assert!(err.contains("Обход блокировок"), "unexpected err: {err}");
+
+        let mixed = vec![
+            bypass_only[0].clone(),
+            mk_node("n2", "eu-de", NodeRole::Eu, false),
+        ];
+
+        let plan = build_selector_plan(&mixed, &state_with_normal).unwrap();
+        assert_eq!(plan.eu_target, "auto-eu");
+        assert_eq!(plan.ai_target, "proxy-eu");
+        assert!(plan.has_auto_eu);
     }
 }

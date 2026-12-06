@@ -74,11 +74,23 @@ fn view_picker_modal<'a>(
     };
 
     let current_sel = if is_ai {
-        ctx.snap.selected_ai_tag.as_deref()
+        ctx.snap.selected_ai_tag.as_deref().filter(|tag| {
+            scen == TrafficScenario::Bypass
+                || ctx
+                    .snap
+                    .nodes
+                    .iter()
+                    .any(|n| n.tag == *tag && n.role != NodeRole::Bypass)
+        })
     } else if scen == TrafficScenario::Bypass {
         ctx.snap.selected_bypass_tag.as_deref()
     } else {
-        ctx.snap.selected_main_tag.as_deref()
+        ctx.snap.selected_main_tag.as_deref().filter(|tag| {
+            ctx.snap
+                .nodes
+                .iter()
+                .any(|n| n.tag == *tag && n.role != NodeRole::Bypass)
+        })
     };
 
     let search_input = text_input("Поиск по названию или стране…", search)
@@ -109,6 +121,14 @@ fn view_picker_modal<'a>(
         svg(globe_route_svg()).width(18).height(18).into()
     };
 
+    let auto_subtitle = if is_ai {
+        "Лучший сервер для ИИ"
+    } else if scen == TrafficScenario::Bypass {
+        "Только серверы обхода блокировок"
+    } else {
+        "Только основные серверы (без обхода БС)"
+    };
+
     let auto_btn = button(
         row![
             auto_lead,
@@ -117,7 +137,7 @@ fn view_picker_modal<'a>(
                     .size(14)
                     .font(font_semibold())
                     .color(TEXT_PRIMARY),
-                text("Только основные серверы")
+                text(auto_subtitle)
                     .size(12.5)
                     .color(TEXT_SECONDARY),
             ]
@@ -138,6 +158,15 @@ fn view_picker_modal<'a>(
         .nodes
         .iter()
         .filter(|n| n.role != NodeRole::Direct)
+        .filter(|n| {
+            if !is_ai && scen == TrafficScenario::Bypass {
+                n.role == NodeRole::Bypass
+            } else if scen == TrafficScenario::Normal {
+                n.role != NodeRole::Bypass
+            } else {
+                true
+            }
+        })
         .filter(|n| {
             q.is_empty()
                 || n.display_name.to_ascii_lowercase().contains(&q)

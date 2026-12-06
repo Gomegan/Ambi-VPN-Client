@@ -10,7 +10,7 @@ use crate::theme::{
 use crate::views::{badge, gemini_badge_label, is_gemini_ok, node_scan, BadgeTone, UiViewCtx};
 use iced::widget::{button, column, container, row, scrollable, space, svg, text};
 use iced::{color, Alignment, Element, Length, Theme};
-use rf_vpn_core::models::{AppMode, NodePublicView, RoutePolicy, TrafficScenario};
+use rf_vpn_core::models::{AppMode, NodePublicView, NodeRole, RoutePolicy, TrafficScenario};
 
 enum RouteMeta {
     Badge(String, BadgeTone),
@@ -228,7 +228,11 @@ pub fn view_connect<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
         ctx.snap.selected_main_tag.as_deref()
     };
     let active_eu_node = find_node(&ctx.snap.nodes, main_sel_tag)
-        .or_else(|| find_node(&ctx.snap.nodes, ctx.snap.resolved_eu_now.as_deref()));
+        .filter(|n| scen == TrafficScenario::Bypass || n.role != NodeRole::Bypass)
+        .or_else(|| {
+            find_node(&ctx.snap.nodes, ctx.snap.resolved_eu_now.as_deref())
+                .filter(|n| scen == TrafficScenario::Bypass || n.role != NodeRole::Bypass)
+        });
 
     let (main_name, main_cc, main_meta) = if let Some(n) = active_eu_node {
         let meta = ping_meta(ctx.snap, n, false);
@@ -249,12 +253,17 @@ pub fn view_connect<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
 
     // Resolve AI node summary
     let ai_sel_node = find_node(&ctx.snap.nodes, ctx.snap.selected_ai_tag.as_deref())
-        .or_else(|| find_node(&ctx.snap.nodes, ctx.snap.resolved_ai_now.as_deref()))
+        .filter(|n| scen == TrafficScenario::Bypass || n.role != NodeRole::Bypass)
         .or_else(|| {
-            ctx.snap
-                .nodes
-                .iter()
-                .find(|n| is_gemini_ok(node_scan(ctx.snap, n)) && !n.is_reserve)
+            find_node(&ctx.snap.nodes, ctx.snap.resolved_ai_now.as_deref())
+                .filter(|n| scen == TrafficScenario::Bypass || n.role != NodeRole::Bypass)
+        })
+        .or_else(|| {
+            ctx.snap.nodes.iter().find(|n| {
+                is_gemini_ok(node_scan(ctx.snap, n))
+                    && !n.is_reserve
+                    && (scen == TrafficScenario::Bypass || n.role != NodeRole::Bypass)
+            })
         });
     let (ai_name, ai_cc, ai_meta) = if let Some(n) = ai_sel_node {
         let mut m = ping_meta(ctx.snap, n, true);

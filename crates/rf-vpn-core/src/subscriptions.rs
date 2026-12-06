@@ -778,7 +778,7 @@ pub fn sanitize_header_str(raw: &str) -> String {
 pub fn resolve_user_agent(ua_profile: &str, custom_ua: &str) -> Result<String, String> {
     match ua_profile.trim().to_ascii_lowercase().as_str() {
         "incy" => Ok("INCY/3.3.6/windows".to_string()),
-        "ambi" => Ok("Ambi/1.0.1".to_string()),
+        "ambi" => Ok("Ambi/1.0.2".to_string()),
         "v2rayn" => Ok("v2rayN/7.11".to_string()),
         "hiddify" => Ok("HiddifyNext/2.5.7".to_string()),
         "clash" => Ok("clash.meta/1.18.0".to_string()),
@@ -1050,7 +1050,7 @@ mod tests {
         assert_eq!(normalize_ua_profile("INCY"), "incy");
         assert_eq!(resolve_user_agent("v2rayn", "").unwrap(), "v2rayN/7.11");
         assert_eq!(resolve_user_agent("hiddify", "").unwrap(), "HiddifyNext/2.5.7");
-        assert_eq!(resolve_user_agent("ambi", "").unwrap(), "Ambi/1.0.1");
+        assert_eq!(resolve_user_agent("ambi", "").unwrap(), "Ambi/1.0.2");
         assert_eq!(resolve_user_agent("clash", "").unwrap(), "clash.meta/1.18.0");
         assert_eq!(resolve_user_agent("flclash", "").unwrap(), "FlClash/0.8.80");
         assert_eq!(normalize_ua_profile("Ambi"), "ambi");
