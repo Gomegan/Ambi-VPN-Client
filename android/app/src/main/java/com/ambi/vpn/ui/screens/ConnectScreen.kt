@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -11,13 +12,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.Public
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -27,13 +24,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.ambi.vpn.R
 import com.ambi.vpn.core.AppSnapshot
 import com.ambi.vpn.core.NodePublicView
 import com.ambi.vpn.core.NodeRoles
@@ -50,6 +49,8 @@ import com.ambi.vpn.ui.theme.AmbiSegmentedControl
 import com.ambi.vpn.ui.theme.BadgeTone
 import com.ambi.vpn.ui.theme.CountryCodeFlag
 import com.ambi.vpn.ui.theme.MascotState
+import com.ambi.vpn.ui.theme.RouteLeadCircleIcon
+import com.ambi.vpn.ui.theme.flagDrawableRes
 import com.ambi.vpn.ui.theme.formatSpeed
 import com.ambi.vpn.ui.theme.geminiBadgeLabel
 import com.ambi.vpn.ui.theme.isGeminiOk
@@ -67,6 +68,7 @@ fun ConnectScreen(
     onRoutePolicyChange: (String) -> Unit,
     onOpenPicker: (PickerTarget) -> Unit,
     onOpenAppsTab: () -> Unit,
+    onOpenAddSubscription: () -> Unit,
 ) {
     val activeScenario = snapshot?.activeScenario ?: tunnelState.activeScenario
     val phase = tunnelState.phase
@@ -148,8 +150,11 @@ fun ConnectScreen(
                     ) {
                         Text(
                             text = "↓ ${formatSpeed(tunnelState.downBps)}   ↑ ${formatSpeed(tunnelState.upBps)}",
-                            fontSize = 13.sp,
-                            fontFamily = FontFamily.Monospace,
+                            style = TextStyle(
+                                fontSize = 13.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontFeatureSettings = "tnum",
+                            ),
                             color = AmbiColors.OkText,
                         )
                         if (tunnelState.hasXrayBridge) {
@@ -225,7 +230,7 @@ fun ConnectScreen(
                 title = if (activeScenario == TrafficScenarios.BYPASS) "Маршрут обхода" else "Основной маршрут",
                 serverName = mainName,
                 subtitle = mainSubtitle,
-                countryCode = mainNode?.countryCode ?: "EU",
+                countryCode = mainNode?.countryCode.orEmpty(),
                 isAi = false,
                 badgeText = null,
                 onClick = { onOpenPicker(PickerTarget.MAIN) },
@@ -286,6 +291,37 @@ fun ConnectScreen(
                 }
             }
 
+            if (snapshot.subscriptions.isEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = AmbiColors.AmberBg,
+                    border = BorderStroke(1.dp, AmbiColors.AmberBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "Нет подписок. Добавьте ссылку для подключения.",
+                            color = AmbiColors.AmberText,
+                            fontSize = 12.5.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(
+                            onClick = onOpenAddSubscription,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, AmbiColors.AmberBorder),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text("+ Подписка", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
             if (snapshot.routePolicy == RoutePolicies.VARIANT_A && snapshot.androidSelectedPackages.isEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -335,8 +371,9 @@ fun ConnectScreen(
                             onClick = onReconnect,
                             shape = RoundedCornerShape(8.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.BgElevated),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         ) {
-                            Text("Переподкл.", fontSize = 12.sp, color = AmbiColors.TextPrimary)
+                            Text("Переподключить", fontSize = 12.sp, color = AmbiColors.TextPrimary)
                         }
                     }
                 }
@@ -355,24 +392,16 @@ private fun RouteSelectionCard(
     badgeText: String?,
     onClick: () -> Unit,
 ) {
+    val hasCountryFlag = flagDrawableRes(countryCode) != null
     AmbiCard(onClick = onClick) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 13.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (countryCode.isNotEmpty() || isAi) {
-                CountryCodeFlag(countryCode = countryCode, isAi = isAi)
-            } else {
-                Icon(
-                    imageVector = Icons.Default.Public,
-                    contentDescription = null,
-                    tint = AmbiColors.TextSecondary,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
+            RouteLeadCircleIcon(isAi = isAi)
 
             Column(
                 modifier = Modifier.weight(1f),
@@ -383,36 +412,54 @@ private fun RouteSelectionCard(
                     fontSize = 12.sp,
                     color = AmbiColors.TextSecondary,
                 )
-                Text(
-                    text = serverName,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = AmbiColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    if (hasCountryFlag) {
+                        CountryCodeFlag(countryCode = countryCode, isAi = isAi, size = 18.dp)
+                    }
+                    Text(
+                        text = serverName,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AmbiColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = subtitle,
-                        fontSize = 12.sp,
-                        fontFamily = if (subtitle.contains("мс") || subtitle.contains("Мбит")) FontFamily.Monospace else FontFamily.SansSerif,
-                        color = AmbiColors.TextMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                     if (!badgeText.isNullOrBlank()) {
                         AmbiBadge(text = badgeText, tone = BadgeTone.OK)
+                    }
+                    val showSub = badgeText.isNullOrBlank() ||
+                        subtitle.contains("мс") ||
+                        subtitle.contains("Мбит")
+                    if (showSub) {
+                        val isMono = subtitle.contains("мс") || subtitle.contains("Мбит")
+                        Text(
+                            text = subtitle,
+                            style = TextStyle(
+                                fontSize = 12.sp,
+                                fontFamily = if (isMono) FontFamily.Monospace else FontFamily.SansSerif,
+                                fontFeatureSettings = if (isMono) "tnum" else null,
+                            ),
+                            color = if (isMono) AmbiColors.TextSecondary else AmbiColors.TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
 
             Icon(
-                imageVector = Icons.Default.ChevronRight,
+                painter = painterResource(R.drawable.ic_chevron_right),
                 contentDescription = null,
                 tint = AmbiColors.TextMuted,
+                modifier = Modifier.size(16.dp),
             )
         }
     }

@@ -31,6 +31,7 @@ import androidx.core.app.NotificationCompat
 import com.ambi.vpn.MainActivity
 import com.ambi.vpn.R
 import com.ambi.vpn.core.AmbiJson
+import com.ambi.vpn.core.AmbiRepository
 import com.ambi.vpn.core.AppModes
 import com.ambi.vpn.core.PreparedTunnelPlan
 import com.ambi.vpn.core.RoutePolicies
@@ -351,16 +352,24 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     private fun applyPerAppRules(builder: Builder, plan: PreparedTunnelPlan) {
         val selfPkg = packageName
         if (plan.routePolicy == RoutePolicies.VARIANT_A) {
-            val validSelected = plan.androidSelectedPackages
-                .asSequence()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && it != selfPkg }
-                .filter { isPackageInstalled(it) }
-                .distinct()
-                .toList()
+            val expandedSelected = LinkedHashSet<String>()
+            for (rawPkg in plan.androidSelectedPackages) {
+                val pkg = rawPkg.trim()
+                if (pkg.isEmpty() || pkg == selfPkg) continue
+                if (isPackageInstalled(pkg)) {
+                    expandedSelected.add(pkg)
+                }
+            }
+            // Google Gemini Android app (`com.google.android.apps.bard`) is a launcher trampoline
+            // whose network sockets actually run inside Google App (`com.google.android.googlequicksearchbox`).
+            if (AmbiRepository.GOOGLE_GEMINI_STUB_PKG in expandedSelected &&
+                isPackageInstalled(AmbiRepository.GOOGLE_SEARCH_HOST_PKG)
+            ) {
+                expandedSelected.add(AmbiRepository.GOOGLE_SEARCH_HOST_PKG)
+            }
 
-            if (validSelected.isNotEmpty()) {
-                for (pkg in validSelected) {
+            if (expandedSelected.isNotEmpty()) {
+                for (pkg in expandedSelected) {
                     runCatching { builder.addAllowedApplication(pkg) }
                 }
             } else {

@@ -11,23 +11,24 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.Dns
-import androidx.compose.material.icons.filled.PowerSettingsNew
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -41,10 +42,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -80,11 +82,11 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private enum class MainTab(val title: String, val icon: ImageVector) {
-    CONNECT("Подключение", Icons.Default.PowerSettingsNew),
-    SERVERS("Серверы", Icons.Default.Dns),
-    APPS("Приложения", Icons.Default.Apps),
-    SETTINGS("Настройки", Icons.Default.Settings),
+private enum class MainTab(val title: String, @DrawableRes val iconRes: Int) {
+    CONNECT("Подключение", R.drawable.ic_nav_connect),
+    SERVERS("Серверы", R.drawable.ic_nav_servers),
+    APPS("Приложения", R.drawable.ic_nav_apps),
+    SETTINGS("Настройки", R.drawable.ic_nav_settings),
 }
 
 private sealed interface ActiveModal {
@@ -171,7 +173,8 @@ private fun AmbiAppShell(
 
     fun showToast(msg: String) {
         scope.launch {
-            snackbarHostState.showSnackbar(msg)
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Short)
         }
     }
 
@@ -190,7 +193,9 @@ private fun AmbiAppShell(
         if (result.resultCode == Activity.RESULT_OK) {
             scope.launch {
                 runCatching { repository.connectVpn() }.onFailure { err ->
-                    showToast(err.message ?: "Не удалось запустить VPN")
+                    if (activeTab != MainTab.CONNECT) {
+                        showToast(err.message ?: "Не удалось запустить VPN")
+                    }
                 }
             }
         } else {
@@ -205,7 +210,9 @@ private fun AmbiAppShell(
         } else {
             scope.launch {
                 runCatching { repository.connectVpn() }.onFailure { err ->
-                    showToast(err.message ?: "Не удалось подключиться")
+                    if (activeTab != MainTab.CONNECT) {
+                        showToast(err.message ?: "Не удалось подключиться")
+                    }
                 }
             }
         }
@@ -327,7 +334,20 @@ private fun AmbiAppShell(
             .background(AmbiColors.BgApp)
             .systemBarsPadding(),
         containerColor = AmbiColors.BgApp,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        snackbarHost = {
+            SnackbarHost(hostState = snackbarHostState) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    modifier = Modifier
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .border(1.dp, Color(0xFF343846), RoundedCornerShape(10.dp)),
+                    shape = RoundedCornerShape(10.dp),
+                    containerColor = Color(0xFF22242C),
+                    contentColor = AmbiColors.TextPrimary,
+                    actionColor = AmbiColors.SpeedBlue,
+                )
+            }
+        },
         bottomBar = {
             Column {
                 HorizontalDivider(color = AmbiColors.BorderSubtle)
@@ -342,8 +362,9 @@ private fun AmbiAppShell(
                             onClick = { activeTab = tab },
                             icon = {
                                 Icon(
-                                    imageVector = tab.icon,
+                                    painter = painterResource(tab.iconRes),
                                     contentDescription = tab.title,
+                                    modifier = Modifier.size(21.dp),
                                 )
                             },
                             label = {
@@ -410,6 +431,10 @@ private fun AmbiAppShell(
                         activeModal = ActiveModal.ServerPicker(target)
                     },
                     onOpenAppsTab = { activeTab = MainTab.APPS },
+                    onOpenAddSubscription = {
+                        subError = null
+                        activeModal = ActiveModal.SubscriptionForm(editSub = null)
+                    },
                 )
 
                 MainTab.SERVERS -> ServersScreen(

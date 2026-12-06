@@ -3,11 +3,16 @@
     {
       "domain_suffix": [
         "gemini.google.com",
+        "bard.google.com",
         "clients6.google.com",
         "ogs.google.com",
         "aistudio.google.com",
         "generativelanguage.googleapis.com",
         "proactivebackend-pa.googleapis.com",
+        "robinfrontend-pa.googleapis.com",
+        "s3-pa.googleapis.com",
+        "assistant-s3-pa.googleapis.com",
+        "optimizationguide-pa.googleapis.com",
         "geller-pa.googleapis.com",
         "aisandbox-pa.googleapis.com",
         "notebooklm.google.com",
@@ -21,8 +26,13 @@
         "labs.google",
         "openai.com",
         "chatgpt.com",
+        "oaistatic.com",
+        "oaiusercontent.com",
         "anthropic.com",
         "claude.ai",
+        "perplexity.ai",
+        "grok.com",
+        "x.ai",
         "google.com",
         "mail.google.com"
       ]

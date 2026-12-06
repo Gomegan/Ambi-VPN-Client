@@ -90,11 +90,16 @@ const DEFAULT_EU_DOMAINS: &[&str] = &[
 
 const DEFAULT_GEMINI_US_DOMAINS: &[&str] = &[
     "gemini.google.com",
+    "bard.google.com",
     "clients6.google.com",
     "ogs.google.com",
     "aistudio.google.com",
     "generativelanguage.googleapis.com",
     "proactivebackend-pa.googleapis.com",
+    "robinfrontend-pa.googleapis.com",
+    "s3-pa.googleapis.com",
+    "assistant-s3-pa.googleapis.com",
+    "optimizationguide-pa.googleapis.com",
     "geller-pa.googleapis.com",
     "aisandbox-pa.googleapis.com",
     "notebooklm.google.com",
@@ -108,8 +113,13 @@ const DEFAULT_GEMINI_US_DOMAINS: &[&str] = &[
     "labs.google",
     "openai.com",
     "chatgpt.com",
+    "oaistatic.com",
+    "oaiusercontent.com",
     "anthropic.com",
     "claude.ai",
+    "perplexity.ai",
+    "grok.com",
+    "x.ai",
     "google.com",
     "mail.google.com",
 ];
@@ -280,6 +290,7 @@ impl Default for AppState {
             gemini_domains_migrated_v1: true,
             us_cleaned_2ip_v1: true,
             google_ai_migrated_v1: true,
+            mobile_ai_domains_migrated_v1: true,
             minimize_to_tray: true,
             auto_connect_on_launch: false,
             auto_update_subscriptions: true,
@@ -322,6 +333,11 @@ pub fn load_state(paths: &Paths) -> AppState {
             if !st.google_ai_migrated_v1 {
                 let _ = add_user_rule_domain(paths, "us", "google.com");
                 st.google_ai_migrated_v1 = true;
+                dirty = true;
+            }
+            if !st.mobile_ai_domains_migrated_v1 {
+                ensure_user_us_domains_migrated(paths);
+                st.mobile_ai_domains_migrated_v1 = true;
                 dirty = true;
             }
             for sub in &mut st.subscriptions {

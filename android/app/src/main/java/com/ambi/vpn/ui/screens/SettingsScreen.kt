@@ -21,9 +21,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -43,11 +40,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ambi.vpn.BuildConfig
+import com.ambi.vpn.R
 import com.ambi.vpn.core.AppSnapshot
 import com.ambi.vpn.core.DiagnosticsReport
 import com.ambi.vpn.core.RuleAssetsSeeder
@@ -164,28 +163,28 @@ fun SettingsScreen(
                     }
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Device HWID (для подписок)", fontSize = 13.sp, color = AmbiColors.TextPrimary)
+                    OutlinedTextField(
+                        value = hwidInput,
+                        onValueChange = { hwidInput = it },
+                        singleLine = true,
+                        colors = ambiFieldColors(),
+                        shape = RoundedCornerShape(9.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        OutlinedTextField(
-                            value = hwidInput,
-                            onValueChange = { hwidInput = it },
-                            singleLine = true,
-                            colors = ambiFieldColors(),
-                            shape = RoundedCornerShape(9.dp),
-                            modifier = Modifier.weight(1f),
-                        )
                         OutlinedButton(
                             onClick = { onSaveHwid(hwidInput) },
                             shape = RoundedCornerShape(9.dp),
                             border = BorderStroke(1.dp, AmbiColors.BorderStrong),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
+                            modifier = Modifier.weight(1f),
                         ) {
-                            Text("Сохр.", fontSize = 12.5.sp)
+                            Text("Сохранить", fontSize = 12.5.sp)
                         }
                         OutlinedButton(
                             onClick = {
@@ -196,8 +195,9 @@ fun SettingsScreen(
                             shape = RoundedCornerShape(9.dp),
                             border = BorderStroke(1.dp, AmbiColors.BorderStrong),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextSecondary),
+                            modifier = Modifier.weight(1f),
                         ) {
-                            Text("Сброс", fontSize = 12.5.sp)
+                            Text("Сбросить HWID", fontSize = 12.5.sp)
                         }
                     }
                 }
@@ -328,10 +328,12 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
-                    imageVector = if (diagExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    painter = painterResource(
+                        if (diagExpanded) R.drawable.ic_chevron_up else R.drawable.ic_chevron_down,
+                    ),
                     contentDescription = null,
                     tint = AmbiColors.TextSecondary,
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(16.dp),
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(

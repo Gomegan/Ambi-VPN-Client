@@ -1,13 +1,11 @@
 package com.ambi.vpn.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,16 +17,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -45,12 +36,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.ambi.vpn.R
 import com.ambi.vpn.core.AppSnapshot
 import com.ambi.vpn.core.NodePublicView
 import com.ambi.vpn.core.NodeRoles
@@ -86,6 +78,7 @@ private enum class ServerSort(val label: String) {
     SPEED("По скорости"),
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ServersScreen(
     snapshot: AppSnapshot?,
@@ -160,33 +153,38 @@ fun ServersScreen(
             )
         }
 
-        // Top action strip
+        // Top action grid (2 balanced rows — zero horizontal scrolling or clipped labels)
         item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Button(
-                    onClick = onOpenAddSubscription,
-                    shape = RoundedCornerShape(9.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Подписка", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                }
+                    Button(
+                        onClick = onOpenAddSubscription,
+                        shape = RoundedCornerShape(9.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Подписка", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
 
-                OutlinedButton(
-                    onClick = onRefreshAllSubscriptions,
-                    shape = RoundedCornerShape(9.dp),
-                    border = BorderStroke(1.dp, AmbiColors.BorderStrong),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                ) {
-                    Text("Обновить все", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    OutlinedButton(
+                        onClick = onRefreshAllSubscriptions,
+                        shape = RoundedCornerShape(9.dp),
+                        border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Обновить все", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
                 }
 
                 if (scan.running) {
@@ -194,28 +192,36 @@ fun ServersScreen(
                         onClick = onStopScan,
                         shape = RoundedCornerShape(9.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.Danger),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Остановить тест", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Остановить проверку", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
                 } else {
-                    OutlinedButton(
-                        onClick = { onStartScan("ping", null) },
-                        shape = RoundedCornerShape(9.dp),
-                        border = BorderStroke(1.dp, AmbiColors.BorderStrong),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("Пинг", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    OutlinedButton(
-                        onClick = { onStartScan("full", null) },
-                        shape = RoundedCornerShape(9.dp),
-                        border = BorderStroke(1.dp, AmbiColors.BorderStrong),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        Text("Пинг и скорость", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        OutlinedButton(
+                            onClick = { onStartScan("ping", null) },
+                            shape = RoundedCornerShape(9.dp),
+                            border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Пинг", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { onStartScan("full", null) },
+                            shape = RoundedCornerShape(9.dp),
+                            border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Пинг и скорость", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
                     }
                 }
             }
@@ -273,10 +279,12 @@ fun ServersScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
-                        imageVector = if (subsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        painter = painterResource(
+                            if (subsExpanded) R.drawable.ic_chevron_up else R.drawable.ic_chevron_down,
+                        ),
                         contentDescription = null,
                         tint = AmbiColors.TextSecondary,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(16.dp),
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
@@ -332,12 +340,10 @@ fun ServersScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     for (f in ServerFilter.entries) {
                         AmbiFilterPill(
@@ -372,7 +378,11 @@ fun ServersScreen(
             item {
                 AmbiCard(muted = true) {
                     Text(
-                        text = "Ничего не найдено по текущему фильтру.",
+                        text = if (snapshot.subscriptions.isEmpty()) {
+                            "Подписок пока нет. Нажмите «+ Подписка», чтобы добавить серверы."
+                        } else {
+                            "Ничего не найдено по текущему фильтру."
+                        },
                         fontSize = 13.sp,
                         color = AmbiColors.TextSecondary,
                         modifier = Modifier.padding(16.dp),
@@ -443,27 +453,27 @@ private fun SubscriptionCard(
                 if (sub.hasUrl) {
                     IconButton(onClick = onRefresh, modifier = Modifier.size(32.dp)) {
                         Icon(
-                            imageVector = Icons.Default.Refresh,
+                            painter = painterResource(R.drawable.ic_refresh),
                             contentDescription = "Обновить",
                             tint = AmbiColors.TextSecondary,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(17.dp),
                         )
                     }
                 }
                 IconButton(onClick = onEdit, modifier = Modifier.size(32.dp)) {
                     Icon(
-                        imageVector = Icons.Default.Tune,
+                        painter = painterResource(R.drawable.ic_gear_sm),
                         contentDescription = "Настроить",
                         tint = AmbiColors.TextSecondary,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                     )
                 }
                 IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
                     Icon(
-                        imageVector = Icons.Default.DeleteOutline,
+                        painter = painterResource(R.drawable.ic_trash),
                         contentDescription = "Удалить",
                         tint = AmbiColors.DangerText,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                     )
                 }
             }
@@ -516,6 +526,7 @@ private fun SubscriptionCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ServerCard(
     snapshot: AppSnapshot,
@@ -570,7 +581,7 @@ private fun ServerCard(
                     modifier = Modifier.size(34.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Speed,
+                        painter = painterResource(R.drawable.ic_speedometer),
                         contentDescription = "Тест скорости",
                         tint = if (scanning) AmbiColors.TextMuted else AmbiColors.TextSecondary,
                         modifier = Modifier.size(18.dp),
@@ -581,20 +592,18 @@ private fun ServerCard(
                     modifier = Modifier.size(34.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Tune,
+                        painter = painterResource(R.drawable.ic_gear_sm),
                         contentDescription = "Роль узла",
                         tint = AmbiColors.TextSecondary,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                     )
                 }
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically,
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 when {
                     metrics?.ttfbMs != null -> {

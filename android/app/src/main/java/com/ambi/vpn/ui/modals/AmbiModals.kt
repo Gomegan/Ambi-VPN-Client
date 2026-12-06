@@ -4,17 +4,19 @@ import android.content.ClipboardManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,10 +26,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Public
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -54,6 +54,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.ambi.vpn.R
 import com.ambi.vpn.core.AppIconCache
 import com.ambi.vpn.core.AppSnapshot
 import com.ambi.vpn.core.InstalledAppInfo
@@ -90,7 +92,7 @@ enum class PickerTarget {
 private fun AmbiDialogContainer(
     title: String,
     onDismiss: () -> Unit,
-    content: @Composable () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
 ) {
     Dialog(
         onDismissRequest = onDismiss,
@@ -99,14 +101,15 @@ private fun AmbiDialogContainer(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 24.dp),
+                .imePadding()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             shape = RoundedCornerShape(14.dp),
             color = Color(0xFF1C1C21),
             border = BorderStroke(1.dp, Color(0xFF2C2C35)),
         ) {
             Column(
-                modifier = Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.padding(15.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -250,6 +253,7 @@ fun ServerPickerDialog(
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
+                .weight(1f, fill = false)
                 .heightIn(max = 380.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -273,7 +277,7 @@ fun ServerPickerDialog(
                             CountryCodeFlag(countryCode = "", isAi = true)
                         } else {
                             Icon(
-                                imageVector = Icons.Default.Public,
+                                painter = painterResource(R.drawable.ic_globe_route),
                                 contentDescription = null,
                                 tint = AmbiColors.TextSecondary,
                                 modifier = Modifier.size(20.dp),
@@ -362,6 +366,17 @@ fun ServerPickerDialog(
                     }
                 }
             }
+
+            if (filtered.isEmpty() && search.isNotBlank()) {
+                item {
+                    Text(
+                        text = "Ничего не найдено по запросу «${search.trim()}»",
+                        fontSize = 13.sp,
+                        color = AmbiColors.TextMuted,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -376,6 +391,7 @@ private val UA_PROFILE_OPTIONS = listOf(
     "custom" to "Свой UA",
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SubscriptionFormDialog(
     editSub: SubscriptionPublicView?,
@@ -492,11 +508,10 @@ fun SubscriptionFormDialog(
             if (!isEdit || editSub?.hasUrl == true) {
                 if (sourceType == "url" || isEdit) {
                     Text("Профиль User-Agent", fontSize = 12.5.sp, color = AmbiColors.TextSecondary)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         for ((id, label) in UA_PROFILE_OPTIONS) {
                             AmbiFilterPill(
@@ -711,16 +726,35 @@ fun InstalledAppsPickerDialog(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(220.dp),
+                    .height(180.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 CircularProgressIndicator(color = AmbiColors.AccentPrimary)
+            }
+        } else if (filtered.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .heightIn(min = 100.dp, max = 160.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (search.isNotBlank()) {
+                        "Ничего не найдено по запросу «${search.trim()}»"
+                    } else {
+                        "Список приложений пуст"
+                    },
+                    fontSize = 13.sp,
+                    color = AmbiColors.TextMuted,
+                )
             }
         } else {
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 330.dp),
+                    .weight(1f, fill = false)
+                    .heightIn(min = 120.dp, max = 380.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 items(filtered, key = { it.packageName }) { app ->
@@ -793,10 +827,10 @@ private fun AppPickerRow(
             )
         } else {
             Icon(
-                imageVector = Icons.Default.Android,
+                painter = painterResource(R.drawable.ic_app_default),
                 contentDescription = null,
                 tint = AmbiColors.TextMuted,
-                modifier = Modifier.size(30.dp),
+                modifier = Modifier.size(28.dp),
             )
         }
         Column(modifier = Modifier.weight(1f)) {

@@ -1,7 +1,9 @@
 package com.ambi.vpn.ui.theme
 
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,25 +15,29 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.ambi.vpn.R
 
 enum class BadgeTone {
     OK,
@@ -162,13 +168,16 @@ fun <T> AmbiSegmentedControl(
                         },
                     )
                     .clickable { onSelect(value) }
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                    .padding(horizontal = 6.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = label,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    style = TextStyle(
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                    ),
                     color = if (isSelected) AmbiColors.TextPrimary else AmbiColors.TextSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -253,226 +262,147 @@ fun AmbiMascotCanvas(
     }
 }
 
+@DrawableRes
+fun flagDrawableRes(countryCode: String): Int? {
+    val norm = when (val cc = countryCode.trim().uppercase()) {
+        "UK" -> "GB"
+        else -> cc
+    }
+    return when (norm) {
+        "AE" -> R.drawable.flag_ae
+        "AL" -> R.drawable.flag_al
+        "AM" -> R.drawable.flag_am
+        "AT" -> R.drawable.flag_at
+        "AU" -> R.drawable.flag_au
+        "BG" -> R.drawable.flag_bg
+        "BR" -> R.drawable.flag_br
+        "BY" -> R.drawable.flag_by
+        "CA" -> R.drawable.flag_ca
+        "CH" -> R.drawable.flag_ch
+        "CY" -> R.drawable.flag_cy
+        "CZ" -> R.drawable.flag_cz
+        "DE" -> R.drawable.flag_de
+        "EE" -> R.drawable.flag_ee
+        "ES" -> R.drawable.flag_es
+        "EU" -> R.drawable.flag_eu
+        "FI" -> R.drawable.flag_fi
+        "FR" -> R.drawable.flag_fr
+        "GB" -> R.drawable.flag_gb
+        "GE" -> R.drawable.flag_ge
+        "HK" -> R.drawable.flag_hk
+        "HU" -> R.drawable.flag_hu
+        "IE" -> R.drawable.flag_ie
+        "IL" -> R.drawable.flag_il
+        "IT" -> R.drawable.flag_it
+        "JP" -> R.drawable.flag_jp
+        "KR" -> R.drawable.flag_kr
+        "KZ" -> R.drawable.flag_kz
+        "LT" -> R.drawable.flag_lt
+        "LV" -> R.drawable.flag_lv
+        "MD" -> R.drawable.flag_md
+        "NL" -> R.drawable.flag_nl
+        "NO" -> R.drawable.flag_no
+        "PL" -> R.drawable.flag_pl
+        "PT" -> R.drawable.flag_pt
+        "RO" -> R.drawable.flag_ro
+        "RS" -> R.drawable.flag_rs
+        "RU" -> R.drawable.flag_ru
+        "SE" -> R.drawable.flag_se
+        "SG" -> R.drawable.flag_sg
+        "TR" -> R.drawable.flag_tr
+        "UA" -> R.drawable.flag_ua
+        "US" -> R.drawable.flag_us
+        else -> null
+    }
+}
+
+@Composable
+fun RouteLeadCircleIcon(
+    isAi: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .size(36.dp)
+            .background(AmbiColors.BgElevated, CircleShape)
+            .border(1.dp, Color(0xFF282832), CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (isAi) {
+            Icon(
+                painter = painterResource(R.drawable.ic_ai_monogram),
+                contentDescription = "AI",
+                tint = AmbiColors.TextPrimary,
+                modifier = Modifier.size(20.dp),
+            )
+        } else {
+            Icon(
+                painter = painterResource(R.drawable.ic_globe_route),
+                contentDescription = null,
+                tint = Color(0xFFC8CDD6),
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
 @Composable
 fun CountryCodeFlag(
     countryCode: String,
     isAi: Boolean = false,
+    size: Dp = 20.dp,
     modifier: Modifier = Modifier,
 ) {
     val cc = countryCode.trim().uppercase()
-    val shape = RoundedCornerShape(4.dp)
+    val resId = flagDrawableRes(cc)
 
-    if ((cc.isEmpty() || cc == "WW") && isAi) {
-        Box(
+    if (resId != null) {
+        Image(
+            painter = painterResource(resId),
+            contentDescription = cc,
             modifier = modifier
-                .size(width = 24.dp, height = 17.dp)
-                .background(AmbiColors.BgElevated, shape)
-                .border(1.dp, AmbiColors.BorderStrong, shape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = "AI",
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                color = AmbiColors.TextPrimary,
-            )
-        }
+                .size(size)
+                .clip(CircleShape)
+                .border(0.5.dp, Color(0x2EFFFFFF), CircleShape),
+        )
         return
     }
 
     if (cc.isEmpty() || cc == "WW") {
-        Canvas(modifier = modifier.size(width = 22.dp, height = 18.dp)) {
-            val stroke = 1.6f
-            val r = size.minDimension * 0.42f
-            val cx = size.width * 0.5f
-            val cy = size.height * 0.5f
-            drawCircle(
-                color = AmbiColors.TextSecondary,
-                radius = r,
-                center = Offset(cx, cy),
-                style = Stroke(width = stroke),
+        if (isAi) {
+            Image(
+                painter = painterResource(R.drawable.ic_ai_badge),
+                contentDescription = "AI",
+                modifier = modifier.size(size),
             )
-            drawLine(
-                color = AmbiColors.TextSecondary,
-                start = Offset(cx - r, cy),
-                end = Offset(cx + r, cy),
-                strokeWidth = stroke,
-            )
-            drawOval(
-                color = AmbiColors.TextSecondary,
-                topLeft = Offset(cx - r * 0.45f, cy - r),
-                size = Size(r * 0.9f, r * 2f),
-                style = Stroke(width = stroke),
+        } else {
+            Icon(
+                painter = painterResource(R.drawable.ic_globe_route),
+                contentDescription = null,
+                tint = AmbiColors.TextSecondary,
+                modifier = modifier.size(size),
             )
         }
         return
     }
 
-    val knownFlags = setOf(
-        "DE", "NL", "RU", "FR", "PL", "FI", "SE", "US", "GB", "UK", "LT", "LV", "EE",
-        "AT", "EU", "UA", "CH", "CZ", "NO", "IT", "ES", "JP", "TR",
-    )
-    if (cc !in knownFlags) {
-        Box(
-            modifier = modifier
-                .size(width = 24.dp, height = 17.dp)
-                .background(AmbiColors.BgElevated, shape)
-                .border(1.dp, AmbiColors.BorderStrong, shape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = cc.take(2),
-                fontSize = 9.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
-                color = AmbiColors.TextSecondary,
-            )
-        }
-        return
-    }
-
-    Canvas(
+    Box(
         modifier = modifier
-            .size(width = 24.dp, height = 17.dp)
-            .clip(shape)
-            .border(0.5.dp, Color(0x40FFFFFF), shape),
+            .size(size)
+            .background(AmbiColors.BgElevated, CircleShape)
+            .border(1.dp, AmbiColors.BorderStrong, CircleShape),
+        contentAlignment = Alignment.Center,
     ) {
-        val w = size.width
-        val h = size.height
-
-        fun hBand(topFrac: Float, heightFrac: Float, c: Color) {
-            drawRect(c, topLeft = Offset(0f, h * topFrac), size = Size(w, h * heightFrac))
-        }
-
-        fun vBand(leftFrac: Float, widthFrac: Float, c: Color) {
-            drawRect(c, topLeft = Offset(w * leftFrac, 0f), size = Size(w * widthFrac, h))
-        }
-
-        when (cc) {
-            "DE" -> {
-                hBand(0f, 0.34f, Color(0xFF151515))
-                hBand(0.33f, 0.34f, Color(0xFFD02828))
-                hBand(0.66f, 0.35f, Color(0xFFF3C623))
-            }
-            "NL" -> {
-                hBand(0f, 0.34f, Color(0xFFAE1C28))
-                hBand(0.33f, 0.34f, Color(0xFFF4F5F7))
-                hBand(0.66f, 0.35f, Color(0xFF21468B))
-            }
-            "RU" -> {
-                hBand(0f, 0.34f, Color(0xFFF4F5F7))
-                hBand(0.33f, 0.34f, Color(0xFF1F4EA3))
-                hBand(0.66f, 0.35f, Color(0xFFD52B1E))
-            }
-            "UA" -> {
-                hBand(0f, 0.5f, Color(0xFF0057B7))
-                hBand(0.5f, 0.5f, Color(0xFFFFD700))
-            }
-            "FR" -> {
-                vBand(0f, 0.34f, Color(0xFF1B4596))
-                vBand(0.33f, 0.34f, Color(0xFFF4F5F7))
-                vBand(0.66f, 0.35f, Color(0xFFCE2B37))
-            }
-            "IT" -> {
-                vBand(0f, 0.34f, Color(0xFF009246))
-                vBand(0.33f, 0.34f, Color(0xFFF4F5F7))
-                vBand(0.66f, 0.35f, Color(0xFFCE2B37))
-            }
-            "PL" -> {
-                hBand(0f, 0.5f, Color(0xFFF4F5F7))
-                hBand(0.5f, 0.5f, Color(0xFFDC143C))
-            }
-            "ES" -> {
-                hBand(0f, 0.25f, Color(0xFFAA151B))
-                hBand(0.25f, 0.50f, Color(0xFFF1BF00))
-                hBand(0.75f, 0.25f, Color(0xFFAA151B))
-            }
-            "CZ" -> {
-                hBand(0f, 0.5f, Color(0xFFF4F5F7))
-                hBand(0.5f, 0.5f, Color(0xFFD7141A))
-                val tri = Path().apply {
-                    moveTo(0f, 0f)
-                    lineTo(w * 0.48f, h * 0.5f)
-                    lineTo(0f, h)
-                    close()
-                }
-                drawPath(tri, Color(0xFF11457E))
-            }
-            "LT" -> {
-                hBand(0f, 0.34f, Color(0xFFFDB913))
-                hBand(0.33f, 0.34f, Color(0xFF006A44))
-                hBand(0.66f, 0.35f, Color(0xFFC1272D))
-            }
-            "LV" -> {
-                hBand(0f, 0.4f, Color(0xFF9E3039))
-                hBand(0.4f, 0.2f, Color(0xFFF4F5F7))
-                hBand(0.6f, 0.4f, Color(0xFF9E3039))
-            }
-            "EE" -> {
-                hBand(0f, 0.34f, Color(0xFF0072CE))
-                hBand(0.33f, 0.34f, Color(0xFF141414))
-                hBand(0.66f, 0.35f, Color(0xFFF4F5F7))
-            }
-            "AT" -> {
-                hBand(0f, 0.34f, Color(0xFFED2939))
-                hBand(0.33f, 0.34f, Color(0xFFF4F5F7))
-                hBand(0.66f, 0.35f, Color(0xFFED2939))
-            }
-            "CH" -> {
-                drawRect(Color(0xFFD52B1E))
-                drawRect(Color(0xFFF4F5F7), topLeft = Offset(0.42f * w, 0.22f * h), size = Size(0.16f * w, 0.56f * h))
-                drawRect(Color(0xFFF4F5F7), topLeft = Offset(0.30f * w, 0.38f * h), size = Size(0.40f * w, 0.24f * h))
-            }
-            "FI" -> {
-                drawRect(Color(0xFFF4F5F7))
-                drawRect(Color(0xFF003580), topLeft = Offset(0.28f * w, 0f), size = Size(0.18f * w, h))
-                drawRect(Color(0xFF003580), topLeft = Offset(0f, 0.38f * h), size = Size(w, 0.24f * h))
-            }
-            "SE" -> {
-                drawRect(Color(0xFF005AA7))
-                drawRect(Color(0xFFFECC02), topLeft = Offset(0.28f * w, 0f), size = Size(0.16f * w, h))
-                drawRect(Color(0xFFFECC02), topLeft = Offset(0f, 0.40f * h), size = Size(w, 0.20f * h))
-            }
-            "NO" -> {
-                drawRect(Color(0xFFBA0C2F))
-                drawRect(Color(0xFFF4F5F7), topLeft = Offset(0.26f * w, 0f), size = Size(0.22f * w, h))
-                drawRect(Color(0xFFF4F5F7), topLeft = Offset(0f, 0.35f * h), size = Size(w, 0.30f * h))
-                drawRect(Color(0xFF00205B), topLeft = Offset(0.31f * w, 0f), size = Size(0.12f * w, h))
-                drawRect(Color(0xFF00205B), topLeft = Offset(0f, 0.42f * h), size = Size(w, 0.16f * h))
-            }
-            "JP" -> {
-                drawRect(Color(0xFFF4F5F7))
-                drawCircle(color = Color(0xFFBC002D), radius = h * 0.28f, center = Offset(w * 0.5f, h * 0.5f))
-            }
-            "TR" -> {
-                drawRect(Color(0xFFE30A17))
-                drawCircle(color = Color(0xFFF4F5F7), radius = h * 0.25f, center = Offset(w * 0.42f, h * 0.5f))
-                drawCircle(color = Color(0xFFE30A17), radius = h * 0.20f, center = Offset(w * 0.47f, h * 0.5f))
-            }
-            "US" -> {
-                for (i in 0 until 7) {
-                    val c = if (i % 2 == 0) Color(0xFFB22234) else Color(0xFFF4F5F7)
-                    drawRect(c, topLeft = Offset(0f, h * (i / 7f)), size = Size(w, h / 7f + 0.5f))
-                }
-                drawRect(Color(0xFF3C3B6E), topLeft = Offset(0f, 0f), size = Size(w * 0.44f, h * 0.54f))
-            }
-            "GB", "UK" -> {
-                drawRect(Color(0xFF012169))
-                drawRect(Color(0xFFF4F5F7), topLeft = Offset(0.40f * w, 0f), size = Size(0.20f * w, h))
-                drawRect(Color(0xFFF4F5F7), topLeft = Offset(0f, 0.36f * h), size = Size(w, 0.28f * h))
-                drawRect(Color(0xFFC8102E), topLeft = Offset(0.44f * w, 0f), size = Size(0.12f * w, h))
-                drawRect(Color(0xFFC8102E), topLeft = Offset(0f, 0.42f * h), size = Size(w, 0.16f * h))
-            }
-            "EU" -> {
-                drawRect(Color(0xFF1F3C88))
-                drawCircle(
-                    color = Color(0xFFF4C430),
-                    radius = h * 0.24f,
-                    center = Offset(w * 0.5f, h * 0.5f),
-                    style = Stroke(width = 1.6f),
-                )
-            }
-        }
+        Text(
+            text = cc.take(2),
+            style = TextStyle(
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                platformStyle = PlatformTextStyle(includeFontPadding = false),
+            ),
+            color = AmbiColors.TextSecondary,
+            maxLines = 1,
+        )
     }
 }

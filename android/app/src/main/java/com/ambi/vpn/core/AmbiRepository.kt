@@ -527,6 +527,37 @@ class AmbiRepository private constructor(private val appContext: Context) {
     suspend fun loadInstalledApps(): List<InstalledAppInfo> = withContext(Dispatchers.IO) {
         val pm = appContext.packageManager
         val selfPkg = appContext.packageName
+
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolveInfos = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                addAll(
+                    pm.queryIntentActivities(
+                        launcherIntent,
+                        PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()),
+                    ),
+                )
+                addAll(
+                    pm.queryIntentActivities(
+                        launcherIntent,
+                        PackageManager.ResolveInfoFlags.of(0L),
+                    ),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                addAll(pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL))
+                @Suppress("DEPRECATION")
+                addAll(pm.queryIntentActivities(launcherIntent, 0))
+            }
+        }
+        val launcherLabels = LinkedHashMap<String, String>()
+        for (ri in resolveInfos) {
+            val pkg = ri.activityInfo?.packageName ?: continue
+            if (pkg == selfPkg || pkg in launcherLabels) continue
+            val actLabel = runCatching { ri.loadLabel(pm).toString().trim() }.getOrDefault("")
+            launcherLabels[pkg] = actLabel
+        }
+
         val pkgs: List<PackageInfo> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()))
         } else {
@@ -537,15 +568,18 @@ class AmbiRepository private constructor(private val appContext: Context) {
             .filter { info ->
                 val appInfo = info.applicationInfo ?: return@filter false
                 if (info.packageName == selfPkg) return@filter false
+                val isLauncherApp = info.packageName in launcherLabels
                 val perms = info.requestedPermissions
                 val hasInternet = perms?.contains(android.Manifest.permission.INTERNET) == true
-                hasInternet || (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) == 0
+                isLauncherApp || hasInternet || (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) == 0
             }
             .mapNotNull { info ->
                 val appInfo = info.applicationInfo ?: return@mapNotNull null
-                val label = runCatching { pm.getApplicationLabel(appInfo).toString() }
-                    .getOrDefault(info.packageName)
-                val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                val isLauncherApp = info.packageName in launcherLabels
+                val label = launcherLabels[info.packageName]?.takeIf { it.isNotBlank() }
+                    ?: runCatching { pm.getApplicationLabel(appInfo).toString().trim() }
+                        .getOrDefault(info.packageName)
+                val isSystem = ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0) && !isLauncherApp
                 InstalledAppInfo(
                     packageName = info.packageName,
                     label = label.ifBlank { info.packageName },
@@ -573,6 +607,8 @@ class AmbiRepository private constructor(private val appContext: Context) {
 
     companion object {
         private const val PREF_AUTO_CONNECT = "auto_connect_on_launch"
+        const val GOOGLE_GEMINI_STUB_PKG = "com.google.android.apps.bard"
+        const val GOOGLE_SEARCH_HOST_PKG = "com.google.android.googlequicksearchbox"
 
         @Volatile
         private var instance: AmbiRepository? = null

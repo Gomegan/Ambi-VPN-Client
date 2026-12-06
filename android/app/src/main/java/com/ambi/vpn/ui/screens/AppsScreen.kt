@@ -1,11 +1,15 @@
 package com.ambi.vpn.ui.screens
 
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,10 +20,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,11 +41,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.ambi.vpn.R
+import com.ambi.vpn.core.AmbiRepository
 import com.ambi.vpn.core.AppIconCache
 import com.ambi.vpn.core.AppSnapshot
 import com.ambi.vpn.core.InstalledAppInfo
@@ -63,29 +68,44 @@ private enum class DomainCategory(val apiName: String, val label: String) {
     US("us", "Через ИИ"),
     EU("eu", "Через основной"),
     DIRECT("direct", "Напрямую"),
-    BLOCK("block", "Блок"),
+    BLOCK("block", "Блокировка"),
 }
+
+private val AI_PRESET_PACKAGES = listOf(
+    AmbiRepository.GOOGLE_GEMINI_STUB_PKG,
+    AmbiRepository.GOOGLE_SEARCH_HOST_PKG,
+    "com.openai.chatgpt",
+    "com.anthropic.claude",
+    "com.deepseek.chat",
+    "com.moonshot.kimichat",
+    "ai.perplexity.app.android",
+    "com.microsoft.copilot",
+    "ai.x.grok",
+)
 
 private val BROWSER_PRESET_PACKAGES = listOf(
     "com.android.chrome",
     "com.chrome.beta",
+    "com.sec.android.app.sbrowser",
     "org.mozilla.firefox",
     "com.brave.browser",
     "com.opera.browser",
     "com.yandex.browser",
     "com.microsoft.emmx",
     "com.vivaldi.browser",
-    "com.sec.android.app.sbrowser",
+    "com.duckduckgo.mobile.android",
 )
 
-private val MESSENGER_AI_PRESET_PACKAGES = listOf(
+private val MESSENGER_PRESET_PACKAGES = listOf(
     "org.telegram.messenger",
+    "org.telegram.messenger.web",
     "org.thunderdog.challegram",
+    "tw.nekomimi.nekogram",
+    "com.radolyn.ayugram",
     "com.discord",
-    "com.openai.chatgpt",
-    "com.anthropic.claude",
-    "ai.perplexity.app.android",
     "com.whatsapp",
+    "com.instagram.android",
+    "com.google.android.youtube",
 )
 
 private val RF_BANKS_PRESET_PACKAGES = listOf(
@@ -93,14 +113,33 @@ private val RF_BANKS_PRESET_PACKAGES = listOf(
     "com.idamob.tinkoff.android",
     "ru.vtb24.mobilebanking.android",
     "ru.alfabank.mobile.android",
+    "ru.alfabank.oavdo.amc",
     "ru.rostel",
     "ru.ozon.app.android",
     "com.wildberries.ru",
     "ru.yandex.taxi",
+    "ru.yandex.yandexmaps",
+    "ru.beru.android",
     "ru.dublgis.dgismobile",
     "com.vkontakte.android",
     "ru.kinopoisk",
+    "com.avito.android",
+    "ru.nspk.mirpay",
 )
+
+private fun isPkgInstalledDirect(context: Context, pkg: String): Boolean {
+    return try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(pkg, 0)
+        }
+        true
+    } catch (_: PackageManager.NameNotFoundException) {
+        false
+    }
+}
 
 @Composable
 fun AppsScreen(
@@ -187,6 +226,7 @@ fun AppsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AppsSubTabContent(
     snapshot: AppSnapshot,
@@ -198,13 +238,15 @@ private fun AppsSubTabContent(
     onReconnect: () -> Unit,
     onApplyPresetMessage: (String) -> Unit,
 ) {
+    val context = LocalContext.current
     val appsByPkg = remember(installedApps) { installedApps.associateBy { it.packageName } }
     val isVariantA = snapshot.routePolicy == RoutePolicies.VARIANT_A
     val currentPackages = if (isVariantA) snapshot.androidSelectedPackages else snapshot.androidExcludedPackages
 
     fun addPreset(candidates: List<String>, labelRu: String) {
-        val installedSet = appsByPkg.keys
-        val matching = candidates.filter { it in installedSet }
+        val matching = candidates.filter { pkg ->
+            appsByPkg.containsKey(pkg) || isPkgInstalledDirect(context, pkg)
+        }
         if (matching.isEmpty()) {
             onApplyPresetMessage("На устройстве не найдены приложения из набора «$labelRu»")
             return
@@ -250,22 +292,25 @@ private fun AppsSubTabContent(
                     )
                 }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    AmbiFilterPill(
+                        text = "+ ИИ-сервисы",
+                        selected = false,
+                        onClick = { addPreset(AI_PRESET_PACKAGES, "ИИ-сервисы") },
+                    )
                     AmbiFilterPill(
                         text = "+ Браузеры",
                         selected = false,
                         onClick = { addPreset(BROWSER_PRESET_PACKAGES, "Браузеры") },
                     )
                     AmbiFilterPill(
-                        text = "+ Мессенджеры и ИИ",
+                        text = "+ Мессенджеры",
                         selected = false,
-                        onClick = { addPreset(MESSENGER_AI_PRESET_PACKAGES, "Мессенджеры и ИИ") },
+                        onClick = { addPreset(MESSENGER_PRESET_PACKAGES, "Мессенджеры") },
                     )
                     AmbiFilterPill(
                         text = "+ Банки и РФ",
@@ -327,7 +372,8 @@ private fun AppsSubTabContent(
                 val info = appsByPkg[pkg]
                 SelectedPackageRow(
                     packageName = pkg,
-                    label = info?.label ?: pkg,
+                    label = info?.label,
+                    isVariantA = isVariantA,
                     onRemove = {
                         val updated = currentPackages.filterNot { it == pkg }
                         if (isVariantA) {
@@ -345,10 +391,29 @@ private fun AppsSubTabContent(
 @Composable
 private fun SelectedPackageRow(
     packageName: String,
-    label: String,
+    label: String?,
+    isVariantA: Boolean,
     onRemove: () -> Unit,
 ) {
     val context = LocalContext.current
+    val resolvedLabel = remember(packageName, label) {
+        if (!label.isNullOrBlank()) {
+            label
+        } else {
+            runCatching {
+                val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.packageManager.getApplicationInfo(
+                        packageName,
+                        PackageManager.ApplicationInfoFlags.of(0L),
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.packageManager.getApplicationInfo(packageName, 0)
+                }
+                context.packageManager.getApplicationLabel(appInfo).toString().trim()
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: packageName
+        }
+    }
     var icon by remember(packageName) { mutableStateOf<ImageBitmap?>(AppIconCache.getCached(packageName)) }
     LaunchedEffect(packageName) {
         if (icon == null) {
@@ -369,23 +434,28 @@ private fun SelectedPackageRow(
                 Image(bitmap = bmp, contentDescription = null, modifier = Modifier.size(30.dp))
             } else {
                 Icon(
-                    imageVector = Icons.Default.Android,
+                    painter = painterResource(R.drawable.ic_app_default),
                     contentDescription = null,
                     tint = AmbiColors.TextMuted,
-                    modifier = Modifier.size(30.dp),
+                    modifier = Modifier.size(28.dp),
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = label,
+                    text = resolvedLabel,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     color = AmbiColors.TextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val subtitle = if (isVariantA && packageName == AmbiRepository.GOOGLE_GEMINI_STUB_PKG) {
+                    "$packageName · через приложение Google"
+                } else {
+                    packageName
+                }
                 Text(
-                    text = packageName,
+                    text = subtitle,
                     fontSize = 11.5.sp,
                     fontFamily = FontFamily.Monospace,
                     color = AmbiColors.TextMuted,
@@ -405,6 +475,7 @@ private fun SelectedPackageRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DomainsSubTabContent(
     snapshot: AppSnapshot,
@@ -429,11 +500,10 @@ private fun DomainsSubTabContent(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 for (c in DomainCategory.entries) {
                     AmbiFilterPill(
