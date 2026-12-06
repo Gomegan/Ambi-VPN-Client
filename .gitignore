@@ -21,3 +21,11 @@
 Thumbs.db
 .vscode/
 .idea/
+
+# Android build outputs & staged native libraries (keep sources in git, build locally)
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/app/src/main/jniLibs/
+/android/app/src/main/assets/rules/*.srs
