@@ -1,0 +1,124 @@
+[CmdletBinding()]
+param(
+    [switch]$RebuildCores
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$ToolsRoot = Join-Path (Split-Path -Parent $RepoRoot) "tools"
+$EnvScript = Join-Path $ToolsRoot "env-android.ps1"
+if (-not (Test-Path $EnvScript)) {
+    throw "Portable Android env script not found: $EnvScript"
+}
+. $EnvScript
+
+$AndroidDir = Join-Path $RepoRoot "android"
+$JniDir = Join-Path $AndroidDir "app\src\main\jniLibs\arm64-v8a"
+$RequiredSos = @("libambi_core.so", "libsingbox_jni.so", "libxray_jni.so")
+$MissingSo = $RequiredSos | Where-Object { -not (Test-Path (Join-Path $JniDir $_)) }
+
+if ($RebuildCores -or $MissingSo.Count -gt 0) {
+    Write-Host "[1/4] Building native JNI cores..."
+    & (Join-Path $PSScriptRoot "build-android-cores.ps1")
+    if ($LASTEXITCODE -ne 0) { throw "build-android-cores.ps1 failed with exit code $LASTEXITCODE" }
+} else {
+    Write-Host "[1/4] Native JNI cores present in $JniDir (pass -RebuildCores to force rebuild)."
+}
+
+# Ensure android/local.properties points to portable SDK
+$SdkEscaped = $env:ANDROID_HOME -replace '\\', '\\'
+$LocalPropsPath = Join-Path $AndroidDir "local.properties"
+[System.IO.File]::WriteAllText($LocalPropsPath, "sdk.dir=$SdkEscaped`n", [System.Text.UTF8Encoding]::new($false))
+
+# Ensure release keystore + keystore.properties exist locally (never committed to git)
+$KeystoreDir = Join-Path $AndroidDir "keystore"
+$KeystorePath = Join-Path $KeystoreDir "ambi-release.jks"
+$KeystorePropsPath = Join-Path $AndroidDir "keystore.properties"
+
+function New-RandomAlnumPassword([int]$Length = 24) {
+    $chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789".ToCharArray()
+    $bytes = New-Object byte[] $Length
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $sb = New-Object System.Text.StringBuilder $Length
+    foreach ($b in $bytes) {
+        [void]$sb.Append($chars[$b % $chars.Length])
+    }
+    return $sb.ToString()
+}
+
+if (-not (Test-Path $KeystorePath) -or -not (Test-Path $KeystorePropsPath)) {
+    Write-Host "[2/4] Generating local release signing keystore (PKCS12 RSA-4096)..."
+    New-Item -ItemType Directory -Force -Path $KeystoreDir | Out-Null
+    if (Test-Path $KeystorePath) { Remove-Item $KeystorePath -Force }
+
+    $pass = New-RandomAlnumPassword 24
+    & keytool -genkeypair -v `
+        -keystore $KeystorePath `
+        -storetype PKCS12 `
+        -keyalg RSA `
+        -keysize 4096 `
+        -validity 10000 `
+        -alias ambi `
+        -storepass $pass `
+        -keypass $pass `
+        -dname "CN=Ambi VPN, O=Ambi, C=RU"
+    if ($LASTEXITCODE -ne 0) { throw "keytool failed with exit code $LASTEXITCODE" }
+
+    $propsContent = @(
+        "storeFile=keystore/ambi-release.jks",
+        "storePassword=$pass",
+        "keyAlias=ambi",
+        "keyPassword=$pass"
+    ) -join "`n"
+    [System.IO.File]::WriteAllText($KeystorePropsPath, "$propsContent`n", [System.Text.UTF8Encoding]::new($false))
+} else {
+    Write-Host "[2/4] Using existing local release keystore ($KeystorePath)."
+}
+
+Write-Host "[3/4] Running Gradle assembleRelease (R8 + resource shrinking + v2/v3 signing)..."
+Push-Location $AndroidDir
+try {
+    & .\gradlew.bat assembleRelease --no-daemon
+    if ($LASTEXITCODE -ne 0) { throw "gradlew assembleRelease failed with exit code $LASTEXITCODE" }
+}
+finally {
+    Pop-Location
+}
+
+$ReleaseApkSrc = Join-Path $AndroidDir "app\build\outputs\apk\release\app-release.apk"
+if (-not (Test-Path $ReleaseApkSrc)) {
+    throw "Expected release APK was not produced: $ReleaseApkSrc"
+}
+
+$DistAndroidDir = Join-Path $RepoRoot "dist-release\android"
+New-Item -ItemType Directory -Force -Path $DistAndroidDir | Out-Null
+$ReleaseApkDst = Join-Path $DistAndroidDir "Ambi-1.0.0-android-arm64-v8a.apk"
+Copy-Item $ReleaseApkSrc $ReleaseApkDst -Force
+
+$BuildToolsDir = Join-Path $env:ANDROID_HOME "build-tools\35.0.1"
+$ZipAlign = Join-Path $BuildToolsDir "zipalign.exe"
+$ApkSigner = Join-Path $BuildToolsDir "apksigner.bat"
+$Aapt2 = Join-Path $BuildToolsDir "aapt2.exe"
+
+Write-Host "[4/4] Verifying 16 KB page alignment, APK signatures, and metadata..."
+& $ZipAlign -c -v -P 16 4 $ReleaseApkDst | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "zipalign 16 KB check failed with exit code $LASTEXITCODE" }
+Write-Host "  - zipalign (-P 16): OK"
+
+& $ApkSigner verify --verbose --print-certs $ReleaseApkDst
+if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed with exit code $LASTEXITCODE" }
+
+$badging = & $Aapt2 dump badging $ReleaseApkDst 2>&1
+if ($LASTEXITCODE -ne 0) { throw "aapt2 dump badging failed with exit code $LASTEXITCODE" }
+$badging | Where-Object { $_ -match "^(package:|sdkVersion:|targetSdkVersion:|native-code:|application-label:)" } | ForEach-Object {
+    Write-Host "  - $_"
+}
+
+$info = Get-Item $ReleaseApkDst
+$hash = (Get-FileHash $ReleaseApkDst -Algorithm SHA256).Hash
+$sizeMb = [Math]::Round($info.Length / 1MB, 2)
+Write-Host ""
+Write-Host "Release APK ready: $ReleaseApkDst"
+Write-Host "Size: $($info.Length) bytes ($sizeMb MB)"
+Write-Host "SHA256: $hash"

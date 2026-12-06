@@ -27,5 +27,11 @@ Thumbs.db
 /android/build/
 /android/app/build/
 /android/local.properties
+/android/keystore/
+/android/keystore.properties
 /android/app/src/main/jniLibs/
 /android/app/src/main/assets/rules/*.srs
+*.apk
+*.aab
+*.jks
+*.keystore
