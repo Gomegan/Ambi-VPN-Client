@@ -47,6 +47,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.ambi.vpn.core.AmbiRepository
 import com.ambi.vpn.core.DiagnosticsReport
 import com.ambi.vpn.core.InstalledAppInfo
@@ -69,6 +72,8 @@ import com.ambi.vpn.ui.screens.SettingsScreen
 import com.ambi.vpn.ui.theme.AmbiColors
 import com.ambi.vpn.ui.theme.AmbiTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -301,6 +306,18 @@ private fun AmbiAppShell(
         val snap = runCatching { repository.ensureInitialized() }.getOrNull()
         if (snap != null && snap.nodes.isNotEmpty() && tunnelState.phase == TunnelPhase.DISCONNECTED) {
             startVpnWithPermissionCheck()
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, tunnelState.phase) {
+        if (tunnelState.phase != TunnelPhase.CONNECTED) return@LaunchedEffect
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            delay(1_500L)
+            while (isActive) {
+                runCatching { repository.refreshSnapshot(refreshLive = true) }
+                delay(8_000L)
+            }
         }
     }
 

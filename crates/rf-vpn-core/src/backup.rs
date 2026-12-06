@@ -233,6 +233,13 @@ pub fn parse_and_validate_backup(raw: &str) -> Result<AmbiBackupV1, String> {
 }
 
 pub fn summarize_backup(backup: &AmbiBackupV1) -> BackupImportSummary {
+    #[cfg(target_os = "android")]
+    let apps_count = if backup.has_android_packages {
+        backup.android_selected_packages.len() + backup.android_excluded_packages.len()
+    } else {
+        0
+    };
+    #[cfg(not(target_os = "android"))]
     let apps_count = backup.variant_a_apps.len() + backup.variant_b_excluded_apps.len();
     let domains_count = backup.domain_rules.direct.len()
         + backup.domain_rules.eu.len()

@@ -233,6 +233,7 @@ data class DiagnosticsReport(
     val singboxLog: String = "",
     val xrayLog: String = "",
     val runnerLog: String = "",
+    val reportText: String = "",
 )
 
 data class InstalledAppInfo(

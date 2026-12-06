@@ -286,7 +286,34 @@ fun ConnectScreen(
                 }
             }
 
-            if (appRulesDirty) {
+            if (snapshot.routePolicy == RoutePolicies.VARIANT_A && snapshot.androidSelectedPackages.isEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = AmbiColors.AmberBg,
+                    border = BorderStroke(1.dp, AmbiColors.AmberBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "В режиме «Только выбранные» не выбрано ни одного приложения.",
+                            color = AmbiColors.AmberText,
+                            fontSize = 12.5.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Button(
+                            onClick = onOpenAppsTab,
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.BgElevated),
+                        ) {
+                            Text("Выбрать", fontSize = 12.sp, color = AmbiColors.TextPrimary)
+                        }
+                    }
+                }
+            } else if (appRulesDirty) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = AmbiColors.AmberBg,

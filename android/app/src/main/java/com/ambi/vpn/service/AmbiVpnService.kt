@@ -4,9 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
@@ -106,10 +108,29 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
 
     private val replyMessenger = Messenger(replyHandler)
 
+    private val stopRequestReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ServiceIpcContract.ACTION_REQUEST_STOP) return
+            serviceScope.launch {
+                lifecycleMutex.withLock {
+                    stopTunnelLocked(broadcastStop = true)
+                }
+                demoteAndStop()
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         NativeSingbox.hostCallbacks = this
         ensureNotificationChannel()
+        val filter = IntentFilter(ServiceIpcContract.ACTION_REQUEST_STOP)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(stopRequestReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(stopRequestReceiver, filter)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -170,6 +191,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(stopRequestReceiver) }
         NativeSingbox.hostCallbacks = null
         runCatching { NativeSingbox.nativeStop() }
         runCatching { vpnInterface?.close() }
@@ -186,6 +208,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         scanOnly: Boolean,
     ) {
         stopTunnelLocked(broadcastStop = false)
+        uidPackageCache.clear()
         activePlan = plan
         currentPhase = TunnelPhase.CONNECTING
         broadcastStatus(
@@ -238,6 +261,9 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                     return
                 }
             vpnInterface = pfd
+            getSystemService(ConnectivityManager::class.java)?.let { cm ->
+                refreshBestPhysicalNetwork(cm, isVpnMode = true)
+            }
             pfd.fd
         }
 
@@ -338,9 +364,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                     runCatching { builder.addAllowedApplication(pkg) }
                 }
             } else {
-                // Empty allowlist on Android must not include self-process (`:vpn` + `:xray`)
-                // into the tunnel; `singbox_gen.rs` routes `tun-in -> direct` safely.
-                runCatching { builder.addDisallowedApplication(selfPkg) }
+                throw IllegalStateException("Ни одно из выбранных для VPN приложений не установлено на устройстве")
             }
         } else {
             // Variant B ("All except excluded"): always exclude self so `:vpn` and `:xray` sockets never loop.

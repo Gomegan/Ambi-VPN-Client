@@ -5,7 +5,7 @@ use rf_vpn_core::backup::{
     apply_backup, build_backup, parse_and_validate_backup, summarize_backup,
 };
 use rf_vpn_core::clash_api::{
-    apply_selector_plan_via_clash, close_connections_for_domain, get_proxies_state,
+    apply_selector_plan_via_clash, close_connections_for_domain, get_proxies_state, ClashProxyEntry,
 };
 use rf_vpn_core::geo_update::{read_geo_rules_updated_at, update_rf_geo_databases};
 use rf_vpn_core::models::{
@@ -27,12 +27,12 @@ use rf_vpn_core::store::{
 };
 use rf_vpn_core::subscriptions::{
     apply_fetched_userinfo, fetch_subscription_with_fallback, normalize_ua_profile,
-    resolve_subscription_input, sanitize_header_str, SubscriptionFetchOptions,
+    percent_decode_raw, resolve_subscription_input, sanitize_header_str, SubscriptionFetchOptions,
 };
 use rf_vpn_core::xray_gen::{generate_xray_config, DEFAULT_XRAY_BRIDGE_PORT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -178,6 +178,8 @@ enum ApiCommand {
         #[serde(default)]
         device_hwid: Option<String>,
         #[serde(default)]
+        auto_connect_on_launch: Option<bool>,
+        #[serde(default)]
         auto_update_subscriptions: Option<bool>,
         #[serde(default)]
         sub_update_interval_hours: Option<u32>,
@@ -222,6 +224,11 @@ fn unix_now() -> u64 {
 fn is_local_port_open(port: u16) -> bool {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok()
+}
+
+fn live_ctrl_exists(paths: &Paths) -> bool {
+    read_control_file_checked(paths)
+        .is_some_and(|c| !c.scan_only && is_local_port_open(c.clash_port))
 }
 
 fn pick_free_port(preferred: u16, held: &mut Vec<TcpListener>) -> Result<u16, String> {
@@ -293,29 +300,150 @@ fn normalize_hwid(raw: &str) -> Result<String, String> {
     Ok(cleaned)
 }
 
-fn sanitize_log_line(line: &str) -> String {
+fn strip_ansi_csi(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    for word in line.split_inclusive(char::is_whitespace) {
-        let trimmed = word.trim();
-        let low = trimmed.to_ascii_lowercase();
-        if low.starts_with("http://")
-            || low.starts_with("https://")
-            || low.starts_with("vless://")
-            || low.starts_with("vmess://")
-            || low.starts_with("trojan://")
-            || low.starts_with("ss://")
-            || low.starts_with("hysteria2://")
-            || low.starts_with("hy2://")
-            || low.starts_with("tuic://")
-        {
-            out.push_str("<redacted-uri>");
-            if let Some(ws) = word.chars().last().filter(|c| c.is_whitespace()) {
-                out.push(ws);
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for n in chars.by_ref() {
+                    if n.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
             }
-        } else {
-            out.push_str(word);
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn looks_like_uuid(slice: &str) -> bool {
+    if slice.len() < 36 {
+        return false;
+    }
+    let bytes = slice.as_bytes();
+    for (idx, &b) in bytes[..36].iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
         }
     }
+    slice
+        .as_bytes()
+        .get(36)
+        .map(|b| !b.is_ascii_hexdigit())
+        .unwrap_or(true)
+}
+
+fn sanitize_log_line(line: &str) -> String {
+    let plain = strip_ansi_csi(line);
+    let mut out = String::with_capacity(plain.len());
+    let mut i = 0usize;
+    let bytes = plain.as_bytes();
+
+    while i < bytes.len() {
+        let rest = &plain[i..];
+        let rest_low = rest.to_ascii_lowercase();
+
+        if rest_low.starts_with("bearer ") {
+            out.push_str("Bearer [REDACTED]");
+            i += 7;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+
+        let matched_proxy_scheme = [
+            "vless://",
+            "vmess://",
+            "trojan://",
+            "hysteria2://",
+            "hy2://",
+            "shadowsocks://",
+            "ss://",
+            "socks5://",
+            "socks://",
+            "tuic://",
+        ]
+        .iter()
+        .find(|&&sch| rest_low.starts_with(sch));
+
+        if let Some(&sch) = matched_proxy_scheme {
+            out.push_str(sch);
+            out.push_str("[REDACTED]");
+            i += sch.len();
+            while i < bytes.len()
+                && bytes[i].is_ascii()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'"' | b'\'' | b',' | b')' | b']' | b'}')
+            {
+                i += 1;
+            }
+            continue;
+        }
+
+        if rest_low.starts_with("https://") || rest_low.starts_with("http://") {
+            let is_local = rest_low.starts_with("http://127.0.0.1")
+                || rest_low.starts_with("http://localhost");
+            let mut end = i;
+            while end < bytes.len()
+                && bytes[end].is_ascii()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b'}')
+            {
+                end += 1;
+            }
+            if is_local {
+                let uri = &plain[i..end];
+                if let Some((before_q, _)) = uri.split_once('?') {
+                    out.push_str(before_q);
+                    out.push_str("?[REDACTED]");
+                } else {
+                    out.push_str(uri);
+                }
+            } else {
+                out.push_str("[REDACTED_URL]");
+            }
+            i = end;
+            continue;
+        }
+
+        if rest_low.starts_with("secret=") || rest_low.starts_with("token=") {
+            let eq = rest.find('=').unwrap_or(0) + 1;
+            out.push_str(&rest[..eq]);
+            out.push_str("[REDACTED]");
+            i += eq;
+            while i < bytes.len()
+                && bytes[i].is_ascii()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'&' | b'"' | b'\'' | b',' | b')')
+            {
+                i += 1;
+            }
+            continue;
+        }
+
+        if looks_like_uuid(rest) {
+            out.push_str("[REDACTED_UUID]");
+            i += 36;
+            continue;
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
     out
 }
 
@@ -354,18 +482,87 @@ fn lock_or_recover<'a, T>(m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn validate_plan_for_state(
+fn resolve_clash_chain(
+    proxies: &HashMap<String, ClashProxyEntry>,
+    group: &str,
+) -> Option<String> {
+    let mut cur = proxies.get(group)?.now.clone()?;
+    for _ in 0..4 {
+        if let Some(sub) = proxies.get(&cur) {
+            if let Some(ref inner) = sub.now {
+                cur = inner.clone();
+                continue;
+            }
+        }
+        break;
+    }
+    Some(cur)
+}
+
+fn looks_like_raw_proxy_payload(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with('{')
+        || [
+            "vless://",
+            "vmess://",
+            "trojan://",
+            "ss://",
+            "shadowsocks://",
+            "hysteria2://",
+            "hy2://",
+            "tuic://",
+        ]
+        .iter()
+        .any(|p| low.starts_with(p))
+}
+
+fn extract_raw_proxy_title(raw: &str) -> Option<String> {
+    let first_line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
+    let (_, frag) = first_line.rsplit_once('#')?;
+    let decoded = percent_decode_raw(frag.trim()).unwrap_or_else(|| frag.trim().to_string());
+    let cleaned: String = decoded
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn validate_bypass_plan_available(
     nodes: &[rf_vpn_core::models::Node],
     state: &AppState,
-) -> Result<SelectorPlan, String> {
-    let plan = build_selector_plan(nodes, state)?;
-    if state.active_scenario == TrafficScenario::Bypass
-        && state.selected_bypass_tag.is_none()
-        && !plan.has_auto_bypass
-    {
-        return Err("Нет основных безлимитных узлов для авто-обхода".to_string());
+    plan: &SelectorPlan,
+) -> Result<(), String> {
+    if state.active_scenario != TrafficScenario::Bypass || plan.has_auto_bypass {
+        return Ok(());
     }
-    Ok(plan)
+    let manual_valid = state
+        .selected_bypass_tag
+        .as_deref()
+        .map(|t| nodes.iter().any(|n| n.tag == t && n.role == NodeRole::Bypass))
+        .unwrap_or(false);
+    if manual_valid {
+        return Ok(());
+    }
+    let has_reserve_bypass = nodes
+        .iter()
+        .any(|n| n.role == NodeRole::Bypass && n.is_reserve);
+    if has_reserve_bypass {
+        Err("Нет безлимитных узлов обхода. Лимитный узел обхода выберите вручную на карточке маршрута или в «Серверах».".to_string())
+    } else {
+        Err("В подписках не найдено узлов обхода белых списков (WL/LTE/Мост).".to_string())
+    }
 }
 
 impl AndroidCore {
@@ -415,8 +612,8 @@ impl AndroidCore {
             if let Some(ref c) = ctrl {
                 let c_clone = c.clone();
                 if let Ok(proxies) = self.runtime.block_on(get_proxies_state(&c_clone)) {
-                    let eu = proxies.get("proxy-eu").and_then(|e| e.now.clone());
-                    let ai = proxies.get("proxy-ai").and_then(|e| e.now.clone());
+                    let eu = resolve_clash_chain(&proxies, "proxy-eu");
+                    let ai = resolve_clash_chain(&proxies, "proxy-ai");
                     (eu, ai)
                 } else {
                     (None, None)
@@ -494,7 +691,26 @@ impl AndroidCore {
                     let state = load_state(&self.paths);
                     let effective_mode = mode.unwrap_or(state.mode);
                     let (nodes, _) = resolve_nodes_from_state(&self.paths, &state)?;
-                    let plan = validate_plan_for_state(&nodes, &state)?;
+                    let mut gen_state = state.clone();
+                    let plan = if scan_only {
+                        match build_selector_plan(&nodes, &gen_state) {
+                            Ok(p) => p,
+                            Err(_) => {
+                                gen_state.active_scenario = TrafficScenario::Bypass;
+                                build_selector_plan(&nodes, &gen_state)?
+                            }
+                        }
+                    } else {
+                        if effective_mode == AppMode::Tun
+                            && state.route_policy == RoutePolicy::VariantA
+                            && state.android_selected_packages.is_empty()
+                        {
+                            return Err("В режиме «Только выбранные» не выбрано ни одного приложения. Выберите приложения во вкладке «Приложения» или включите «Все, кроме исключений».".to_string());
+                        }
+                        let p = build_selector_plan(&nodes, &gen_state)?;
+                        validate_bypass_plan_available(&nodes, &gen_state, &p)?;
+                        p
+                    };
                     let direct_dns = if state.direct_dns.trim().is_empty() {
                         "77.88.8.8"
                     } else {
@@ -521,7 +737,7 @@ impl AndroidCore {
                         &self.paths.root,
                         &nodes,
                         &xray_routes,
-                        &state,
+                        &gen_state,
                         effective_mode,
                         ports,
                         clash_secret.clone(),
@@ -590,23 +806,38 @@ impl AndroidCore {
                 Ok(json!({ "stopped": true }))
             }
             ApiCommand::SetScenario { scenario } => {
-                let plan = {
+                let live_ctrl = read_control_file_checked(&self.paths)
+                    .filter(|c| !c.scan_only && is_local_port_open(c.clash_port));
+                let plan_opt = {
                     let _g = lock_or_recover(&self.state_lock);
                     let mut s = load_state(&self.paths);
                     s.active_scenario = scenario;
-                    let (nodes, _) = resolve_nodes_from_state(&self.paths, &s)?;
-                    let plan = validate_plan_for_state(&nodes, &s)?;
-                    save_state(&self.paths, &s)?;
-                    plan
+                    if live_ctrl.is_some() {
+                        let (nodes, _) = resolve_nodes_from_state(&self.paths, &s)?;
+                        let plan = build_selector_plan(&nodes, &s)?;
+                        validate_bypass_plan_available(&nodes, &s, &plan)?;
+                        Some(plan)
+                    } else {
+                        save_state(&self.paths, &s)?;
+                        None
+                    }
                 };
-                self.apply_plan_if_live(&plan)?;
-                self.build_snapshot(true)
+                if let (Some(ctrl), Some(plan)) = (live_ctrl, plan_opt) {
+                    self.runtime
+                        .block_on(apply_selector_plan_via_clash(&ctrl, &plan))?;
+                    let _g = lock_or_recover(&self.state_lock);
+                    let mut s = load_state(&self.paths);
+                    s.active_scenario = scenario;
+                    save_state(&self.paths, &s)?;
+                }
+                self.build_snapshot(live_ctrl_exists(&self.paths))
             }
             ApiCommand::SelectMainNode {
                 tag,
                 scenario_override,
             } => {
-                let plan = {
+                let live = live_ctrl_exists(&self.paths);
+                let plan_opt = {
                     let _g = lock_or_recover(&self.state_lock);
                     let mut s = load_state(&self.paths);
                     if let Some(sc) = scenario_override {
@@ -643,15 +874,24 @@ impl AndroidCore {
                             TrafficScenario::Bypass => s.selected_bypass_tag = None,
                         }
                     }
-                    let plan = validate_plan_for_state(&nodes, &s)?;
+                    let plan = if live {
+                        let p = build_selector_plan(&nodes, &s)?;
+                        validate_bypass_plan_available(&nodes, &s, &p)?;
+                        Some(p)
+                    } else {
+                        None
+                    };
                     save_state(&self.paths, &s)?;
                     plan
                 };
-                self.apply_plan_if_live(&plan)?;
-                self.build_snapshot(true)
+                if let Some(plan) = plan_opt {
+                    self.apply_plan_if_live(&plan)?;
+                }
+                self.build_snapshot(live)
             }
             ApiCommand::SelectAiNode { tag } => {
-                let plan = {
+                let live = live_ctrl_exists(&self.paths);
+                let plan_opt = {
                     let _g = lock_or_recover(&self.state_lock);
                     let mut s = load_state(&self.paths);
                     let (nodes, _) = resolve_nodes_from_state(&self.paths, &s)?;
@@ -672,12 +912,18 @@ impl AndroidCore {
                         }
                     }
                     s.selected_ai_tag = tag;
-                    let plan = validate_plan_for_state(&nodes, &s)?;
+                    let plan = if live {
+                        Some(build_selector_plan(&nodes, &s)?)
+                    } else {
+                        None
+                    };
                     save_state(&self.paths, &s)?;
                     plan
                 };
-                self.apply_plan_if_live(&plan)?;
-                self.build_snapshot(true)
+                if let Some(plan) = plan_opt {
+                    self.apply_plan_if_live(&plan)?;
+                }
+                self.build_snapshot(live)
             }
             ApiCommand::SetNodeRole { key, role } => {
                 let _g = lock_or_recover(&self.state_lock);
@@ -781,6 +1027,18 @@ impl AndroidCore {
                 self.build_snapshot(false)
             }
             ApiCommand::ImportDeeplink { input } => {
+                if looks_like_raw_proxy_payload(&input) {
+                    let name = extract_raw_proxy_title(&input)
+                        .unwrap_or_else(|| "Импорт узлов".to_string());
+                    return self.add_subscription_inner(
+                        name,
+                        "raw".to_string(),
+                        input,
+                        "happ".to_string(),
+                        String::new(),
+                        None,
+                    );
+                }
                 let resolved = resolve_subscription_input(&input)?;
                 let name = resolved
                     .suggested_name
@@ -854,6 +1112,7 @@ impl AndroidCore {
                 direct_dns,
                 stack,
                 device_hwid,
+                auto_connect_on_launch,
                 auto_update_subscriptions,
                 sub_update_interval_hours,
             } => {
@@ -870,6 +1129,9 @@ impl AndroidCore {
                 }
                 if let Some(hwid) = valid_hwid {
                     s.device_hwid = hwid;
+                }
+                if let Some(auto_conn) = auto_connect_on_launch {
+                    s.auto_connect_on_launch = auto_conn;
                 }
                 if let Some(auto_upd) = auto_update_subscriptions {
                     s.auto_update_subscriptions = auto_upd;
@@ -962,16 +1224,63 @@ impl AndroidCore {
                 let ctrl = read_control_file_checked(&self.paths);
                 let _g = lock_or_recover(&self.state_lock);
                 let st = load_state(&self.paths);
+                let tunnel_live = ctrl.as_ref().is_some_and(|c| is_local_port_open(c.clash_port));
+                let singbox_log = read_tail_sanitized(&self.paths.singbox_log, max_lines);
+                let xray_log = read_tail_sanitized(&self.paths.xray_log, max_lines);
+                let runner_log = read_tail_sanitized(&self.paths.runner_log, max_lines);
+                let status_str = if tunnel_live {
+                    if ctrl.as_ref().is_some_and(|c| c.scan_only) {
+                        "Сканирование"
+                    } else {
+                        "Подключено"
+                    }
+                } else {
+                    "Отключено"
+                };
+                let stack_str = match st.stack {
+                    TunStack::Gvisor => "gVisor",
+                    TunStack::Mixed => "Mixed",
+                };
+                let policy_str = match st.route_policy {
+                    RoutePolicy::VariantA => "Только выбранные",
+                    RoutePolicy::VariantB => "Все, кроме исключений",
+                };
+                let scenario_str = match st.active_scenario {
+                    TrafficScenario::Normal => "Обычный",
+                    TrafficScenario::Bypass => "Обход блокировок",
+                };
+                let xray_str = match ctrl.as_ref() {
+                    Some(c) if c.has_xray_bridge => "активен",
+                    Some(_) => "не требуется",
+                    None => "—",
+                };
+                let report_text = format!(
+                    "Ambi Android — Диагностический отчёт\n\
+                     Статус: {status_str}\n\
+                     Сценарий: {scenario_str}\n\
+                     Стек TUN: {stack_str}\n\
+                     Охват приложений: {policy_str}\n\
+                     Прямой РФ DNS: {}\n\
+                     Подписок: {}\n\
+                     Xray-мост: {xray_str}\n\n\
+                     === sing-box.log ===\n{}\n\n\
+                     === xray.log ===\n{}\n",
+                    st.direct_dns,
+                    st.subscriptions.len(),
+                    if singbox_log.is_empty() { "пуст" } else { &singbox_log },
+                    if xray_log.is_empty() { "пуст" } else { &xray_log },
+                );
                 Ok(json!({
-                    "tunnelRunning": ctrl.is_some(),
+                    "tunnelRunning": tunnel_live,
                     "mode": st.mode,
                     "stack": st.stack,
                     "routePolicy": st.route_policy,
                     "activeScenario": st.active_scenario,
                     "directDns": st.direct_dns,
-                    "singboxLog": read_tail_sanitized(&self.paths.singbox_log, max_lines),
-                    "xrayLog": read_tail_sanitized(&self.paths.xray_log, max_lines),
-                    "runnerLog": read_tail_sanitized(&self.paths.runner_log, max_lines),
+                    "singboxLog": singbox_log,
+                    "xrayLog": xray_log,
+                    "runnerLog": runner_log,
+                    "reportText": report_text,
                 }))
             }
         }
@@ -1004,7 +1313,8 @@ impl AndroidCore {
             (s.device_hwid, mp)
         };
 
-        let is_url = source_type.trim().eq_ignore_ascii_case("url");
+        let is_url = source_type.trim().eq_ignore_ascii_case("url")
+            && !looks_like_raw_proxy_payload(&clean_input);
         let entry = if is_url {
             let resolved = resolve_subscription_input(&clean_input)?;
             let fetch_ua = if resolved.from_incy_crypt && norm_ua == "happ" {
@@ -1305,6 +1615,8 @@ mod tests {
         let snap3 = unwrap_ok(&core.handle_command_json(&pkg_cmd.to_string()));
         assert_eq!(snap3["androidSelectedPackages"].as_array().unwrap().len(), 2);
 
+        // Set explicit VariantA policy too so empty vs non-empty guard is exercised
+        unwrap_ok(&core.handle_command_json(r#"{"cmd":"set_route_policy","policy":"variant_a"}"#));
         let prep = unwrap_ok(
             &core.handle_command_json(r#"{"cmd":"prepare_tunnel","mode":"tun","scan_only":false}"#),
         );
@@ -1382,6 +1694,59 @@ mod tests {
         assert!(init_data.get("directDns").is_some());
         let res = unwrap_ok(&handle_command_json(r#"{"cmd":"get_scan_snapshot"}"#));
         assert_eq!(res["running"], false);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitizes_logs_and_handles_raw_deeplink_and_scan_only_bypass() {
+        let dirty = "\x1b[31mERR\x1b[0m Bearer secretjwt vless://11111111-1111-4111-8111-111111111111@host:443#N https://sub.example.invalid/a?token=abc http://127.0.0.1:19097/ui?secret=xyz";
+        let clean = sanitize_log_line(dirty);
+        assert!(!clean.contains("secretjwt"));
+        assert!(!clean.contains("11111111-1111-4111-8111-111111111111"));
+        assert!(!clean.contains("sub.example.invalid"));
+        assert!(!clean.contains("secret=xyz"));
+        assert!(clean.contains("http://127.0.0.1:19097/ui?[REDACTED]"));
+
+        let tmp = std::env::temp_dir().join(format!("ambi_android_audit_{}", random_hex(4)));
+        let _ = fs::remove_dir_all(&tmp);
+        let core = AndroidCore::new(&tmp).expect("AndroidCore init");
+
+        // Import raw vless:// directly via import_deeplink
+        let imp = unwrap_ok(
+            &core.handle_command_json(
+                &json!({
+                    "cmd": "import_deeplink",
+                    "input": "vless://22222222-2222-4222-8222-222222222222@pl.example.invalid:443?type=xhttp&path=%2Fsplit#WL%20Poland"
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(imp["nodes"].as_array().unwrap().len(), 1);
+
+        // Disconnected scan_only must succeed even when only Bypass nodes exist under Normal scenario
+        let scan_prep = unwrap_ok(
+            &core.handle_command_json(r#"{"cmd":"prepare_tunnel","mode":"proxy","scan_only":true}"#),
+        );
+        assert_eq!(scan_prep["hasXrayBridge"], true);
+
+        // Switching scenario to normal while disconnected succeeds cleanly (like desktop)
+        let sc = unwrap_ok(
+            &core.handle_command_json(r#"{"cmd":"set_scenario","scenario":"bypass"}"#),
+        );
+        assert_eq!(sc["activeScenario"], "bypass");
+
+        // Empty VariantA must reject TUN start with clear message
+        unwrap_ok(&core.handle_command_json(r#"{"cmd":"set_route_policy","policy":"variant_a"}"#));
+        let err_tun: Value = serde_json::from_str(
+            &core.handle_command_json(r#"{"cmd":"prepare_tunnel","mode":"tun","scan_only":false}"#),
+        )
+        .unwrap();
+        assert_eq!(err_tun["ok"], false);
+
+        // Diagnostics includes non-empty reportText
+        let diag = unwrap_ok(&core.handle_command_json(r#"{"cmd":"read_diagnostics"}"#));
+        assert!(diag["reportText"].as_str().unwrap().contains("Диагностический отчёт"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

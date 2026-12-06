@@ -184,70 +184,72 @@ fun AmbiMascotCanvas(
     modifier: Modifier = Modifier,
 ) {
     val gillColor = when (state) {
-        MascotState.OFF -> Color(0xFF666C7A)
-        MascotState.NORMAL -> Color(0xFFE96D7C)
-        MascotState.BYPASS -> Color(0xFFD6A442)
+        MascotState.OFF -> Color(0xFF60646E)
+        MascotState.NORMAL -> Color(0xFFD47A74)
+        MascotState.BYPASS -> Color(0xFFD49B54)
     }
-    val bodyColor = when (state) {
-        MascotState.OFF -> Color(0xFF9EA4B0)
-        MascotState.NORMAL -> Color(0xFFF7D7DC)
-        MascotState.BYPASS -> Color(0xFFF3DEC0)
-    }
-    val cheekColor = when (state) {
-        MascotState.OFF -> Color(0xFF7D8391)
-        MascotState.NORMAL -> Color(0xFFEFA1AB)
-        MascotState.BYPASS -> Color(0xFFE0B46B)
+    val headColor = when (state) {
+        MascotState.OFF -> Color(0xFFC8CCD4)
+        MascotState.NORMAL, MascotState.BYPASS -> Color(0xFFE6E8EC)
     }
 
-    Canvas(modifier = modifier.size(width = 76.dp, height = 54.dp)) {
+    // Exact proportions from crates/ambi-ui/src/icons.rs (viewBox 38 112 436 296)
+    Canvas(modifier = modifier.size(width = 82.dp, height = 56.dp)) {
         val w = size.width
         val h = size.height
+        fun sx(v: Float) = ((v - 38f) / 436f) * w
+        fun sy(v: Float) = ((v - 112f) / 296f) * h
+        val gillStroke = (46f / 436f) * w
 
-        fun drawGill(x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float) {
-            val path = Path().apply {
-                moveTo(x1 * w, y1 * h)
-                lineTo(x2 * w, y2 * h)
-                lineTo(x3 * w, y3 * h)
-                close()
-            }
-            drawPath(path = path, color = gillColor)
+        fun gill(x1: Float, y1: Float, x2: Float, y2: Float) {
+            drawLine(
+                color = gillColor,
+                start = Offset(sx(x1), sy(y1)),
+                end = Offset(sx(x2), sy(y2)),
+                strokeWidth = gillStroke,
+                cap = StrokeCap.Round,
+            )
         }
 
-        // Left & right gill plumes
-        drawGill(0.06f, 0.25f, 0.25f, 0.36f, 0.10f, 0.43f)
-        drawGill(0.02f, 0.48f, 0.24f, 0.50f, 0.06f, 0.64f)
-        drawGill(0.08f, 0.72f, 0.26f, 0.64f, 0.15f, 0.83f)
+        gill(156f, 212f, 108f, 164f)
+        gill(144f, 260f, 84f, 244f)
+        gill(152f, 304f, 102f, 318f)
+        gill(356f, 212f, 404f, 164f)
+        gill(368f, 260f, 428f, 244f)
+        gill(360f, 304f, 410f, 318f)
 
-        drawGill(0.94f, 0.25f, 0.75f, 0.36f, 0.90f, 0.43f)
-        drawGill(0.98f, 0.48f, 0.76f, 0.50f, 0.94f, 0.64f)
-        drawGill(0.92f, 0.72f, 0.74f, 0.64f, 0.85f, 0.83f)
-
-        // Rounded head
-        drawRoundRect(
-            color = bodyColor,
-            topLeft = Offset(0.22f * w, 0.14f * h),
-            size = Size(0.56f * w, 0.76f * h),
-            cornerRadius = CornerRadius(0.28f * w, 0.38f * h),
-        )
-
-        // Subtle cheeks
-        drawCircle(color = cheekColor, radius = 0.045f * w, center = Offset(0.32f * w, 0.62f * h))
-        drawCircle(color = cheekColor, radius = 0.045f * w, center = Offset(0.68f * w, 0.62f * h))
-
-        // Eyes
-        drawCircle(color = Color(0xFF181C24), radius = 0.042f * w, center = Offset(0.38f * w, 0.48f * h))
-        drawCircle(color = Color(0xFF181C24), radius = 0.042f * w, center = Offset(0.62f * w, 0.48f * h))
-
-        // Mouth
-        val smile = Path().apply {
-            moveTo(0.43f * w, 0.66f * h)
-            quadraticTo(0.50f * w, 0.76f * h, 0.57f * w, 0.66f * h)
+        val headPath = Path().apply {
+            moveTo(sx(256f), sy(168f))
+            cubicTo(sx(334f), sy(168f), sx(386f), sy(210f), sx(386f), sy(274f))
+            cubicTo(sx(386f), sy(330f), sx(336f), sy(360f), sx(256f), sy(360f))
+            cubicTo(sx(176f), sy(360f), sx(126f), sy(330f), sx(126f), sy(274f))
+            cubicTo(sx(126f), sy(210f), sx(178f), sy(168f), sx(256f), sy(168f))
+            close()
         }
-        drawPath(
-            path = smile,
-            color = Color(0xFF4F3E45),
-            style = Stroke(width = 2.5f, cap = StrokeCap.Round),
-        )
+        drawPath(path = headPath, color = headColor)
+
+        val eyeColor = Color(0xFF18181C)
+        if (state == MascotState.OFF) {
+            val sleepStroke = (14f / 436f) * w
+            drawLine(
+                color = eyeColor,
+                start = Offset(sx(168f), sy(272f)),
+                end = Offset(sx(208f), sy(272f)),
+                strokeWidth = sleepStroke,
+                cap = StrokeCap.Round,
+            )
+            drawLine(
+                color = eyeColor,
+                start = Offset(sx(304f), sy(272f)),
+                end = Offset(sx(344f), sy(272f)),
+                strokeWidth = sleepStroke,
+                cap = StrokeCap.Round,
+            )
+        } else {
+            val eyeR = (18f / 436f) * w
+            drawCircle(color = eyeColor, radius = eyeR, center = Offset(sx(188f), sy(272f)))
+            drawCircle(color = eyeColor, radius = eyeR, center = Offset(sx(324f), sy(272f)))
+        }
     }
 }
 
@@ -260,7 +262,7 @@ fun CountryCodeFlag(
     val cc = countryCode.trim().uppercase()
     val shape = RoundedCornerShape(4.dp)
 
-    if (cc.isEmpty() && isAi) {
+    if ((cc.isEmpty() || cc == "WW") && isAi) {
         Box(
             modifier = modifier
                 .size(width = 24.dp, height = 17.dp)
@@ -279,8 +281,39 @@ fun CountryCodeFlag(
         return
     }
 
-    val knownTriOrBi = setOf("DE", "NL", "RU", "FR", "PL", "FI", "SE", "US", "GB", "UK", "LT", "LV", "EE", "AT", "EU")
-    if (cc !in knownTriOrBi) {
+    if (cc.isEmpty() || cc == "WW") {
+        Canvas(modifier = modifier.size(width = 22.dp, height = 18.dp)) {
+            val stroke = 1.6f
+            val r = size.minDimension * 0.42f
+            val cx = size.width * 0.5f
+            val cy = size.height * 0.5f
+            drawCircle(
+                color = AmbiColors.TextSecondary,
+                radius = r,
+                center = Offset(cx, cy),
+                style = Stroke(width = stroke),
+            )
+            drawLine(
+                color = AmbiColors.TextSecondary,
+                start = Offset(cx - r, cy),
+                end = Offset(cx + r, cy),
+                strokeWidth = stroke,
+            )
+            drawOval(
+                color = AmbiColors.TextSecondary,
+                topLeft = Offset(cx - r * 0.45f, cy - r),
+                size = Size(r * 0.9f, r * 2f),
+                style = Stroke(width = stroke),
+            )
+        }
+        return
+    }
+
+    val knownFlags = setOf(
+        "DE", "NL", "RU", "FR", "PL", "FI", "SE", "US", "GB", "UK", "LT", "LV", "EE",
+        "AT", "EU", "UA", "CH", "CZ", "NO", "IT", "ES", "JP", "TR",
+    )
+    if (cc !in knownFlags) {
         Box(
             modifier = modifier
                 .size(width = 24.dp, height = 17.dp)
@@ -289,7 +322,7 @@ fun CountryCodeFlag(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = cc.ifEmpty { "--" }.take(2),
+                text = cc.take(2),
                 fontSize = 9.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 fontFamily = FontFamily.Monospace,
@@ -332,14 +365,39 @@ fun CountryCodeFlag(
                 hBand(0.33f, 0.34f, Color(0xFF1F4EA3))
                 hBand(0.66f, 0.35f, Color(0xFFD52B1E))
             }
+            "UA" -> {
+                hBand(0f, 0.5f, Color(0xFF0057B7))
+                hBand(0.5f, 0.5f, Color(0xFFFFD700))
+            }
             "FR" -> {
                 vBand(0f, 0.34f, Color(0xFF1B4596))
+                vBand(0.33f, 0.34f, Color(0xFFF4F5F7))
+                vBand(0.66f, 0.35f, Color(0xFFCE2B37))
+            }
+            "IT" -> {
+                vBand(0f, 0.34f, Color(0xFF009246))
                 vBand(0.33f, 0.34f, Color(0xFFF4F5F7))
                 vBand(0.66f, 0.35f, Color(0xFFCE2B37))
             }
             "PL" -> {
                 hBand(0f, 0.5f, Color(0xFFF4F5F7))
                 hBand(0.5f, 0.5f, Color(0xFFDC143C))
+            }
+            "ES" -> {
+                hBand(0f, 0.25f, Color(0xFFAA151B))
+                hBand(0.25f, 0.50f, Color(0xFFF1BF00))
+                hBand(0.75f, 0.25f, Color(0xFFAA151B))
+            }
+            "CZ" -> {
+                hBand(0f, 0.5f, Color(0xFFF4F5F7))
+                hBand(0.5f, 0.5f, Color(0xFFD7141A))
+                val tri = Path().apply {
+                    moveTo(0f, 0f)
+                    lineTo(w * 0.48f, h * 0.5f)
+                    lineTo(0f, h)
+                    close()
+                }
+                drawPath(tri, Color(0xFF11457E))
             }
             "LT" -> {
                 hBand(0f, 0.34f, Color(0xFFFDB913))
@@ -361,6 +419,11 @@ fun CountryCodeFlag(
                 hBand(0.33f, 0.34f, Color(0xFFF4F5F7))
                 hBand(0.66f, 0.35f, Color(0xFFED2939))
             }
+            "CH" -> {
+                drawRect(Color(0xFFD52B1E))
+                drawRect(Color(0xFFF4F5F7), topLeft = Offset(0.42f * w, 0.22f * h), size = Size(0.16f * w, 0.56f * h))
+                drawRect(Color(0xFFF4F5F7), topLeft = Offset(0.30f * w, 0.38f * h), size = Size(0.40f * w, 0.24f * h))
+            }
             "FI" -> {
                 drawRect(Color(0xFFF4F5F7))
                 drawRect(Color(0xFF003580), topLeft = Offset(0.28f * w, 0f), size = Size(0.18f * w, h))
@@ -370,6 +433,22 @@ fun CountryCodeFlag(
                 drawRect(Color(0xFF005AA7))
                 drawRect(Color(0xFFFECC02), topLeft = Offset(0.28f * w, 0f), size = Size(0.16f * w, h))
                 drawRect(Color(0xFFFECC02), topLeft = Offset(0f, 0.40f * h), size = Size(w, 0.20f * h))
+            }
+            "NO" -> {
+                drawRect(Color(0xFFBA0C2F))
+                drawRect(Color(0xFFF4F5F7), topLeft = Offset(0.26f * w, 0f), size = Size(0.22f * w, h))
+                drawRect(Color(0xFFF4F5F7), topLeft = Offset(0f, 0.35f * h), size = Size(w, 0.30f * h))
+                drawRect(Color(0xFF00205B), topLeft = Offset(0.31f * w, 0f), size = Size(0.12f * w, h))
+                drawRect(Color(0xFF00205B), topLeft = Offset(0f, 0.42f * h), size = Size(w, 0.16f * h))
+            }
+            "JP" -> {
+                drawRect(Color(0xFFF4F5F7))
+                drawCircle(color = Color(0xFFBC002D), radius = h * 0.28f, center = Offset(w * 0.5f, h * 0.5f))
+            }
+            "TR" -> {
+                drawRect(Color(0xFFE30A17))
+                drawCircle(color = Color(0xFFF4F5F7), radius = h * 0.25f, center = Offset(w * 0.42f, h * 0.5f))
+                drawCircle(color = Color(0xFFE30A17), radius = h * 0.20f, center = Offset(w * 0.47f, h * 0.5f))
             }
             "US" -> {
                 for (i in 0 until 7) {

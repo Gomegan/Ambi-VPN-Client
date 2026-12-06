@@ -221,10 +221,12 @@ type ambiPlatform struct {
 }
 
 var (
-	svcMu       sync.Mutex
-	activeSvc   *libbox.BoxService
-	activePlat  *ambiPlatform
-	cachedIface = ifaceSnapshot{
+	svcMu             sync.Mutex
+	activeSvc         *libbox.BoxService
+	activePlat        *ambiPlatform
+	resolverMu        sync.RWMutex
+	activeResolverDns = "77.88.8.8"
+	cachedIface       = ifaceSnapshot{
 		name:    "wlan0",
 		index:   1,
 		cidrs:   []string{"192.168.1.2/24"},
@@ -238,9 +240,32 @@ func init() {
 	net.DefaultResolver = &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, "77.88.8.8:53")
+			resolverMu.RLock()
+			dnsHost := activeResolverDns
+			resolverMu.RUnlock()
+			if dnsHost == "" {
+				dnsHost = "77.88.8.8"
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(dnsHost, "53"))
 		},
 	}
+}
+
+func updateGoResolver(dns []string) {
+	chosen := ""
+	for _, raw := range dns {
+		ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err == nil && ip.Is4() && !ip.IsLoopback() && !ip.IsUnspecified() {
+			chosen = ip.String()
+			break
+		}
+	}
+	if chosen == "" {
+		chosen = "77.88.8.8"
+	}
+	resolverMu.Lock()
+	activeResolverDns = chosen
+	resolverMu.Unlock()
 }
 
 func goString(env *C.JNIEnv, js C.jstring) string {
@@ -486,6 +511,8 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeUpdateDefaultInterface(
 	cidrs := parseValidCidrs(goString(env, jCidrsCsv))
 	dns := parseCsvNonEmpty(goString(env, jDnsCsv))
 	metered := jMetered == C.JNI_TRUE
+
+	updateGoResolver(dns)
 
 	svcMu.Lock()
 	cachedIface = ifaceSnapshot{

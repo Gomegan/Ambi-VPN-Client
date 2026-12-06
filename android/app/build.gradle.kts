@@ -83,7 +83,14 @@ android {
 
 val syncBundledRules by tasks.registering(Copy::class) {
     from(rootProject.projectDir.resolve("../rules")) {
-        include("geoip-ru.srs", "geosite-category-ru.srs")
+        include(
+            "geoip-ru.srs",
+            "geosite-category-ru.srs",
+            "user-direct.json",
+            "user-eu.json",
+            "user-us.json",
+            "user-block.json",
+        )
     }
     into(projectDir.resolve("src/main/assets/rules"))
 }

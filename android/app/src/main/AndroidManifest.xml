@@ -35,6 +35,9 @@
                 <data android:scheme="ambi" />
                 <data android:scheme="happ" />
                 <data android:scheme="incy" />
+                <data android:scheme="sing-box" />
+                <data android:scheme="hiddify" />
+                <data android:scheme="v2rayng" />
                 <data android:scheme="v2raytun" />
                 <data android:scheme="flclash" />
                 <data android:scheme="clash" />

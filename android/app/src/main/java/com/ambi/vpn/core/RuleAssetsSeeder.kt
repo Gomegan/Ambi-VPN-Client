@@ -13,10 +13,13 @@ import java.util.UUID
  */
 object RuleAssetsSeeder {
     private val BUNDLED_RULE_FILES = listOf(
-        "geoip-ru.srs",
-        "geosite-category-ru.srs",
+        "geoip-ru.srs" to 512L,
+        "geosite-category-ru.srs" to 512L,
+        "user-direct.json" to 10L,
+        "user-eu.json" to 10L,
+        "user-us.json" to 10L,
+        "user-block.json" to 10L,
     )
-    private const val MIN_VALID_SRS_BYTES = 512L
 
     fun ensureBundledRulesSeeded(context: Context): File {
         val dataRoot = context.filesDir
@@ -25,9 +28,9 @@ object RuleAssetsSeeder {
             rulesDir.mkdirs()
         }
 
-        for (fileName in BUNDLED_RULE_FILES) {
+        for ((fileName, minBytes) in BUNDLED_RULE_FILES) {
             val target = File(rulesDir, fileName)
-            if (target.isFile && target.length() >= MIN_VALID_SRS_BYTES) {
+            if (target.isFile && target.length() >= minBytes) {
                 continue
             }
             val tmp = File(rulesDir, "$fileName.seed.tmp")
@@ -37,7 +40,7 @@ object RuleAssetsSeeder {
                         input.copyTo(output)
                     }
                 }
-                if (tmp.length() >= MIN_VALID_SRS_BYTES) {
+                if (tmp.length() >= minBytes) {
                     if (target.exists()) {
                         target.delete()
                     }

@@ -59,6 +59,7 @@ import com.ambi.vpn.ui.theme.AmbiSegmentedControl
 import com.ambi.vpn.ui.theme.formatDateShort
 
 private enum class DiagLogTab {
+    REPORT,
     SINGBOX,
     XRAY,
 }
@@ -93,7 +94,7 @@ fun SettingsScreen(
     var dnsInput by remember(snapshot.directDns) { mutableStateOf(snapshot.directDns) }
     var hwidInput by remember(snapshot.deviceHwid) { mutableStateOf(snapshot.deviceHwid) }
     var diagExpanded by remember { mutableStateOf(false) }
-    var logTab by remember { mutableStateOf(DiagLogTab.SINGBOX) }
+    var logTab by remember { mutableStateOf(DiagLogTab.REPORT) }
 
     LaunchedEffect(diagExpanded) {
         if (diagExpanded) {
@@ -350,6 +351,7 @@ fun SettingsScreen(
 
         if (diagExpanded) {
             val activeLogText = when (logTab) {
+                DiagLogTab.REPORT -> diagnostics?.reportText.orEmpty().ifBlank { "Формирование диагностического отчёта…" }
                 DiagLogTab.SINGBOX -> diagnostics?.singboxLog.orEmpty().ifBlank { "Лог sing-box пока пуст" }
                 DiagLogTab.XRAY -> diagnostics?.xrayLog.orEmpty().ifBlank { "Лог Xray пока пуст" }
             }
@@ -360,6 +362,7 @@ fun SettingsScreen(
                 ) {
                     AmbiSegmentedControl(
                         items = listOf(
+                            DiagLogTab.REPORT to "Отчёт",
                             DiagLogTab.SINGBOX to "sing-box",
                             DiagLogTab.XRAY to "Xray",
                         ),

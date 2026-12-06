@@ -696,6 +696,13 @@ fn generate_singbox_config_inner(
     let mut rules: Vec<Value> = vec![
         json!({"action": "sniff"}),
         json!({"protocol": "dns", "action": "hijack-dns"}),
+        // Reject Android netd Opportunistic DoT probes to virtual TUN DNS subnet immediately
+        // instead of letting `ip_is_private -> direct` time out on port 853.
+        json!({
+            "ip_cidr": ["172.19.10.0/30"],
+            "port": [853],
+            "action": "reject"
+        }),
     ];
     rules.extend(test_rules);
 

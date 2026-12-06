@@ -96,12 +96,12 @@ fun ServersScreen(
     onRequestDeleteSubscription: (SubscriptionPublicView) -> Unit,
     onStartScan: (kind: String, nodeTag: String?) -> Unit,
     onStopScan: () -> Unit,
-    onSelectMainNode: (String) -> Unit,
-    onSelectAiNode: (String) -> Unit,
+    onSelectMainNode: (String?) -> Unit,
+    onSelectAiNode: (String?) -> Unit,
     onOpenNodeRole: (NodePublicView) -> Unit,
 ) {
     var search by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf(ServerFilter.PRIMARY) }
+    var filter by remember { mutableStateOf(ServerFilter.ALL) }
     var sort by remember { mutableStateOf(ServerSort.DEFAULT) }
     var subsExpanded by remember { mutableStateOf(false) }
 
@@ -398,9 +398,9 @@ fun ServersScreen(
                     scanning = scan.running,
                     onClick = {
                         if (filter == ServerFilter.AI) {
-                            onSelectAiNode(node.tag)
+                            onSelectAiNode(if (isSelectedAi) null else node.tag)
                         } else {
-                            onSelectMainNode(node.tag)
+                            onSelectMainNode(if (isSelectedMain) null else node.tag)
                         }
                     },
                     onTestSpeed = { onStartScan("single", node.tag) },

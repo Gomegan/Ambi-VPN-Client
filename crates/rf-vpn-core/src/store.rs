@@ -55,8 +55,40 @@ fn generate_device_hwid() -> String {
     random_hex(16)
 }
 
+const DEFAULT_DIRECT_DOMAINS: &[&str] = &[
+    ".ru",
+    ".xn--p1ai",
+    "yandex.ru",
+    "yandex.net",
+    "ya.ru",
+    "vk.com",
+    "vk.ru",
+    "vkvideo.ru",
+    "ozon.ru",
+    "wildberries.ru",
+    "wb.ru",
+    "gosuslugi.ru",
+    "tbank.ru",
+    "tinkoff.ru",
+    "sberbank.ru",
+    "avito.ru",
+    "kinopoisk.ru",
+    "2gis.ru",
+];
+
+const DEFAULT_EU_DOMAINS: &[&str] = &[
+    "youtube.com",
+    "googlevideo.com",
+    "ytimg.com",
+    "discord.com",
+    "discordapp.com",
+    "discord.gg",
+    "discord.media",
+    "telegram.org",
+    "t.me",
+];
+
 const DEFAULT_GEMINI_US_DOMAINS: &[&str] = &[
-    "google.com",
     "gemini.google.com",
     "clients6.google.com",
     "ogs.google.com",
@@ -67,7 +99,73 @@ const DEFAULT_GEMINI_US_DOMAINS: &[&str] = &[
     "aisandbox-pa.googleapis.com",
     "notebooklm.google.com",
     "jules.google.com",
+    "ai.google.dev",
+    "makersuite.google.com",
+    "alkalimakersuite-pa.clients6.google.com",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.sandbox.googleapis.com",
+    "antigravity.google",
+    "labs.google",
+    "openai.com",
+    "chatgpt.com",
+    "anthropic.com",
+    "claude.ai",
+    "google.com",
+    "mail.google.com",
 ];
+
+fn write_default_rule_file_if_missing(path: &Path, payload: Value) {
+    if path.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(s) = serde_json::to_string_pretty(&payload) {
+        let _ = atomic_write_with_retry(path, s.as_bytes());
+    }
+}
+
+pub fn ensure_user_rule_files_exist(paths: &Paths) {
+    let rules_dir = paths.root.join("rules");
+    write_default_rule_file_if_missing(
+        &rules_dir.join("user-direct.json"),
+        json!({
+            "version": 3,
+            "rules": [{
+                "domain": ["courier.push.apple.com"],
+                "domain_suffix": DEFAULT_DIRECT_DOMAINS
+            }]
+        }),
+    );
+    write_default_rule_file_if_missing(
+        &rules_dir.join("user-eu.json"),
+        json!({
+            "version": 3,
+            "rules": [{
+                "domain_suffix": DEFAULT_EU_DOMAINS
+            }]
+        }),
+    );
+    write_default_rule_file_if_missing(
+        &rules_dir.join("user-us.json"),
+        json!({
+            "version": 3,
+            "rules": [{
+                "domain_suffix": DEFAULT_GEMINI_US_DOMAINS
+            }]
+        }),
+    );
+    write_default_rule_file_if_missing(
+        &rules_dir.join("user-block.json"),
+        json!({
+            "version": 3,
+            "rules": [{
+                "domain_suffix": []
+            }]
+        }),
+    );
+}
 
 fn ensure_user_us_domains_migrated(paths: &Paths) {
     let us_path = paths.root.join("rules").join("user-us.json");
@@ -120,20 +218,50 @@ pub fn reset_user_rule_files_to_defaults(paths: &Paths) -> Result<(), String> {
         return Ok(());
     }
 
-    for name in ["user-direct.json", "user-eu.json", "user-block.json"] {
+    let defaults = [
+        (
+            "user-direct.json",
+            json!({
+                "version": 3,
+                "rules": [{
+                    "domain": ["courier.push.apple.com"],
+                    "domain_suffix": DEFAULT_DIRECT_DOMAINS
+                }]
+            }),
+        ),
+        (
+            "user-eu.json",
+            json!({
+                "version": 3,
+                "rules": [{
+                    "domain_suffix": DEFAULT_EU_DOMAINS
+                }]
+            }),
+        ),
+        (
+            "user-us.json",
+            json!({
+                "version": 3,
+                "rules": [{
+                    "domain_suffix": DEFAULT_GEMINI_US_DOMAINS
+                }]
+            }),
+        ),
+        (
+            "user-block.json",
+            json!({
+                "version": 3,
+                "rules": [{
+                    "domain_suffix": []
+                }]
+            }),
+        ),
+    ];
+    for (name, payload) in defaults {
         let dst = dst_rules.join(name);
-        let empty = json!({ "version": 3, "rules": [{ "domain_suffix": [] }] });
-        if let Ok(s) = serde_json::to_string_pretty(&empty) {
+        if let Ok(s) = serde_json::to_string_pretty(&payload) {
             atomic_write_with_retry(&dst, s.as_bytes())?;
         }
-    }
-    let us_dst = dst_rules.join("user-us.json");
-    let us_default = json!({
-        "version": 3,
-        "rules": [{ "domain_suffix": DEFAULT_GEMINI_US_DOMAINS }]
-    });
-    if let Ok(s) = serde_json::to_string_pretty(&us_default) {
-        atomic_write_with_retry(&us_dst, s.as_bytes())?;
     }
     Ok(())
 }
@@ -143,6 +271,9 @@ impl Default for AppState {
         Self {
             mode: AppMode::Tun,
             stack: TunStack::Gvisor,
+            #[cfg(target_os = "android")]
+            route_policy: RoutePolicy::VariantB,
+            #[cfg(not(target_os = "android"))]
             route_policy: RoutePolicy::VariantA,
             direct_dns: "77.88.8.8".to_string(),
             device_hwid: generate_device_hwid(),
@@ -171,6 +302,7 @@ pub fn load_state(paths: &Paths) -> AppState {
     if let Ok(raw) = fs::read_to_string(&paths.state_file) {
         let trimmed = raw.trim_start_matches('\u{feff}');
         if let Ok(mut st) = serde_json::from_str::<AppState>(trimmed) {
+            ensure_user_rule_files_exist(paths);
             let mut dirty = false;
             if st.device_hwid.trim().is_empty() {
                 st.device_hwid = generate_device_hwid();
@@ -211,6 +343,7 @@ pub fn load_state(paths: &Paths) -> AppState {
             return st;
         }
     }
+    ensure_user_rule_files_exist(paths);
     ensure_user_us_domains_migrated(paths);
     let st = AppState::default();
     let _ = save_state(paths, &st);

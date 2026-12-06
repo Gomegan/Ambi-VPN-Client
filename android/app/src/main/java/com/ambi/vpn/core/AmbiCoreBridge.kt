@@ -111,6 +111,7 @@ private data class CmdUpdateSettings(
     val direct_dns: String,
     val stack: String? = null,
     val device_hwid: String? = null,
+    val auto_connect_on_launch: Boolean? = null,
     val auto_update_subscriptions: Boolean? = null,
     val sub_update_interval_hours: Int? = null,
 )
@@ -273,6 +274,7 @@ object AmbiCoreBridge {
         directDns: String,
         stack: String? = null,
         deviceHwid: String? = null,
+        autoConnectOnLaunch: Boolean? = null,
         autoUpdateSubscriptions: Boolean? = null,
         subUpdateIntervalHours: Int? = null,
     ): AppSnapshot = invokeTyped(
@@ -280,6 +282,7 @@ object AmbiCoreBridge {
             direct_dns = directDns,
             stack = stack,
             device_hwid = deviceHwid,
+            auto_connect_on_launch = autoConnectOnLaunch,
             auto_update_subscriptions = autoUpdateSubscriptions,
             sub_update_interval_hours = subUpdateIntervalHours,
         ),
