@@ -1,0 +1,81 @@
+use crate::models::ControlInfo;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone)]
+pub struct Paths {
+    pub bin_root: PathBuf,
+    pub root: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub ui_dir: PathBuf,
+    pub state_file: PathBuf,
+    pub bin_singbox: PathBuf,
+    pub bin_xray: PathBuf,
+    pub singbox_cfg: PathBuf,
+    pub xray_cfg: PathBuf,
+    pub pending_meta: PathBuf,
+    pub control_file: PathBuf,
+    pub singbox_log: PathBuf,
+    pub xray_log: PathBuf,
+    pub runner_log: PathBuf,
+    pub tray_log: PathBuf,
+    pub default_input: PathBuf,
+}
+
+impl Paths {
+    pub fn is_portable(&self) -> bool {
+        self.root == self.bin_root
+    }
+
+    pub fn from_data_root(data_root: &Path) -> Result<Self, String> {
+        let root =
+            std::path::absolute(data_root).unwrap_or_else(|_| data_root.to_path_buf());
+        let runtime_dir = root.join("runtime");
+        let data_dir = root.join("data");
+        let rules_dir = root.join("rules");
+        fs::create_dir_all(&runtime_dir)
+            .map_err(|e| format!("Не удалось создать runtime: {e}"))?;
+        fs::create_dir_all(&data_dir)
+            .map_err(|e| format!("Не удалось создать data: {e}"))?;
+        fs::create_dir_all(&rules_dir)
+            .map_err(|e| format!("Не удалось создать rules: {e}"))?;
+
+        Ok(Self {
+            ui_dir: root.join("ui"),
+            bin_singbox: root.join("bin").join("sing-box"),
+            bin_xray: root.join("bin").join("xray"),
+            singbox_cfg: runtime_dir.join("sing-box.json"),
+            xray_cfg: runtime_dir.join("xray.json"),
+            pending_meta: runtime_dir.join("pending-meta.json"),
+            control_file: runtime_dir.join("control.json"),
+            singbox_log: runtime_dir.join("sing-box.log"),
+            xray_log: runtime_dir.join("xray.log"),
+            runner_log: runtime_dir.join("runner.log"),
+            tray_log: runtime_dir.join("tray.log"),
+            default_input: root.join("templates").join("sample-nodes.txt"),
+            state_file: data_dir.join("state.json"),
+            bin_root: root.clone(),
+            runtime_dir,
+            data_dir,
+            root,
+        })
+    }
+}
+
+#[cfg(windows)]
+pub fn read_control_file_checked(paths: &Paths) -> Option<ControlInfo> {
+    crate::runner::read_active_control(paths)
+}
+
+#[cfg(not(windows))]
+pub fn read_control_file_checked(paths: &Paths) -> Option<ControlInfo> {
+    let raw = fs::read_to_string(&paths.control_file).ok()?;
+    let ctrl: ControlInfo = serde_json::from_str(&raw).ok()?;
+    if ctrl.pid == 0 || Path::new(&format!("/proc/{}", ctrl.pid)).exists() {
+        Some(ctrl)
+    } else {
+        let _ = fs::remove_file(&paths.control_file);
+        None
+    }
+}

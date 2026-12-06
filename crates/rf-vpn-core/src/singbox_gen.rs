@@ -365,10 +365,61 @@ pub fn generate_singbox_config(
     )
 }
 
+#[derive(Clone, Copy)]
+enum ConfigTarget<'a> {
+    Desktop { ui_dir: &'a Path },
+    Android,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_singbox_config_with_ui(
     project_root: &Path,
     ui_dir: &Path,
+    nodes: &[Node],
+    xray_routes: &[XrayBridgeRoute],
+    state: &AppState,
+    mode: AppMode,
+    ports: RuntimePorts,
+    clash_secret: String,
+) -> Result<GeneratedSingBox, String> {
+    generate_singbox_config_inner(
+        project_root,
+        ConfigTarget::Desktop { ui_dir },
+        nodes,
+        xray_routes,
+        state,
+        mode,
+        ports,
+        clash_secret,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_singbox_config_android(
+    project_root: &Path,
+    nodes: &[Node],
+    xray_routes: &[XrayBridgeRoute],
+    state: &AppState,
+    mode: AppMode,
+    ports: RuntimePorts,
+    clash_secret: String,
+) -> Result<GeneratedSingBox, String> {
+    generate_singbox_config_inner(
+        project_root,
+        ConfigTarget::Android,
+        nodes,
+        xray_routes,
+        state,
+        mode,
+        ports,
+        clash_secret,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_singbox_config_inner(
+    project_root: &Path,
+    target: ConfigTarget<'_>,
     nodes: &[Node],
     xray_routes: &[XrayBridgeRoute],
     state: &AppState,
@@ -510,9 +561,8 @@ pub fn generate_singbox_config_with_ui(
             TunStack::Gvisor => "gvisor",
             TunStack::Mixed => "mixed",
         };
-        inbounds.insert(
-            0,
-            json!({
+        let tun_inbound = match target {
+            ConfigTarget::Desktop { .. } => json!({
                 "type": "tun",
                 "tag": "tun-in",
                 "interface_name": "rfvpn-tun",
@@ -531,7 +581,17 @@ pub fn generate_singbox_config_with_ui(
                     "255.255.255.255/32"
                 ]
             }),
-        );
+            ConfigTarget::Android => json!({
+                "type": "tun",
+                "tag": "tun-in",
+                "address": ["172.19.10.1/30"],
+                "mtu": 1480,
+                "auto_route": false,
+                "strict_route": false,
+                "stack": stack_str
+            }),
+        };
+        inbounds.insert(0, tun_inbound);
     }
 
     let direct_dns_ip = if state.direct_dns.trim().is_empty() {
@@ -540,10 +600,13 @@ pub fn generate_singbox_config_with_ui(
         state.direct_dns.trim()
     };
 
-    let mut dns_rules: Vec<Value> = vec![json!({
-        "process_name": ["xray.exe"],
-        "server": "dns-direct"
-    })];
+    let mut dns_rules: Vec<Value> = match target {
+        ConfigTarget::Desktop { .. } => vec![json!({
+            "process_name": ["xray.exe"],
+            "server": "dns-direct"
+        })],
+        ConfigTarget::Android => Vec::new(),
+    };
     if !server_domains.is_empty() {
         dns_rules.push(json!({
             "domain": server_domains.into_iter().collect::<Vec<_>>(),
@@ -552,23 +615,37 @@ pub fn generate_singbox_config_with_ui(
     }
 
     if mode == AppMode::Tun {
-        match state.route_policy {
-            RoutePolicy::VariantA => {
-                if let Some(mut m) = build_tun_app_matcher(&state.variant_a_apps, true) {
-                    m["server"] = json!("dns-direct");
-                    dns_rules.push(m);
-                } else {
-                    // No selected apps in VariantA: keep all TUN DNS queries on direct DNS
+        match target {
+            ConfigTarget::Desktop { .. } => match state.route_policy {
+                RoutePolicy::VariantA => {
+                    if let Some(mut m) = build_tun_app_matcher(&state.variant_a_apps, true) {
+                        m["server"] = json!("dns-direct");
+                        dns_rules.push(m);
+                    } else {
+                        // No selected apps in VariantA: keep all TUN DNS queries on direct DNS
+                        dns_rules.push(json!({
+                            "inbound": ["tun-in"],
+                            "server": "dns-direct"
+                        }));
+                    }
+                }
+                RoutePolicy::VariantB => {
+                    if let Some(mut m) =
+                        build_tun_app_matcher(&state.variant_b_excluded_apps, false)
+                    {
+                        m["server"] = json!("dns-direct");
+                        dns_rules.push(m);
+                    }
+                }
+            },
+            ConfigTarget::Android => {
+                if state.route_policy == RoutePolicy::VariantA
+                    && state.android_selected_packages.is_empty()
+                {
                     dns_rules.push(json!({
                         "inbound": ["tun-in"],
                         "server": "dns-direct"
                     }));
-                }
-            }
-            RoutePolicy::VariantB => {
-                if let Some(mut m) = build_tun_app_matcher(&state.variant_b_excluded_apps, false) {
-                    m["server"] = json!("dns-direct");
-                    dns_rules.push(m);
                 }
             }
         }
@@ -622,10 +699,12 @@ pub fn generate_singbox_config_with_ui(
     ];
     rules.extend(test_rules);
 
-    rules.push(json!({
-        "process_name": ["xray.exe"],
-        "outbound": "direct"
-    }));
+    if matches!(target, ConfigTarget::Desktop { .. }) {
+        rules.push(json!({
+            "process_name": ["xray.exe"],
+            "outbound": "direct"
+        }));
+    }
     rules.push(json!({
         "ip_is_private": true,
         "outbound": "direct"
@@ -640,23 +719,37 @@ pub fn generate_singbox_config_with_ui(
     }));
 
     if mode == AppMode::Tun {
-        match state.route_policy {
-            RoutePolicy::VariantA => {
-                if let Some(mut m) = build_tun_app_matcher(&state.variant_a_apps, true) {
-                    m["outbound"] = json!("direct");
-                    rules.push(m);
-                } else {
-                    // No selected apps in VariantA: bypass all TUN traffic directly instead of proxying everything
+        match target {
+            ConfigTarget::Desktop { .. } => match state.route_policy {
+                RoutePolicy::VariantA => {
+                    if let Some(mut m) = build_tun_app_matcher(&state.variant_a_apps, true) {
+                        m["outbound"] = json!("direct");
+                        rules.push(m);
+                    } else {
+                        // No selected apps in VariantA: bypass all TUN traffic directly instead of proxying everything
+                        rules.push(json!({
+                            "inbound": ["tun-in"],
+                            "outbound": "direct"
+                        }));
+                    }
+                }
+                RoutePolicy::VariantB => {
+                    if let Some(mut m) =
+                        build_tun_app_matcher(&state.variant_b_excluded_apps, false)
+                    {
+                        m["outbound"] = json!("direct");
+                        rules.push(m);
+                    }
+                }
+            },
+            ConfigTarget::Android => {
+                if state.route_policy == RoutePolicy::VariantA
+                    && state.android_selected_packages.is_empty()
+                {
                     rules.push(json!({
                         "inbound": ["tun-in"],
                         "outbound": "direct"
                     }));
-                }
-            }
-            RoutePolicy::VariantB => {
-                if let Some(mut m) = build_tun_app_matcher(&state.variant_b_excluded_apps, false) {
-                    m["outbound"] = json!("direct");
-                    rules.push(m);
                 }
             }
         }
@@ -694,15 +787,35 @@ pub fn generate_singbox_config_with_ui(
     }));
 
     // Separate VOICE-UDP outbound for Discord UDP calls
-    rules.push(json!({
-        "type": "logical",
-        "mode": "and",
-        "rules": [
-            {"network": ["udp"]},
-            {"process_path_regex": [r"(?i).*\\discord\\.*\.exe$"]}
-        ],
-        "outbound": "proxy-voice"
-    }));
+    match target {
+        ConfigTarget::Desktop { .. } => {
+            rules.push(json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    {"network": ["udp"]},
+                    {"process_path_regex": [r"(?i).*\\discord\\.*\.exe$"]}
+                ],
+                "outbound": "proxy-voice"
+            }));
+        }
+        ConfigTarget::Android => {
+            rules.push(json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    {"network": ["udp"]},
+                    {"package_name": ["com.discord"]}
+                ],
+                "outbound": "proxy-voice"
+            }));
+            rules.push(json!({
+                "domain_suffix": ["discord.media", "discordapp.net"],
+                "network": ["udp"],
+                "outbound": "proxy-voice"
+            }));
+        }
+    }
 
     let rules_dir = project_root.join("rules");
     let path_str = |p: &Path| p.to_string_lossy().replace('\\', "/");
@@ -758,6 +871,18 @@ pub fn generate_singbox_config_with_ui(
         "error"
     };
 
+    let clash_api = match target {
+        ConfigTarget::Desktop { ui_dir } => json!({
+            "external_controller": format!("127.0.0.1:{}", ports.clash_port),
+            "external_ui": path_str(ui_dir),
+            "secret": clash_secret
+        }),
+        ConfigTarget::Android => json!({
+            "external_controller": format!("127.0.0.1:{}", ports.clash_port),
+            "secret": clash_secret
+        }),
+    };
+
     let config = json!({
         "log": {
             "level": log_level,
@@ -768,11 +893,7 @@ pub fn generate_singbox_config_with_ui(
         "outbounds": outbounds,
         "route": route,
         "experimental": {
-            "clash_api": {
-                "external_controller": format!("127.0.0.1:{}", ports.clash_port),
-                "external_ui": path_str(ui_dir),
-                "secret": clash_secret
-            }
+            "clash_api": clash_api
         }
     });
 
@@ -998,5 +1119,70 @@ mod tests {
         assert_eq!(plan.eu_target, "auto-eu");
         assert_eq!(plan.ai_target, "proxy-eu");
         assert!(plan.has_auto_eu);
+    }
+
+    #[test]
+    fn generates_valid_android_singbox_config_and_handles_empty_variant_a() {
+        let nodes = vec![mk_node("n1", "SE-shvetsiya", NodeRole::Eu, false)];
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            test_socks_port: 17899,
+            clash_port: 19097,
+            xray_bridge_port: 20170,
+        };
+
+        let empty_state = AppState {
+            route_policy: RoutePolicy::VariantA,
+            ..AppState::default()
+        };
+        let gen_empty = generate_singbox_config_android(
+            Path::new("/data/user/0/com.ambi.vpn/files"),
+            &nodes,
+            &[],
+            &empty_state,
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+
+        let tun = gen_empty.config["inbounds"][0].clone();
+        assert_eq!(tun["tag"], "tun-in");
+        assert_eq!(tun["auto_route"], false);
+        assert_eq!(tun["strict_route"], false);
+        assert!(gen_empty.config["experimental"]["clash_api"]
+            .get("external_ui")
+            .is_none());
+
+        let rules_empty = gen_empty.config["route"]["rules"].as_array().unwrap();
+        assert!(rules_empty
+            .iter()
+            .any(|r| r["inbound"] == json!(["tun-in"]) && r["outbound"] == "direct"));
+        assert!(!rules_empty
+            .iter()
+            .any(|r| r["process_name"] == json!(["xray.exe"])));
+
+        let mut active_state = empty_state;
+        active_state
+            .android_selected_packages
+            .push("org.telegram.messenger".to_string());
+        let gen_active = generate_singbox_config_android(
+            Path::new("/data/user/0/com.ambi.vpn/files"),
+            &nodes,
+            &[],
+            &active_state,
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+        let rules_active = gen_active.config["route"]["rules"].as_array().unwrap();
+        assert!(!rules_active
+            .iter()
+            .any(|r| r["inbound"] == json!(["tun-in"]) && r["outbound"] == "direct"));
+        assert!(rules_active
+            .iter()
+            .any(|r| r["outbound"] == "proxy-voice"
+                && r["domain_suffix"] == json!(["discord.media", "discordapp.net"])));
     }
 }

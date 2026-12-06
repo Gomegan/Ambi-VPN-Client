@@ -2,7 +2,7 @@ use crate::models::{
     AppMode, AppRuleEntry, AppState, RoleOverride, RoutePolicy, SubscriptionEntry, TrafficScenario,
     TunStack,
 };
-use crate::runner::Paths;
+use crate::paths::Paths;
 use crate::store::{atomic_write_with_retry, normalize_domain, read_user_rule_domains, save_state};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -66,6 +66,12 @@ pub struct AmbiBackupV1 {
     #[serde(default)]
     pub variant_b_excluded_apps: Vec<AppRuleEntry>,
     #[serde(default)]
+    pub has_android_packages: bool,
+    #[serde(default)]
+    pub android_selected_packages: Vec<String>,
+    #[serde(default)]
+    pub android_excluded_packages: Vec<String>,
+    #[serde(default)]
     pub domain_rules: BackupDomainRules,
     #[serde(default)]
     pub subscriptions: Vec<SubscriptionEntry>,
@@ -114,6 +120,11 @@ pub fn build_backup(
         role_overrides: state.role_overrides.clone(),
         variant_a_apps: state.variant_a_apps.clone(),
         variant_b_excluded_apps: state.variant_b_excluded_apps.clone(),
+        has_android_packages: cfg!(target_os = "android")
+            || !state.android_selected_packages.is_empty()
+            || !state.android_excluded_packages.is_empty(),
+        android_selected_packages: state.android_selected_packages.clone(),
+        android_excluded_packages: state.android_excluded_packages.clone(),
         domain_rules,
         subscriptions: if include_subscriptions {
             state.subscriptions.clone()
@@ -279,6 +290,10 @@ pub fn apply_backup(
     state.role_overrides = backup.role_overrides.clone();
     state.variant_a_apps = backup.variant_a_apps.clone();
     state.variant_b_excluded_apps = backup.variant_b_excluded_apps.clone();
+    if backup.has_android_packages {
+        state.android_selected_packages = backup.android_selected_packages.clone();
+        state.android_excluded_packages = backup.android_excluded_packages.clone();
+    }
 
     if backup.includes_subscriptions && !backup.subscriptions.is_empty() {
         state.subscriptions = backup.subscriptions.clone();

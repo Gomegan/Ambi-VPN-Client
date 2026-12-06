@@ -6,7 +6,7 @@ use crate::parser::{
     assign_unique_readable_tags, deduplicate_display_names, parse_subscription_text,
     populate_node_display_metadata,
 };
-use crate::runner::Paths;
+use crate::paths::Paths;
 use crate::singbox_gen::random_hex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -161,6 +161,8 @@ impl Default for AppState {
             role_overrides: HashMap::new(),
             variant_a_apps: default_variant_a_apps(),
             variant_b_excluded_apps: default_variant_b_excluded_apps(),
+            android_selected_packages: Vec::new(),
+            android_excluded_packages: Vec::new(),
         }
     }
 }

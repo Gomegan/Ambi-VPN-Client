@@ -281,6 +281,10 @@ pub struct AppState {
     pub role_overrides: HashMap<String, RoleOverride>,
     pub variant_a_apps: Vec<AppRuleEntry>,
     pub variant_b_excluded_apps: Vec<AppRuleEntry>,
+    #[serde(default)]
+    pub android_selected_packages: Vec<String>,
+    #[serde(default)]
+    pub android_excluded_packages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

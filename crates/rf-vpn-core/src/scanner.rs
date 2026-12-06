@@ -1,5 +1,7 @@
 use crate::models::{AppState, ControlInfo, Node, NodeRole, NodeScanMetrics, ScanSnapshot};
-use crate::runner::{read_active_control, start_scan_runner_from_state, stop_active, Paths};
+use crate::paths::{read_control_file_checked, Paths};
+#[cfg(windows)]
+use crate::runner::{start_scan_runner_from_state, stop_active};
 use crate::store::{load_scan_cache, resolve_nodes_from_state, save_scan_cache};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
@@ -205,18 +207,29 @@ impl ScannerManager {
         }
 
         let mut temp_pid: Option<u32> = None;
-        let ctrl: ControlInfo = if let Some(active) = read_active_control(paths) {
+        let ctrl: ControlInfo = if let Some(active) = read_control_file_checked(paths) {
             active
         } else {
-            let p_clone = paths.clone();
-            let s_clone = state.clone();
-            let c = tokio::task::spawn_blocking(move || {
-                start_scan_runner_from_state(&p_clone, &s_clone)
-            })
-            .await
-            .map_err(|e| format!("Ошибка задачи запуска тестового ядра: {e}"))??;
-            temp_pid = Some(c.pid);
-            c
+            #[cfg(windows)]
+            {
+                let p_clone = paths.clone();
+                let s_clone = state.clone();
+                let c = tokio::task::spawn_blocking(move || {
+                    start_scan_runner_from_state(&p_clone, &s_clone)
+                })
+                .await
+                .map_err(|e| format!("Ошибка задачи запуска тестового ядра: {e}"))??;
+                temp_pid = Some(c.pid);
+                c
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = &mut temp_pid;
+                return Err(
+                    "Для проверки серверов сначала включите VPN (или дождитесь запуска тестового прокси)"
+                        .to_string(),
+                );
+            }
         };
 
         let result = if self.cancel_flag.load(Ordering::SeqCst) {
@@ -238,9 +251,10 @@ impl ScannerManager {
             }
         };
 
+        #[cfg(windows)]
         if let Some(pid) = temp_pid {
             // Only stop if no other start/restart replaced the temporary runner while scanning
-            if read_active_control(paths).map(|cur| cur.pid) == Some(pid) {
+            if read_control_file_checked(paths).map(|cur| cur.pid) == Some(pid) {
                 let p_clone = paths.clone();
                 let _ = tokio::task::spawn_blocking(move || stop_active(&p_clone)).await;
             }

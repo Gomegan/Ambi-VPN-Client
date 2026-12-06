@@ -1,15 +1,21 @@
+#[cfg(windows)]
 pub mod app_rules;
 pub mod backup;
 pub mod clash_api;
 pub mod geo_update;
+#[cfg(windows)]
 pub mod ipc;
 pub mod models;
 pub mod parser;
+pub mod paths;
+#[cfg(windows)]
 pub mod runner;
 pub mod scanner;
+#[cfg(windows)]
 pub mod service_ipc;
 pub mod singbox_gen;
 pub mod store;
 pub mod subscriptions;
+#[cfg(windows)]
 pub mod win_net;
 pub mod xray_gen;

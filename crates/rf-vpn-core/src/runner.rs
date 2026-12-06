@@ -39,32 +39,7 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> windows::Win3
     windows::Win32::Foundation::TRUE
 }
 
-#[derive(Clone)]
-pub struct Paths {
-    pub bin_root: PathBuf,
-    pub root: PathBuf,
-    pub runtime_dir: PathBuf,
-    pub data_dir: PathBuf,
-    pub ui_dir: PathBuf,
-    pub state_file: PathBuf,
-    pub bin_singbox: PathBuf,
-    pub bin_xray: PathBuf,
-    pub singbox_cfg: PathBuf,
-    pub xray_cfg: PathBuf,
-    pub pending_meta: PathBuf,
-    pub control_file: PathBuf,
-    pub singbox_log: PathBuf,
-    pub xray_log: PathBuf,
-    pub runner_log: PathBuf,
-    pub tray_log: PathBuf,
-    pub default_input: PathBuf,
-}
-
-impl Paths {
-    pub fn is_portable(&self) -> bool {
-        self.root == self.bin_root
-    }
-}
+pub use crate::paths::Paths;
 
 fn is_dir_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".ambi-write-probe-{}", std::process::id()));

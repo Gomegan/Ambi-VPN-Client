@@ -1,0 +1,17 @@
+[package]
+name = "ambi-android-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JNI / JSON-RPC FFI bridge over rf-vpn-core for Ambi Android"
+
+[lib]
+name = "ambi_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+rf-vpn-core = { path = "../rf-vpn-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

@@ -1,4 +1,4 @@
-use crate::runner::Paths;
+use crate::paths::Paths;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

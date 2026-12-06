@@ -461,6 +461,80 @@ mod incy_crypto {
     }
 }
 
+#[cfg(not(windows))]
+mod incy_crypto {
+    use super::*;
+    use aes_gcm::aead::{AeadInPlace, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce, Tag};
+    use sha2::{Digest, Sha256};
+
+    fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        hasher.finalize().into()
+    }
+
+    pub fn derive_crypt1_key() -> Result<[u8; 32], String> {
+        let mut seed = Vec::with_capacity(
+            INCY_SALT.len() + INCY_KEYMAT_A_SLICE.len() + INCY_KEYMAT_B_SLICE.len(),
+        );
+        seed.extend_from_slice(INCY_SALT);
+        seed.extend_from_slice(&INCY_KEYMAT_A_SLICE);
+        seed.extend_from_slice(&INCY_KEYMAT_B_SLICE);
+        let key = sha256_bytes(&seed);
+        let fp = sha256_bytes(&key);
+        if fp != INCY_EXPECTED_KEY_FINGERPRINT {
+            return Err("Несовпадение отпечатка ключа incy://crypt1/".to_string());
+        }
+        Ok(key)
+    }
+
+    pub fn aes_gcm_decrypt(
+        key: &[u8; 32],
+        iv: &[u8],
+        ciphertext: &[u8],
+        tag: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        if iv.len() != 12 || tag.len() != 16 {
+            return Err(
+                "Не удалось расшифровать ссылку incy://crypt1/ (повреждена или неверный формат)"
+                    .to_string(),
+            );
+        }
+        let cipher = Aes256Gcm::new_from_slice(key)
+            .map_err(|e| format!("Aes256Gcm init failed: {e}"))?;
+        let mut buf = ciphertext.to_vec();
+        let nonce = Nonce::from_slice(iv);
+        let tag = Tag::from_slice(tag);
+        cipher.decrypt_in_place_detached(nonce, &[], &mut buf, tag).map_err(|_| {
+            "Не удалось расшифровать ссылку incy://crypt1/ (повреждена или неверный формат)"
+                .to_string()
+        })?;
+        Ok(buf)
+    }
+
+    #[cfg(test)]
+    pub fn aes_gcm_encrypt(
+        key: &[u8; 32],
+        iv: &[u8],
+        plaintext: &[u8],
+    ) -> Result<(Vec<u8>, [u8; 16]), String> {
+        if iv.len() != 12 {
+            return Err("invalid IV length".to_string());
+        }
+        let cipher = Aes256Gcm::new_from_slice(key)
+            .map_err(|e| format!("Aes256Gcm init failed: {e}"))?;
+        let mut buf = plaintext.to_vec();
+        let nonce = Nonce::from_slice(iv);
+        let tag = cipher
+            .encrypt_in_place_detached(nonce, &[], &mut buf)
+            .map_err(|e| format!("Aes256Gcm encrypt failed: {e}"))?;
+        let mut out_tag = [0u8; 16];
+        out_tag.copy_from_slice(&tag);
+        Ok((buf, out_tag))
+    }
+}
+
 /// Decrypts an `incy://crypt1/<base64url(iv[12] || ct || tag[16])>` deep link.
 pub fn decrypt_incy_crypt1(link: &str) -> Result<(String, Option<String>), String> {
     let trimmed = link.trim();
@@ -485,13 +559,8 @@ pub fn decrypt_incy_crypt1(link: &str) -> Result<(String, Option<String>), Strin
     let ct = &wire[12..wire.len() - 16];
     let tag = &wire[wire.len() - 16..];
 
-    #[cfg(windows)]
-    let plaintext = {
-        let key = incy_crypto::derive_crypt1_key()?;
-        incy_crypto::aes_gcm_decrypt(&key, iv, ct, tag)?
-    };
-    #[cfg(not(windows))]
-    return Err("Расшифровка incy://crypt1/ поддерживается только на Windows".to_string());
+    let key = incy_crypto::derive_crypt1_key()?;
+    let plaintext = incy_crypto::aes_gcm_decrypt(&key, iv, ct, tag)?;
 
     let parsed: serde_json::Value = serde_json::from_slice(&plaintext)
         .map_err(|_| "Некорректный JSON внутри ссылки incy://crypt1/".to_string())?;
@@ -777,7 +846,16 @@ pub fn sanitize_header_str(raw: &str) -> String {
 
 pub fn resolve_user_agent(ua_profile: &str, custom_ua: &str) -> Result<String, String> {
     match ua_profile.trim().to_ascii_lowercase().as_str() {
-        "incy" => Ok("INCY/3.3.6/windows".to_string()),
+        "incy" => {
+            #[cfg(target_os = "android")]
+            {
+                Ok("INCY/3.3.6/android".to_string())
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                Ok("INCY/3.3.6/windows".to_string())
+            }
+        }
         "ambi" => Ok("Ambi/1.0.3".to_string()),
         "v2rayn" => Ok("v2rayN/7.11".to_string()),
         "hiddify" => Ok("HiddifyNext/2.5.7".to_string()),
@@ -903,18 +981,36 @@ async fn fetch_once(
             headers.insert(HeaderName::from_static("x-hwid"), v);
         }
     }
-    headers.insert(
-        HeaderName::from_static("x-device-os"),
-        HeaderValue::from_static("Windows"),
-    );
-    headers.insert(
-        HeaderName::from_static("x-ver-os"),
-        HeaderValue::from_static("11"),
-    );
-    headers.insert(
-        HeaderName::from_static("x-device-model"),
-        HeaderValue::from_static("PC"),
-    );
+    #[cfg(target_os = "android")]
+    {
+        headers.insert(
+            HeaderName::from_static("x-device-os"),
+            HeaderValue::from_static("Android"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-ver-os"),
+            HeaderValue::from_static("15"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-device-model"),
+            HeaderValue::from_static("Android"),
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        headers.insert(
+            HeaderName::from_static("x-device-os"),
+            HeaderValue::from_static("Windows"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-ver-os"),
+            HeaderValue::from_static("11"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-device-model"),
+            HeaderValue::from_static("PC"),
+        );
+    }
 
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
