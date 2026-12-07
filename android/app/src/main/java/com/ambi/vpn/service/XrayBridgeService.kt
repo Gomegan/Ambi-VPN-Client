@@ -2,7 +2,6 @@ package com.ambi.vpn.service
 
 import android.app.Service
 import android.content.Intent
-import android.net.ConnectivityManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -76,17 +75,12 @@ class XrayBridgeService : Service() {
     private fun stopNetworkTracker() {
         networkTracker?.stop()
         networkTracker = null
-        val cm = getSystemService(ConnectivityManager::class.java)
-        runCatching { cm?.bindProcessToNetwork(null) }
     }
 
-    private fun bindToPhysicalSnapshot(snap: PhysicalNetworkSnapshot) {
-        val cm = getSystemService(ConnectivityManager::class.java)
-        if (cm != null && snap.network != null) {
-            runCatching { cm.bindProcessToNetwork(snap.network) }
-        }
+    private fun updatePhysicalSnapshot(snap: PhysicalNetworkSnapshot) {
+        val netHandle = snap.network?.networkHandle ?: 0L
         if (runCatching { NativeXray.nativeIsRunning() }.getOrDefault(false)) {
-            runCatching { NativeXray.nativeUpdateDns(snap.mergedDnsCsv) }
+            runCatching { NativeXray.nativeUpdateNetwork(snap.mergedDnsCsv, netHandle) }
         }
     }
 
@@ -108,14 +102,15 @@ class XrayBridgeService : Service() {
 
         stopNetworkTracker()
         val tracker = PhysicalNetworkTracker(this, fallbackDns) { snap ->
-            bindToPhysicalSnapshot(snap)
+            updatePhysicalSnapshot(snap)
         }
         networkTracker = tracker
         val initialSnap = tracker.start()
-        bindToPhysicalSnapshot(initialSnap)
+        val initialHandle = initialSnap.network?.networkHandle ?: 0L
 
-        val err = runCatching { NativeXray.nativeStart(cfgJson, logPath, initialSnap.mergedDnsCsv) }
-            .getOrElse { return "Сбой вызова NativeXray.nativeStart: ${it.message}" }
+        val err = runCatching {
+            NativeXray.nativeStart(cfgJson, logPath, initialSnap.mergedDnsCsv, initialHandle)
+        }.getOrElse { return "Сбой вызова NativeXray.nativeStart: ${it.message}" }
         if (err.isNotEmpty()) {
             stopNetworkTracker()
             return "Ошибка запуска Xray: $err"

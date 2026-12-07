@@ -2,10 +2,17 @@ package main
 
 /*
 #include <jni.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <android/log.h>
+#include <android/multinetwork.h>
 
-#cgo LDFLAGS: -llog
+#cgo LDFLAGS: -llog -landroid
+
+static int bind_fd_to_net(uint64_t net_handle, int fd) {
+	if (net_handle == 0) return 0;
+	return android_setsocknetwork((net_handle_t)net_handle, fd);
+}
 
 static const char* jstr_to_cstr(JNIEnv *env, jstring s) {
 	if (s == NULL) return NULL;
@@ -38,26 +45,63 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
 	"github.com/xtls/xray-core/core"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
+	"github.com/xtls/xray-core/transport/internet"
 	_ "golang.org/x/crypto/x509roots/fallback"
 )
 
 var (
-	xrayMu        sync.Mutex
-	xrayInstance  *core.Instance
-	dnsMu         sync.RWMutex
-	activeDnsList = []string{"77.88.8.8", "8.8.8.8", "1.1.1.1"}
+	xrayMu          sync.Mutex
+	xrayInstance    *core.Instance
+	dnsMu           sync.RWMutex
+	activeDnsList   = []string{"77.88.8.8", "8.8.8.8", "1.1.1.1"}
+	activeNetHandle uint64
 )
+
+func getActiveNetHandle() uint64 {
+	dnsMu.RLock()
+	h := activeNetHandle
+	dnsMu.RUnlock()
+	return h
+}
+
+func isLoopbackTarget(address string) bool {
+	host := strings.TrimSpace(address)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.IsLoopback()
+	}
+	return strings.EqualFold(host, "localhost")
+}
+
+func bindNonLoopbackControl(_, address string, c syscall.RawConn) error {
+	if isLoopbackTarget(address) {
+		return nil
+	}
+	nh := getActiveNetHandle()
+	if nh == 0 {
+		return nil
+	}
+	_ = c.Control(func(fd uintptr) {
+		_ = C.bind_fd_to_net(C.uint64_t(nh), C.int(fd))
+	})
+	return nil
+}
 
 func init() {
 	if os.Getenv("SSL_CERT_DIR") == "" {
 		_ = os.Setenv("SSL_CERT_DIR", "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts")
 	}
+	_ = internet.RegisterDialerController(bindNonLoopbackControl)
 	net.DefaultResolver = &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -65,7 +109,10 @@ func init() {
 			var lastErr error
 			for _, host := range servers {
 				dialCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-				d := &net.Dialer{Timeout: 1500 * time.Millisecond}
+				d := &net.Dialer{
+					Timeout: 1500 * time.Millisecond,
+					Control: bindNonLoopbackControl,
+				}
 				conn, err := d.DialContext(dialCtx, network, net.JoinHostPort(host, "53"))
 				cancel()
 				if err == nil {
@@ -139,10 +186,11 @@ func getActiveDnsList() []string {
 	return out
 }
 
-func applyAndroidResolver(fallbackDnsCsv string) []string {
+func applyAndroidResolver(fallbackDnsCsv string, netHandle uint64) []string {
 	list := parseDnsList(fallbackDnsCsv)
 	dnsMu.Lock()
 	activeDnsList = list
+	activeNetHandle = netHandle
 	dnsMu.Unlock()
 	return list
 }
@@ -250,13 +298,18 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeStart(
 	jConfigJson C.jstring,
 	jLogPath C.jstring,
 	jFallbackDns C.jstring,
+	jNetHandle C.jlong,
 ) C.jstring {
 	cfgJson := goString(env, jConfigJson)
 	logPath := goString(env, jLogPath)
 	fallbackDns := goString(env, jFallbackDns)
+	var netHandle uint64
+	if jNetHandle > 0 {
+		netHandle = uint64(jNetHandle)
+	}
 
 	stopActiveXray()
-	dnsList := applyAndroidResolver(fallbackDns)
+	dnsList := applyAndroidResolver(fallbackDns, netHandle)
 	patchedCfg := injectRuntimeOverrides(cfgJson, logPath, dnsList)
 
 	cfg, err := coreserial.LoadJSONConfig(strings.NewReader(patchedCfg))
@@ -290,13 +343,18 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeStart(
 	return jString(env, "")
 }
 
-//export Java_com_ambi_vpn_engine_NativeXray_nativeUpdateDns
-func Java_com_ambi_vpn_engine_NativeXray_nativeUpdateDns(
+//export Java_com_ambi_vpn_engine_NativeXray_nativeUpdateNetwork
+func Java_com_ambi_vpn_engine_NativeXray_nativeUpdateNetwork(
 	env *C.JNIEnv,
 	clazz C.jclass,
 	jDnsCsv C.jstring,
+	jNetHandle C.jlong,
 ) {
-	applyAndroidResolver(goString(env, jDnsCsv))
+	var netHandle uint64
+	if jNetHandle > 0 {
+		netHandle = uint64(jNetHandle)
+	}
+	applyAndroidResolver(goString(env, jDnsCsv), netHandle)
 }
 
 //export Java_com_ambi_vpn_engine_NativeXray_nativeStop

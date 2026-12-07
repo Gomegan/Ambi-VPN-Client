@@ -202,7 +202,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         directDns: String,
         scanOnly: Boolean,
     ) {
-        stopTunnelLocked(broadcastStop = false)
+        stopTunnelLocked(broadcastStop = false, deleteControlFile = false)
         uidPackageCache.clear()
         activePlan = plan
         currentPhase = TunnelPhase.CONNECTING
@@ -233,6 +233,10 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             )
             if (xrayStart.isFailure) {
                 failStart(xrayStart.exceptionOrNull()?.message ?: "Не удалось запустить Xray-мост")
+                return
+            }
+            if (plan.xrayBridgePort > 0 && !waitForLocalPort(plan.xrayBridgePort, timeoutMs = 3_000L)) {
+                failStart("Локальный мост Xray недоступен из процесса VPN (127.0.0.1:${plan.xrayBridgePort})")
                 return
             }
         }
@@ -304,13 +308,16 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             val runtimeDir = File(filesDir, "runtime").apply { mkdirs() }
             File(runtimeDir, "runner.log").appendText("[ERROR] $reason\n", Charsets.UTF_8)
         }
-        stopTunnelLocked(broadcastStop = false)
+        stopTunnelLocked(broadcastStop = false, deleteControlFile = false)
         currentPhase = TunnelPhase.ERROR
         broadcastStatus(TunnelPhase.ERROR, error = reason)
         demoteAndStop()
     }
 
-    private suspend fun stopTunnelLocked(broadcastStop: Boolean) {
+    private suspend fun stopTunnelLocked(
+        broadcastStop: Boolean,
+        deleteControlFile: Boolean = true,
+    ) {
         trafficJob?.cancel()
         trafficJob = null
 
@@ -318,9 +325,6 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         activePlan = null
 
         unregisterNetworkMonitor()
-        getSystemService(ConnectivityManager::class.java)?.let { cm ->
-            runCatching { cm.bindProcessToNetwork(null) }
-        }
         runCatching { NativeSingbox.nativeStop() }
         runCatching { vpnInterface?.close() }
         vpnInterface = null
@@ -329,10 +333,12 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             stopXrayBridgeProcess()
         }
 
-        if (oldPlan != null) {
-            runCatching { File(oldPlan.controlFilePath).delete() }
-        } else {
-            runCatching { File(filesDir, "runtime/control.json").delete() }
+        if (deleteControlFile) {
+            if (oldPlan != null) {
+                runCatching { File(oldPlan.controlFilePath).delete() }
+            } else {
+                runCatching { File(filesDir, "runtime/control.json").delete() }
+            }
         }
 
         currentPhase = TunnelPhase.DISCONNECTED
@@ -419,19 +425,10 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     }
 
     private fun applyPhysicalSnapshot(snap: PhysicalNetworkSnapshot, isVpnMode: Boolean) {
-        val cm = getSystemService(ConnectivityManager::class.java)
-        if (isVpnMode) {
-            if (cm != null) {
-                runCatching { cm.bindProcessToNetwork(null) }
-            }
-            if (vpnInterface != null) {
-                runCatching { setUnderlyingNetworks(snap.network?.let { arrayOf(it) }) }
-            }
-        } else if (cm != null && snap.network != null) {
-            // In headless SCAN_ONLY mode VpnService.protect(fd) is inactive, so bind `:vpn`
-            // sockets to the active physical network to bypass any third-party VPN on device.
-            runCatching { cm.bindProcessToNetwork(snap.network) }
+        if (isVpnMode && vpnInterface != null) {
+            runCatching { setUnderlyingNetworks(snap.network?.let { arrayOf(it) }) }
         }
+        val netHandle = snap.network?.networkHandle ?: 0L
         runCatching {
             NativeSingbox.nativeUpdateDefaultInterface(
                 snap.ifName,
@@ -439,6 +436,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                 snap.cidrsCsv,
                 snap.mergedDnsCsv,
                 snap.metered,
+                netHandle,
             )
         }
     }

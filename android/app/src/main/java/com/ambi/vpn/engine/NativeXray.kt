@@ -10,10 +10,15 @@ object NativeXray {
     }
 
     @JvmStatic
-    external fun nativeStart(configJson: String, logPath: String, fallbackDns: String): String
+    external fun nativeStart(
+        configJson: String,
+        logPath: String,
+        fallbackDns: String,
+        netHandle: Long,
+    ): String
 
     @JvmStatic
-    external fun nativeUpdateDns(dnsCsv: String)
+    external fun nativeUpdateNetwork(dnsCsv: String, netHandle: Long)
 
     @JvmStatic
     external fun nativeStop(): String

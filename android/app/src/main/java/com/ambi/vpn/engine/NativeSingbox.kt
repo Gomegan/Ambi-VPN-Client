@@ -28,6 +28,7 @@ object NativeSingbox {
         cidrsCsv: String,
         dnsCsv: String,
         isMetered: Boolean,
+        netHandle: Long,
     )
 
     @JvmStatic

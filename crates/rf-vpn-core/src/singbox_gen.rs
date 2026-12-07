@@ -447,7 +447,7 @@ fn generate_singbox_config_inner(
             let route = bridge_map
                 .get(node.id.as_str())
                 .ok_or_else(|| format!("Отсутствует маршрут xray-моста для {}", node.tag))?;
-            json!({
+            let mut socks_ob = json!({
                 "type": "socks",
                 "tag": sb_tag,
                 "server": "127.0.0.1",
@@ -455,7 +455,11 @@ fn generate_singbox_config_inner(
                 "version": "5",
                 "username": route.username,
                 "password": route.password
-            })
+            });
+            if matches!(target, ConfigTarget::Android) {
+                socks_ob["inet4_bind_address"] = json!("127.0.0.1");
+            }
+            socks_ob
         } else if let NodeBackend::SingBox(val) = &node.backend {
             let mut v = val.clone();
             v["tag"] = json!(sb_tag);
@@ -1204,5 +1208,50 @@ mod tests {
             .iter()
             .any(|r| r["outbound"] == "proxy-voice"
                 && r["domain_suffix"] == json!(["discord.media", "discordapp.net"])));
+    }
+
+    #[test]
+    fn android_xray_bridge_outbound_binds_loopback_inet4_addr() {
+        let mut node = mk_node("n1", "DE-xhttp", NodeRole::Eu, false);
+        node.needs_xray_bridge = true;
+        node.backend = NodeBackend::XrayJson {
+            outbound: json!({
+                "protocol": "vless",
+                "settings": { "vnext": [] }
+            }),
+        };
+        let xray_routes = vec![XrayBridgeRoute {
+            node_id: "n1".to_string(),
+            outbound_tag: "xray-DE-xhttp".to_string(),
+            username: "xuser-0".to_string(),
+            password: "secret".to_string(),
+            port: 20170,
+        }];
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            test_socks_port: 17899,
+            clash_port: 19097,
+            xray_bridge_port: 20170,
+        };
+        let gen = generate_singbox_config_android(
+            Path::new("/data/user/0/com.ambi.vpn/files"),
+            &[node],
+            &xray_routes,
+            &AppState::default(),
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+
+        let ob = gen.config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "DE-xhttp")
+            .expect("xray bridge socks outbound must exist");
+        assert_eq!(ob["type"], "socks");
+        assert_eq!(ob["server"], "127.0.0.1");
+        assert_eq!(ob["inet4_bind_address"], "127.0.0.1");
     }
 }

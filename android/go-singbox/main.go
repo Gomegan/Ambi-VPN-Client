@@ -2,11 +2,18 @@ package main
 
 /*
 #include <jni.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <android/log.h>
+#include <android/multinetwork.h>
 
-#cgo LDFLAGS: -llog
+#cgo LDFLAGS: -llog -landroid
+
+static int bind_fd_to_net(uint64_t net_handle, int fd) {
+	if (net_handle == 0) return 0;
+	return android_setsocknetwork((net_handle_t)net_handle, fd);
+}
 
 static JavaVM *g_jvm = NULL;
 static jclass g_cls = NULL;
@@ -214,11 +221,12 @@ func (it *netIfIter) Next() *libbox.NetworkInterface {
 }
 
 type ifaceSnapshot struct {
-	name    string
-	index   int32
-	cidrs   []string
-	dns     []string
-	metered bool
+	name      string
+	index     int32
+	cidrs     []string
+	dns       []string
+	metered   bool
+	netHandle uint64
 }
 
 type ambiPlatform struct {
@@ -492,9 +500,15 @@ func (p *ambiPlatform) UsePlatformAutoDetectInterfaceControl() bool {
 func (p *ambiPlatform) AutoDetectInterfaceControl(fd int32) error {
 	p.mu.Lock()
 	tunFd := p.tunFd
+	netHandle := p.iface.netHandle
 	p.mu.Unlock()
 	if tunFd < 0 {
-		// Scan-only or local proxy mode without an active VpnService instance.
+		// Scan-only or local proxy mode without an active VpnService instance:
+		// bind only outbound sockets to the active physical network so local 127.0.0.1
+		// listeners and bridge dials remain untouched.
+		if netHandle != 0 {
+			_ = C.bind_fd_to_net(C.uint64_t(netHandle), C.int(fd))
+		}
 		return nil
 	}
 	if C.call_protect_socket(C.int(fd)) == 0 {
@@ -703,22 +717,28 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeUpdateDefaultInterface(
 	jCidrsCsv C.jstring,
 	jDnsCsv C.jstring,
 	jMetered C.jboolean,
+	jNetHandle C.jlong,
 ) {
 	ifName := strings.TrimSpace(goString(env, jIfName))
 	ifIndex := int32(jIfIndex)
 	cidrs := parseValidCidrs(goString(env, jCidrsCsv))
 	dns := parseCsvNonEmpty(goString(env, jDnsCsv))
 	metered := jMetered == C.JNI_TRUE
+	var netHandle uint64
+	if jNetHandle > 0 {
+		netHandle = uint64(jNetHandle)
+	}
 
 	updateGoResolver(dns)
 
 	svcMu.Lock()
 	cachedIface = ifaceSnapshot{
-		name:    ifName,
-		index:   ifIndex,
-		cidrs:   cidrs,
-		dns:     dns,
-		metered: metered,
+		name:      ifName,
+		index:     ifIndex,
+		cidrs:     cidrs,
+		dns:       dns,
+		metered:   metered,
+		netHandle: netHandle,
 	}
 	plat := activePlat
 	svcMu.Unlock()
