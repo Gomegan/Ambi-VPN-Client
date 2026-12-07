@@ -318,6 +318,9 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         activePlan = null
 
         unregisterNetworkMonitor()
+        getSystemService(ConnectivityManager::class.java)?.let { cm ->
+            runCatching { cm.bindProcessToNetwork(null) }
+        }
         runCatching { NativeSingbox.nativeStop() }
         runCatching { vpnInterface?.close() }
         vpnInterface = null
@@ -416,8 +419,18 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     }
 
     private fun applyPhysicalSnapshot(snap: PhysicalNetworkSnapshot, isVpnMode: Boolean) {
-        if (isVpnMode && vpnInterface != null) {
-            runCatching { setUnderlyingNetworks(snap.network?.let { arrayOf(it) }) }
+        val cm = getSystemService(ConnectivityManager::class.java)
+        if (isVpnMode) {
+            if (cm != null) {
+                runCatching { cm.bindProcessToNetwork(null) }
+            }
+            if (vpnInterface != null) {
+                runCatching { setUnderlyingNetworks(snap.network?.let { arrayOf(it) }) }
+            }
+        } else if (cm != null && snap.network != null) {
+            // In headless SCAN_ONLY mode VpnService.protect(fd) is inactive, so bind `:vpn`
+            // sockets to the active physical network to bypass any third-party VPN on device.
+            runCatching { cm.bindProcessToNetwork(snap.network) }
         }
         runCatching {
             NativeSingbox.nativeUpdateDefaultInterface(
@@ -441,33 +454,41 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         fallbackDns: String,
         bridgePort: Int,
     ): Result<Unit> {
-        val boundMessenger = bindXrayService()
-            ?: return Result.failure(IllegalStateException("Не удалось привязаться к сервису XrayBridgeService"))
+        for (attempt in 0..1) {
+            if (attempt > 0) {
+                unbindXrayService()
+                delay(300L)
+            }
+            val boundMessenger = bindXrayService() ?: continue
 
-        val replyDeferred = CompletableDeferred<Result<Unit>>()
-        pendingXrayReply = replyDeferred
+            val replyDeferred = CompletableDeferred<Result<Unit>>()
+            pendingXrayReply = replyDeferred
 
-        val msg = Message.obtain(null, ServiceIpcContract.MSG_START_XRAY).apply {
-            this.replyTo = replyMessenger
-            data = Bundle().apply {
-                putString(ServiceIpcContract.BUNDLE_CONFIG_PATH, configPath)
-                putString(ServiceIpcContract.BUNDLE_LOG_PATH, logPath)
-                putString(ServiceIpcContract.BUNDLE_FALLBACK_DNS, fallbackDns)
-                putInt(ServiceIpcContract.BUNDLE_BRIDGE_PORT, bridgePort)
+            val msg = Message.obtain(null, ServiceIpcContract.MSG_START_XRAY).apply {
+                this.replyTo = replyMessenger
+                data = Bundle().apply {
+                    putString(ServiceIpcContract.BUNDLE_CONFIG_PATH, configPath)
+                    putString(ServiceIpcContract.BUNDLE_LOG_PATH, logPath)
+                    putString(ServiceIpcContract.BUNDLE_FALLBACK_DNS, fallbackDns)
+                    putInt(ServiceIpcContract.BUNDLE_BRIDGE_PORT, bridgePort)
+                }
+            }
+
+            val sendRes = runCatching { boundMessenger.send(msg) }
+            if (sendRes.isFailure) {
+                pendingXrayReply = null
+                if (attempt == 0) continue
+                return Result.failure(sendRes.exceptionOrNull() ?: IllegalStateException("Ошибка отправки IPC в XrayBridgeService"))
+            }
+
+            return try {
+                withTimeout(10_000L) { replyDeferred.await() }
+            } catch (t: Throwable) {
+                pendingXrayReply = null
+                Result.failure(IllegalStateException("Таймаут запуска Xray-моста: ${t.message}"))
             }
         }
-
-        runCatching { boundMessenger.send(msg) }.onFailure {
-            pendingXrayReply = null
-            return Result.failure(it)
-        }
-
-        return try {
-            withTimeout(10_000L) { replyDeferred.await() }
-        } catch (t: Throwable) {
-            pendingXrayReply = null
-            Result.failure(IllegalStateException("Таймаут запуска Xray-моста: ${t.message}"))
-        }
+        return Result.failure(IllegalStateException("Не удалось привязаться к сервису XrayBridgeService"))
     }
 
     private suspend fun stopXrayBridgeProcess() {
@@ -488,6 +509,9 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
 
     private suspend fun bindXrayService(): Messenger? {
         xrayMessenger?.let { return it }
+        if (xrayConnection != null) {
+            unbindXrayService()
+        }
         val connected = CompletableDeferred<Messenger?>()
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -512,7 +536,11 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             xrayConnection = null
             return null
         }
-        return runCatching { withTimeout(5_000L) { connected.await() } }.getOrNull()
+        val bound = runCatching { withTimeout(8_000L) { connected.await() } }.getOrNull()
+        if (bound == null) {
+            unbindXrayService()
+        }
+        return bound
     }
 
     private fun unbindXrayService() {

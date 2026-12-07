@@ -147,10 +147,24 @@ pub fn generate_xray_config(
         return None;
     }
 
-    outbounds.push(json!({
-        "protocol": "freedom",
-        "tag": "direct"
-    }));
+    // MUST be `outbounds[0]` so any internal Xray DNS/dialer fallback defaults to `direct`
+    // rather than looping back through an unconnected proxy outbound.
+    outbounds.insert(
+        0,
+        json!({
+            "protocol": "freedom",
+            "tag": "direct"
+        }),
+    );
+
+    rules.insert(
+        0,
+        json!({
+            "type": "field",
+            "inboundTag": ["dns-internal"],
+            "outboundTag": "direct"
+        }),
+    );
 
     let verbose = std::env::var("AMBI_VERBOSE_LOGS").as_deref() == Ok("1");
     let log_cfg = if verbose {
@@ -167,6 +181,7 @@ pub fn generate_xray_config(
     let config = json!({
         "log": log_cfg,
         "dns": {
+            "tag": "dns-internal",
             "queryStrategy": "UseIPv4",
             "servers": [direct_dns_ip]
         },
@@ -346,5 +361,43 @@ mod tests {
         assert!(sockopt.get("dialerProxy").is_none());
         assert!(sockopt.get("mark").is_none());
         assert_eq!(sockopt["domainStrategy"], "UseIPv4v6");
+    }
+
+    #[test]
+    fn places_direct_freedom_outbound_first_and_routes_dns_internal_to_direct() {
+        let nodes = vec![Node {
+            id: "x3".into(),
+            key: "EU-order".into(),
+            tag: "EU-order".into(),
+            name: "EU-order".into(),
+            display_name: "Европа".into(),
+            country_code: "EU".into(),
+            country_name_ru: "Европа".into(),
+            subscription_id: "sub1".into(),
+            subscription_name: "sub1".into(),
+            is_reserve: false,
+            server: "example.invalid".into(),
+            port: 443,
+            auto_role: NodeRole::Eu,
+            role: NodeRole::Eu,
+            protocol: "vless".into(),
+            needs_xray_bridge: true,
+            backend: NodeBackend::XrayJson {
+                outbound: json!({
+                    "protocol": "vless",
+                    "settings": { "vnext": [] }
+                }),
+            },
+        }];
+
+        let (cfg, _) = generate_xray_config(&nodes, DEFAULT_XRAY_BRIDGE_PORT, "77.88.8.8")
+            .expect("xray config must be generated");
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds array");
+        assert_eq!(outbounds[0]["tag"], "direct");
+        assert_eq!(outbounds[0]["protocol"], "freedom");
+        assert_eq!(cfg["dns"]["tag"], "dns-internal");
+        let rules = cfg["routing"]["rules"].as_array().expect("rules array");
+        assert_eq!(rules[0]["outboundTag"], "direct");
+        assert_eq!(rules[0]["inboundTag"], json!(["dns-internal"]));
     }
 }

@@ -441,6 +441,7 @@ func exchangeRawDNS(
 	}
 
 	var lastErr error
+	var lastValidResp []byte
 	for _, server := range servers {
 		resp, truncated, err := exchangeUDP(server)
 		if err != nil || truncated {
@@ -456,12 +457,23 @@ func exchangeRawDNS(
 			resp = tcpResp
 		}
 		rcode := resp[3] & 0x0f
-		if rcode == 2 || rcode == 5 {
-			// SERVFAIL / REFUSED: try next upstream DNS server.
-			lastErr = fmt.Errorf("dns server %s returned rcode %d", server, rcode)
+		ancount := binary.BigEndian.Uint16(resp[6:8])
+		if rcode == 0 || rcode == 3 {
+			if lastValidResp == nil {
+				lastValidResp = resp
+			}
+			if rcode == 0 && ancount > 0 {
+				return resp, nil
+			}
+			// Empty answer or ISP-poisoned NXDOMAIN: try next upstream server (e.g. 8.8.8.8 / 1.1.1.1).
+			lastErr = fmt.Errorf("dns server %s returned rcode=%d ancount=%d", server, rcode, ancount)
 			continue
 		}
-		return resp, nil
+		// SERVFAIL / REFUSED / other error: try next upstream DNS server.
+		lastErr = fmt.Errorf("dns server %s returned rcode %d", server, rcode)
+	}
+	if lastValidResp != nil {
+		return lastValidResp, nil
 	}
 	if lastErr != nil {
 		return nil, lastErr

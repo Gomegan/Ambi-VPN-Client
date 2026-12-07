@@ -54,7 +54,6 @@ class XrayBridgeService : Service() {
                         stopNetworkTracker()
                         val err = runCatching { NativeXray.nativeStop() }.getOrElse { it.message }
                         sendReply(replyTo, ok = err.isNullOrEmpty(), error = err?.ifEmpty { null })
-                        stopSelf()
                     }
                 }
 
@@ -69,8 +68,8 @@ class XrayBridgeService : Service() {
 
     override fun onDestroy() {
         stopNetworkTracker()
-        runCatching { NativeXray.nativeStop() }
         serviceScope.cancel()
+        Thread { runCatching { NativeXray.nativeStop() } }.start()
         super.onDestroy()
     }
 

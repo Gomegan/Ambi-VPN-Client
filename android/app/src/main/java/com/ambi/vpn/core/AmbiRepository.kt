@@ -296,7 +296,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
         recomputeDirtyFlags()
         AmbiTileService.requestTileSync(appContext)
         val clashPort = _snapshot.value?.clashPort
-        stopVpnAndWait(clashPort = clashPort, timeoutMs = 1_600L)
+        stopVpnAndWait(clashPort = clashPort, timeoutMs = 3_000L)
         _tunnelState.value = _tunnelState.value.copy(
             phase = TunnelPhase.DISCONNECTED,
             downBps = 0L,
@@ -596,7 +596,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
     }
 
     private suspend fun stopScanCoreOnly(clashPort: Int? = null) {
-        stopVpnAndWait(clashPort = clashPort, timeoutMs = 1_500L)
+        stopVpnAndWait(clashPort = clashPort, timeoutMs = 3_000L)
     }
 
     private fun requestGracefulStop() {
@@ -606,7 +606,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
         appContext.sendBroadcast(stopBroadcast)
     }
 
-    private suspend fun stopVpnAndWait(clashPort: Int?, timeoutMs: Long) {
+    private suspend fun stopVpnAndWait(clashPort: Int?, timeoutMs: Long = 3_000L) {
         requestGracefulStop()
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
@@ -620,7 +620,6 @@ class AmbiRepository private constructor(private val appContext: Context) {
         val stillOpen = clashPort != null && isLocalPortOpenNow(clashPort)
         if (stillOpen || _tunnelState.value.phase != TunnelPhase.DISCONNECTED) {
             runCatching { appContext.stopService(Intent(appContext, AmbiVpnService::class.java)) }
-            runCatching { appContext.stopService(Intent(appContext, XrayBridgeService::class.java)) }
         }
         runCatching { AmbiCoreBridge.notifyTunnelStopped() }
     }

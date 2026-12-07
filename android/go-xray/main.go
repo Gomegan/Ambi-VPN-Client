@@ -147,6 +147,36 @@ func applyAndroidResolver(fallbackDnsCsv string) []string {
 	return list
 }
 
+func buildXrayDnsServers(dnsList []string) []string {
+	seen := make(map[string]struct{}, 8)
+	servers := make([]string, 0, 8)
+	add := func(s string) {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			servers = append(servers, s)
+		}
+	}
+
+	// Local-mode encrypted DoH bypasses Xray's routing dispatcher (zero recursion)
+	// and avoids ISP UDP :53 poisoning on cellular networks.
+	add("https+local://8.8.8.8/dns-query")
+	add("https+local://1.1.1.1/dns-query")
+
+	// Include direct TCP local DNS for custom Russian DNS / whitelists.
+	for _, raw := range dnsList {
+		ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err == nil && ip.Is4() && ip.String() != "8.8.8.8" && ip.String() != "1.1.1.1" {
+			add("tcp+local://" + net.JoinHostPort(ip.String(), "53"))
+			break
+		}
+	}
+	add("tcp+local://77.88.8.8:53")
+
+	// Fallback to Go's net.DefaultResolver (carrier IPv4/IPv6 DNS + UDP/TCP).
+	add("localhost")
+	return servers
+}
+
 func injectRuntimeOverrides(cfgJson string, logPath string, dnsList []string) string {
 	cleanPath := strings.TrimSpace(logPath)
 	if cleanPath != "" {
@@ -169,15 +199,15 @@ func injectRuntimeOverrides(cfgJson string, logPath string, dnsList []string) st
 	logMap["access"] = "none"
 	root["log"] = logMap
 
-	if len(dnsList) > 0 {
-		dnsMap, ok := root["dns"].(map[string]any)
-		if !ok || dnsMap == nil {
-			dnsMap = make(map[string]any)
-		}
-		dnsMap["queryStrategy"] = "UseIPv4"
-		dnsMap["servers"] = dnsList
-		root["dns"] = dnsMap
+	dnsMap, ok := root["dns"].(map[string]any)
+	if !ok || dnsMap == nil {
+		dnsMap = make(map[string]any)
 	}
+	dnsMap["tag"] = "dns-internal"
+	dnsMap["queryStrategy"] = "UseIPv4"
+	dnsMap["enableParallelQuery"] = true
+	dnsMap["servers"] = buildXrayDnsServers(dnsList)
+	root["dns"] = dnsMap
 
 	encoded, err := json.Marshal(root)
 	if err != nil {
@@ -193,9 +223,20 @@ func stopActiveXray() string {
 	xrayMu.Unlock()
 
 	if inst != nil {
-		if err := inst.Close(); err != nil {
+		done := make(chan error, 1)
+		go func(c *core.Instance) {
+			done <- c.Close()
+		}(inst)
+		select {
+		case err := <-done:
 			debug.FreeOSMemory()
-			return err.Error()
+			if err != nil {
+				return err.Error()
+			}
+			return ""
+		case <-time.After(2500 * time.Millisecond):
+			debug.FreeOSMemory()
+			return ""
 		}
 	}
 	debug.FreeOSMemory()
