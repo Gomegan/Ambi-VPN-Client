@@ -13,10 +13,6 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
-import android.net.LinkProperties
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -57,7 +53,6 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.NetworkInterface
 import java.net.Socket
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
@@ -81,8 +76,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     @Volatile
     private var currentPhase: TunnelPhase = TunnelPhase.DISCONNECTED
 
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private val nonVpnNetworks = LinkedHashMap<Long, Pair<Network, NetworkCapabilities>>()
+    private var networkTracker: PhysicalNetworkTracker? = null
 
     private var trafficJob: Job? = null
     private var xrayConnection: ServiceConnection? = null
@@ -226,7 +220,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             return
         }
 
-        registerNetworkMonitor(isVpnMode = !scanOnly)
+        val physicalSnap = registerNetworkMonitor(isVpnMode = !scanOnly, directDns = directDns)
 
         val runtimeDir = File(filesDir, "runtime").apply { mkdirs() }
         if (plan.hasXrayBridge && !plan.xrayConfigPath.isNullOrBlank()) {
@@ -234,7 +228,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             val xrayStart = startXrayBridgeProcess(
                 configPath = plan.xrayConfigPath,
                 logPath = xrayLogPath,
-                fallbackDns = directDns,
+                fallbackDns = physicalSnap.mergedDnsCsv,
                 bridgePort = plan.xrayBridgePort,
             )
             if (xrayStart.isFailure) {
@@ -263,9 +257,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                     return
                 }
             vpnInterface = pfd
-            getSystemService(ConnectivityManager::class.java)?.let { cm ->
-                refreshBestPhysicalNetwork(cm, isVpnMode = true)
-            }
+            networkTracker?.currentSnapshot()?.let { applyPhysicalSnapshot(it, isVpnMode = true) }
             pfd.fd
         }
 
@@ -281,8 +273,17 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             failStart("sing-box не поднял локальный порт управления ${plan.clashPort}")
             return
         }
-
-        updateControlFilePid(plan.controlFilePath)
+        if (plan.testSocksPort > 0 && !waitForLocalPort(plan.testSocksPort, timeoutMs = 3_000L)) {
+            failStart("sing-box не поднял тестовый SOCKS5-порт ${plan.testSocksPort}")
+            return
+        }
+        if ((scanOnly || plan.mode == AppModes.PROXY) &&
+            plan.mixedPort > 0 &&
+            !waitForLocalPort(plan.mixedPort, timeoutMs = 3_000L)
+        ) {
+            failStart("sing-box не поднял локальный прокси-порт ${plan.mixedPort}")
+            return
+        }
 
         val livePhase = if (scanOnly) TunnelPhase.SCAN_ONLY else TunnelPhase.CONNECTED
         currentPhase = livePhase
@@ -405,108 +406,33 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         }
     }
 
-    private fun registerNetworkMonitor(isVpnMode: Boolean) {
+    private fun registerNetworkMonitor(isVpnMode: Boolean, directDns: String): PhysicalNetworkSnapshot {
         unregisterNetworkMonitor()
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return
-
-        seedInitialPhysicalNetwork(cm, isVpnMode)
-
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            .build()
-
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                val caps = cm.getNetworkCapabilities(network) ?: return
-                synchronized(nonVpnNetworks) {
-                    nonVpnNetworks[network.networkHandle] = network to caps
-                }
-                refreshBestPhysicalNetwork(cm, isVpnMode)
-            }
-
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                synchronized(nonVpnNetworks) {
-                    nonVpnNetworks[network.networkHandle] = network to caps
-                }
-                refreshBestPhysicalNetwork(cm, isVpnMode)
-            }
-
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                refreshBestPhysicalNetwork(cm, isVpnMode)
-            }
-
-            override fun onLost(network: Network) {
-                synchronized(nonVpnNetworks) {
-                    nonVpnNetworks.remove(network.networkHandle)
-                }
-                refreshBestPhysicalNetwork(cm, isVpnMode)
-            }
+        val tracker = PhysicalNetworkTracker(this, directDns) { snap ->
+            applyPhysicalSnapshot(snap, isVpnMode)
         }
-
-        networkCallback = cb
-        runCatching { cm.registerNetworkCallback(request, cb) }
+        networkTracker = tracker
+        return tracker.start()
     }
 
-    @Suppress("DEPRECATION")
-    private fun seedInitialPhysicalNetwork(cm: ConnectivityManager, isVpnMode: Boolean) {
-        synchronized(nonVpnNetworks) {
-            nonVpnNetworks.clear()
-            for (net in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(net) ?: continue
-                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                ) {
-                    nonVpnNetworks[net.networkHandle] = net to caps
-                }
-            }
-        }
-        refreshBestPhysicalNetwork(cm, isVpnMode)
-    }
-
-    private fun refreshBestPhysicalNetwork(cm: ConnectivityManager, isVpnMode: Boolean) {
-        val chosen = synchronized(nonVpnNetworks) {
-            nonVpnNetworks.values.maxByOrNull { (_, caps) ->
-                var score = 0
-                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 100
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) score += 30
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) score += 20
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) score += 10
-                score
-            }
-        } ?: return
-
-        val (network, caps) = chosen
+    private fun applyPhysicalSnapshot(snap: PhysicalNetworkSnapshot, isVpnMode: Boolean) {
         if (isVpnMode && vpnInterface != null) {
-            runCatching { setUnderlyingNetworks(arrayOf(network)) }
+            runCatching { setUnderlyingNetworks(snap.network?.let { arrayOf(it) }) }
         }
-
-        val lp = cm.getLinkProperties(network) ?: return
-        val ifName = lp.interfaceName?.trim().orEmpty().ifEmpty { "wlan0" }
-        val ifIndex = runCatching { NetworkInterface.getByName(ifName)?.index ?: 1 }.getOrDefault(1)
-        val cidrsCsv = lp.linkAddresses.mapNotNull { la ->
-            val host = la.address?.hostAddress?.substringBefore('%')?.takeIf { it.isNotBlank() }
-                ?: return@mapNotNull null
-            "$host/${la.prefixLength}"
-        }.joinToString(",")
-        val dnsCsv = lp.dnsServers.mapNotNull { addr ->
-            addr.hostAddress?.substringBefore('%')?.takeIf { it.isNotBlank() }
-        }.joinToString(",")
-        val metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-
         runCatching {
-            NativeSingbox.nativeUpdateDefaultInterface(ifName, ifIndex, cidrsCsv, dnsCsv, metered)
+            NativeSingbox.nativeUpdateDefaultInterface(
+                snap.ifName,
+                snap.ifIndex,
+                snap.cidrsCsv,
+                snap.mergedDnsCsv,
+                snap.metered,
+            )
         }
     }
 
     private fun unregisterNetworkMonitor() {
-        val cb = networkCallback ?: return
-        networkCallback = null
-        val cm = getSystemService(ConnectivityManager::class.java)
-        runCatching { cm?.unregisterNetworkCallback(cb) }
-        synchronized(nonVpnNetworks) {
-            nonVpnNetworks.clear()
-        }
+        networkTracker?.stop()
+        networkTracker = null
     }
 
     private suspend fun startXrayBridgeProcess(
@@ -642,21 +568,6 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                     runCatching { conn?.disconnect() }
                 }
                 delay(1_000L)
-            }
-        }
-    }
-
-    private fun updateControlFilePid(controlFilePath: String) {
-        val file = File(controlFilePath)
-        if (!file.isFile) return
-        runCatching {
-            val json = JSONObject(file.readText(Charsets.UTF_8))
-            json.put("pid", Process.myPid())
-            val tmp = File("${file.absolutePath}.tmp")
-            tmp.writeText(json.toString(2), Charsets.UTF_8)
-            if (!tmp.renameTo(file)) {
-                tmp.copyTo(file, overwrite = true)
-                tmp.delete()
             }
         }
     }

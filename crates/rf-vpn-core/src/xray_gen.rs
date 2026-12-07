@@ -10,6 +10,60 @@ fn random_pass() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn sanitize_xray_sockopt(sockopt: &mut Value, keep_dialer_proxy: Option<&str>) {
+    let Some(map) = sockopt.as_object_mut() else {
+        return;
+    };
+    // Privileged Linux/routing socket options fail with EPERM / BindError on unprivileged Android
+    map.remove("mark");
+    map.remove("interface");
+    map.remove("tproxy");
+
+    let needs_domain_strategy = map
+        .get("domainStrategy")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().is_empty() || s.eq_ignore_ascii_case("AsIs"))
+        .unwrap_or(true);
+    if needs_domain_strategy {
+        map.insert("domainStrategy".to_string(), json!("UseIPv4v6"));
+    }
+
+    match keep_dialer_proxy {
+        Some(tag) if !tag.is_empty() => {
+            map.insert("dialerProxy".to_string(), json!(tag));
+        }
+        _ => {
+            map.remove("dialerProxy");
+        }
+    }
+}
+
+fn sanitize_outbound_stream_settings(ob: &mut Value, keep_dialer_proxy: Option<&str>) {
+    let Some(ob_map) = ob.as_object_mut() else {
+        return;
+    };
+    let stream_val = ob_map
+        .entry("streamSettings".to_string())
+        .or_insert_with(|| json!({}));
+    if let Some(stream_map) = stream_val.as_object_mut() {
+        let sockopt_val = stream_map
+            .entry("sockopt".to_string())
+            .or_insert_with(|| json!({}));
+        sanitize_xray_sockopt(sockopt_val, keep_dialer_proxy);
+
+        // Also sanitize nested `downloadSettings.sockopt` for XHTTP / SplitHTTP XMUX profiles.
+        for key in ["xhttpSettings", "splithttpSettings"] {
+            if let Some(dl_sockopt) = stream_map
+                .get_mut(key)
+                .and_then(|v| v.get_mut("downloadSettings"))
+                .and_then(|v| v.get_mut("sockopt"))
+            {
+                sanitize_xray_sockopt(dl_sockopt, keep_dialer_proxy);
+            }
+        }
+    }
+}
+
 /// Builds ONE unified xray-core JSON configuration serving all Xray-bridge nodes
 /// simultaneously over a single local 127.0.0.1 SOCKS5 inbound (`udp: true`) using
 /// password authentication + `routing.rules[].user`.
@@ -38,6 +92,34 @@ pub fn generate_xray_config(
         if let NodeBackend::XrayJson { outbound } = &node.backend {
             let mut ob = outbound.clone();
             ob["tag"] = json!(out_tag);
+
+            let had_dialer_proxy = ob
+                .get("streamSettings")
+                .and_then(|s| s.get("sockopt"))
+                .and_then(|so| so.get("dialerProxy"))
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+
+            let helper_outbound = ob
+                .as_object_mut()
+                .and_then(|m| m.remove("_ambi_dialer_proxy_outbound"));
+
+            let resolved_dialer_tag = if had_dialer_proxy {
+                if let Some(mut helper) = helper_outbound {
+                    let helper_tag = format!("dialer-{out_tag}");
+                    helper["tag"] = json!(helper_tag);
+                    sanitize_outbound_stream_settings(&mut helper, None);
+                    outbounds.push(helper);
+                    Some(helper_tag)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            sanitize_outbound_stream_settings(&mut ob, resolved_dialer_tag.as_deref());
             outbounds.push(ob);
 
             accounts.push(json!({
@@ -148,5 +230,121 @@ mod tests {
         assert_eq!(routes.len(), 1);
         assert_eq!(cfg["log"]["loglevel"], "error");
         assert_eq!(cfg["log"]["access"], "none");
+    }
+
+    #[test]
+    fn preserves_dialer_proxy_fragment_helper_and_strips_privileged_sockopt() {
+        let profile_json = r#"{
+            "remarks": "DE Test",
+            "outbounds": [
+                {
+                    "tag": "proxy",
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "de.example.invalid",
+                            "port": 443,
+                            "users": [{ "id": "11111111-1111-1111-1111-111111111111", "encryption": "none" }]
+                        }]
+                    },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "sockopt": {
+                            "mark": 255,
+                            "interface": "eth0",
+                            "tproxy": "tproxy",
+                            "dialerProxy": "fragment"
+                        }
+                    }
+                },
+                {
+                    "tag": "fragment",
+                    "protocol": "freedom",
+                    "settings": {
+                        "fragment": { "packets": "tlshello", "length": "100-200", "interval": "10-20" }
+                    },
+                    "streamSettings": {
+                        "sockopt": { "mark": 255 }
+                    }
+                }
+            ]
+        }"#;
+
+        let nodes = crate::parser::parse_subscription_text(profile_json)
+            .expect("multi-outbound Xray JSON must parse");
+        assert_eq!(nodes.len(), 1);
+
+        let (cfg, routes) = generate_xray_config(&nodes, DEFAULT_XRAY_BRIDGE_PORT, "77.88.8.8")
+            .expect("xray config must be generated");
+        assert_eq!(routes.len(), 1);
+
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds array");
+        let expected_helper_tag = format!("dialer-xray-{}", nodes[0].tag);
+        let expected_primary_tag = format!("xray-{}", nodes[0].tag);
+
+        let helper = outbounds
+            .iter()
+            .find(|o| o["tag"].as_str() == Some(expected_helper_tag.as_str()))
+            .expect("helper outbound must be preserved");
+        assert_eq!(helper["protocol"], "freedom");
+        assert!(helper["streamSettings"]["sockopt"].get("mark").is_none());
+
+        let primary = outbounds
+            .iter()
+            .find(|o| o["tag"].as_str() == Some(expected_primary_tag.as_str()))
+            .expect("primary outbound must exist");
+        let sockopt = &primary["streamSettings"]["sockopt"];
+        assert!(sockopt.get("mark").is_none());
+        assert!(sockopt.get("interface").is_none());
+        assert!(sockopt.get("tproxy").is_none());
+        assert_eq!(sockopt["domainStrategy"], "UseIPv4v6");
+        assert_eq!(sockopt["dialerProxy"], expected_helper_tag);
+    }
+
+    #[test]
+    fn strips_dangling_dialer_proxy_when_helper_missing() {
+        let nodes = vec![Node {
+            id: "x2".into(),
+            key: "EU-dangling".into(),
+            tag: "EU-dangling".into(),
+            name: "EU-dangling".into(),
+            display_name: "Европа".into(),
+            country_code: "EU".into(),
+            country_name_ru: "Европа".into(),
+            subscription_id: "sub1".into(),
+            subscription_name: "sub1".into(),
+            is_reserve: false,
+            server: "example.invalid".into(),
+            port: 443,
+            auto_role: NodeRole::Eu,
+            role: NodeRole::Eu,
+            protocol: "vless".into(),
+            needs_xray_bridge: true,
+            backend: NodeBackend::XrayJson {
+                outbound: json!({
+                    "protocol": "vless",
+                    "settings": { "vnext": [] },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "sockopt": {
+                            "mark": 255,
+                            "dialerProxy": "missing-tag"
+                        }
+                    }
+                }),
+            },
+        }];
+
+        let (cfg, _) = generate_xray_config(&nodes, DEFAULT_XRAY_BRIDGE_PORT, "77.88.8.8")
+            .expect("xray config must be generated");
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds array");
+        let primary = outbounds
+            .iter()
+            .find(|o| o["tag"].as_str() == Some("xray-EU-dangling"))
+            .expect("primary outbound must exist");
+        let sockopt = &primary["streamSettings"]["sockopt"];
+        assert!(sockopt.get("dialerProxy").is_none());
+        assert!(sockopt.get("mark").is_none());
+        assert_eq!(sockopt["domainStrategy"], "UseIPv4v6");
     }
 }

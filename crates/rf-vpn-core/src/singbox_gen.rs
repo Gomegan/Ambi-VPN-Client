@@ -652,7 +652,12 @@ fn generate_singbox_config_inner(
     }
 
     dns_rules.push(json!({
-        "query_type": ["HTTPS"],
+        "domain_suffix": ["resolver.arpa", "in-addr.arpa", "ip6.arpa"],
+        "action": "predefined",
+        "rcode": "NXDOMAIN"
+    }));
+    dns_rules.push(json!({
+        "query_type": ["HTTPS", "SVCB"],
         "action": "predefined",
         "rcode": "NOERROR"
     }));
@@ -673,13 +678,21 @@ fn generate_singbox_config_inner(
         "server": "dns-direct"
     }));
 
+    let direct_dns_server = match target {
+        ConfigTarget::Desktop { .. } => json!({
+            "type": "udp",
+            "tag": "dns-direct",
+            "server": direct_dns_ip
+        }),
+        ConfigTarget::Android => json!({
+            "type": "local",
+            "tag": "dns-direct"
+        }),
+    };
+
     let dns = json!({
         "servers": [
-            {
-                "type": "udp",
-                "tag": "dns-direct",
-                "server": direct_dns_ip
-            },
+            direct_dns_server,
             {
                 "type": "https",
                 "tag": "dns-proxy",

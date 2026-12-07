@@ -72,10 +72,18 @@ pub fn read_control_file_checked(paths: &Paths) -> Option<ControlInfo> {
 pub fn read_control_file_checked(paths: &Paths) -> Option<ControlInfo> {
     let raw = fs::read_to_string(&paths.control_file).ok()?;
     let ctrl: ControlInfo = serde_json::from_str(&raw).ok()?;
-    if ctrl.pid == 0 || Path::new(&format!("/proc/{}", ctrl.pid)).exists() {
+    if ctrl.clash_port == 0 {
+        return None;
+    }
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ctrl.clash_port));
+    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_ok() {
         Some(ctrl)
     } else {
-        let _ = fs::remove_file(&paths.control_file);
+        // Never delete control.json here: on Android `/proc/<pid>` is hidden across
+        // `:vpn` and main UI processes (`hidepid=2`), and during the brief startup
+        // window before `clash_port` binds, deleting `control.json` would race with
+        // `:vpn` startup and `ScannerManager`. Explicit cleanup happens in
+        // `NotifyTunnelStopped` and `AmbiVpnService.stopTunnelLocked`.
         None
     }
 }

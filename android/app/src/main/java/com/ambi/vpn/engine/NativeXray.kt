@@ -13,6 +13,9 @@ object NativeXray {
     external fun nativeStart(configJson: String, logPath: String, fallbackDns: String): String
 
     @JvmStatic
+    external fun nativeUpdateDns(dnsCsv: String)
+
+    @JvmStatic
     external fun nativeStop(): String
 
     @JvmStatic

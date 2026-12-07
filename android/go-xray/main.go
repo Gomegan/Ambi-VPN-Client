@@ -31,7 +31,9 @@ import "C"
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -45,16 +47,48 @@ import (
 	_ "golang.org/x/crypto/x509roots/fallback"
 )
 
+var (
+	xrayMu        sync.Mutex
+	xrayInstance  *core.Instance
+	dnsMu         sync.RWMutex
+	activeDnsList = []string{"77.88.8.8", "8.8.8.8", "1.1.1.1"}
+)
+
 func init() {
 	if os.Getenv("SSL_CERT_DIR") == "" {
 		_ = os.Setenv("SSL_CERT_DIR", "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts")
 	}
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			servers := getActiveDnsList()
+			var lastErr error
+			for _, host := range servers {
+				dialCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				d := &net.Dialer{Timeout: 1500 * time.Millisecond}
+				conn, err := d.DialContext(dialCtx, network, net.JoinHostPort(host, "53"))
+				cancel()
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+				if strings.HasPrefix(network, "udp") {
+					tcpCtx, tcpCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+					connTcp, errTcp := d.DialContext(tcpCtx, "tcp", net.JoinHostPort(host, "53"))
+					tcpCancel()
+					if errTcp == nil {
+						return connTcp, nil
+					}
+					lastErr = errTcp
+				}
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, errors.New("no DNS servers available")
+		},
+	}
 }
-
-var (
-	xrayMu       sync.Mutex
-	xrayInstance *core.Instance
-)
 
 func goString(env *C.JNIEnv, js C.jstring) string {
 	c := C.jstr_to_cstr(env, js)
@@ -71,24 +105,54 @@ func jString(env *C.JNIEnv, s string) C.jstring {
 	return C.cstr_to_jstr(env, c)
 }
 
-func applyAndroidResolver(fallbackDns string) {
-	dnsHost := strings.TrimSpace(fallbackDns)
-	if dnsHost == "" {
-		dnsHost = "77.88.8.8"
+func parseDnsList(csv string) []string {
+	seen := make(map[string]struct{}, 8)
+	out := make([]string, 0, 8)
+	add := func(raw string) {
+		ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil || ip.IsLoopback() || ip.IsUnspecified() {
+			return
+		}
+		s := ip.String()
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
 	}
-	dialer := &net.Dialer{Timeout: 4 * time.Second}
-	net.DefaultResolver = &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, net.JoinHostPort(dnsHost, "53"))
-		},
+	for _, part := range strings.Split(csv, ",") {
+		add(part)
 	}
+	for _, fb := range []string{"77.88.8.8", "8.8.8.8", "1.1.1.1"} {
+		add(fb)
+	}
+	return out
 }
 
-func injectErrorLogPath(cfgJson string, logPath string) string {
+func getActiveDnsList() []string {
+	dnsMu.RLock()
+	out := make([]string, len(activeDnsList))
+	copy(out, activeDnsList)
+	dnsMu.RUnlock()
+	if len(out) == 0 {
+		return []string{"77.88.8.8", "8.8.8.8", "1.1.1.1"}
+	}
+	return out
+}
+
+func applyAndroidResolver(fallbackDnsCsv string) []string {
+	list := parseDnsList(fallbackDnsCsv)
+	dnsMu.Lock()
+	activeDnsList = list
+	dnsMu.Unlock()
+	return list
+}
+
+func injectRuntimeOverrides(cfgJson string, logPath string, dnsList []string) string {
 	cleanPath := strings.TrimSpace(logPath)
-	if cleanPath == "" {
-		return cfgJson
+	if cleanPath != "" {
+		if f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
+			_ = f.Close()
+		}
 	}
 	var root map[string]any
 	if err := json.Unmarshal([]byte(cfgJson), &root); err != nil {
@@ -98,8 +162,23 @@ func injectErrorLogPath(cfgJson string, logPath string) string {
 	if !ok || logMap == nil {
 		logMap = make(map[string]any)
 	}
-	logMap["error"] = cleanPath
+	if cleanPath != "" {
+		logMap["error"] = cleanPath
+	}
+	logMap["loglevel"] = "warning"
+	logMap["access"] = "none"
 	root["log"] = logMap
+
+	if len(dnsList) > 0 {
+		dnsMap, ok := root["dns"].(map[string]any)
+		if !ok || dnsMap == nil {
+			dnsMap = make(map[string]any)
+		}
+		dnsMap["queryStrategy"] = "UseIPv4"
+		dnsMap["servers"] = dnsList
+		root["dns"] = dnsMap
+	}
+
 	encoded, err := json.Marshal(root)
 	if err != nil {
 		return cfgJson
@@ -136,8 +215,8 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeStart(
 	fallbackDns := goString(env, jFallbackDns)
 
 	stopActiveXray()
-	applyAndroidResolver(fallbackDns)
-	patchedCfg := injectErrorLogPath(cfgJson, logPath)
+	dnsList := applyAndroidResolver(fallbackDns)
+	patchedCfg := injectRuntimeOverrides(cfgJson, logPath, dnsList)
 
 	cfg, err := coreserial.LoadJSONConfig(strings.NewReader(patchedCfg))
 	if err != nil {
@@ -168,6 +247,15 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeStart(
 	xrayMu.Unlock()
 
 	return jString(env, "")
+}
+
+//export Java_com_ambi_vpn_engine_NativeXray_nativeUpdateDns
+func Java_com_ambi_vpn_engine_NativeXray_nativeUpdateDns(
+	env *C.JNIEnv,
+	clazz C.jclass,
+	jDnsCsv C.jstring,
+) {
+	applyAndroidResolver(goString(env, jDnsCsv))
 }
 
 //export Java_com_ambi_vpn_engine_NativeXray_nativeStop

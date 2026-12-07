@@ -1036,6 +1036,36 @@ fn parse_singbox_outbound_obj(
     )))
 }
 
+fn attach_dialer_proxy_helper(ob: &mut Value, all_outbounds: &[Value]) {
+    let dp_tag = ob
+        .get("streamSettings")
+        .and_then(|s| s.get("sockopt"))
+        .and_then(|so| so.get("dialerProxy"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(dp_tag) = dp_tag else {
+        return;
+    };
+    let self_tag = ob
+        .get("tag")
+        .and_then(|t| t.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if dp_tag == self_tag {
+        return;
+    }
+    if let Some(helper) = all_outbounds
+        .iter()
+        .find(|cand| cand.get("tag").and_then(|t| t.as_str()).map(str::trim) == Some(dp_tag.as_str()))
+    {
+        if let Some(map) = ob.as_object_mut() {
+            map.insert("_ambi_dialer_proxy_outbound".to_string(), helper.clone());
+        }
+    }
+}
+
 fn parse_json_config_value(val: Value, start_index: usize) -> Vec<ParsedItem> {
     let mut out = Vec::new();
     match val {
@@ -1085,9 +1115,13 @@ fn parse_json_config_value(val: Value, start_index: usize) -> Vec<ParsedItem> {
                             })
                         });
                     if let Some(ob) = primary {
-                        if let Some(item) =
-                            parse_xray_outbound_obj(ob, start_index, config_remarks.as_deref())
-                        {
+                        let mut ob_cloned = ob.clone();
+                        attach_dialer_proxy_helper(&mut ob_cloned, outbounds);
+                        if let Some(item) = parse_xray_outbound_obj(
+                            &ob_cloned,
+                            start_index,
+                            config_remarks.as_deref(),
+                        ) {
                             out.push(item);
                         }
                     }
@@ -1096,8 +1130,10 @@ fn parse_json_config_value(val: Value, start_index: usize) -> Vec<ParsedItem> {
 
                 let mut parsed_items = Vec::new();
                 for o in outbounds {
+                    let mut ob_cloned = o.clone();
+                    attach_dialer_proxy_helper(&mut ob_cloned, outbounds);
                     let item = parse_xray_outbound_obj(
-                        o,
+                        &ob_cloned,
                         start_index + parsed_items.len(),
                         None,
                     )

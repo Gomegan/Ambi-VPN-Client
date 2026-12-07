@@ -223,7 +223,7 @@ fn unix_now() -> u64 {
 
 fn is_local_port_open(port: u16) -> bool {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok()
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_ok()
 }
 
 fn live_ctrl_exists(paths: &Paths) -> bool {
@@ -415,7 +415,11 @@ fn sanitize_log_line(line: &str) -> String {
             continue;
         }
 
-        if rest_low.starts_with("secret=") || rest_low.starts_with("token=") {
+        if rest_low.starts_with("secret=")
+            || rest_low.starts_with("token=")
+            || rest_low.starts_with("password=")
+            || rest_low.starts_with("user=")
+        {
             let eq = rest.find('=').unwrap_or(0) + 1;
             out.push_str(&rest[..eq]);
             out.push_str("[REDACTED]");
@@ -424,6 +428,19 @@ fn sanitize_log_line(line: &str) -> String {
                 && bytes[i].is_ascii()
                 && !bytes[i].is_ascii_whitespace()
                 && !matches!(bytes[i], b'&' | b'"' | b'\'' | b',' | b')')
+            {
+                i += 1;
+            }
+            continue;
+        }
+
+        if rest_low.starts_with("id:") {
+            out.push_str("id:[REDACTED]");
+            i += 3;
+            while i < bytes.len()
+                && bytes[i].is_ascii()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'"' | b'\'' | b',' | b')' | b']' | b'}')
             {
                 i += 1;
             }

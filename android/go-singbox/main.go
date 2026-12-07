@@ -155,14 +155,17 @@ import "C"
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"runtime/debug"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -227,12 +230,12 @@ type ambiPlatform struct {
 }
 
 var (
-	svcMu             sync.Mutex
-	activeSvc         *libbox.BoxService
-	activePlat        *ambiPlatform
-	resolverMu        sync.RWMutex
-	activeResolverDns = "77.88.8.8"
-	cachedIface       = ifaceSnapshot{
+	svcMu                 sync.Mutex
+	activeSvc             *libbox.BoxService
+	activePlat            *ambiPlatform
+	resolverMu            sync.RWMutex
+	activeResolverDnsList = []string{"77.88.8.8", "8.8.8.8", "1.1.1.1"}
+	cachedIface           = ifaceSnapshot{
 		name:    "wlan0",
 		index:   1,
 		cidrs:   []string{"192.168.1.2/24"},
@@ -245,35 +248,76 @@ func init() {
 	if os.Getenv("SSL_CERT_DIR") == "" {
 		_ = os.Setenv("SSL_CERT_DIR", "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts")
 	}
-	dialer := &net.Dialer{Timeout: 4 * time.Second}
 	net.DefaultResolver = &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			resolverMu.RLock()
-			dnsHost := activeResolverDns
-			resolverMu.RUnlock()
-			if dnsHost == "" {
-				dnsHost = "77.88.8.8"
+			servers := getResolverDnsList()
+			var lastErr error
+			for _, host := range servers {
+				dialCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				d := &net.Dialer{Timeout: 1500 * time.Millisecond}
+				conn, err := d.DialContext(dialCtx, network, net.JoinHostPort(host, "53"))
+				cancel()
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+				if strings.HasPrefix(network, "udp") {
+					tcpCtx, tcpCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+					connTcp, errTcp := d.DialContext(tcpCtx, "tcp", net.JoinHostPort(host, "53"))
+					tcpCancel()
+					if errTcp == nil {
+						return connTcp, nil
+					}
+					lastErr = errTcp
+				}
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(dnsHost, "53"))
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, errors.New("no DNS servers available")
 		},
 	}
 }
 
-func updateGoResolver(dns []string) {
-	chosen := ""
-	for _, raw := range dns {
+func normalizeDnsServers(dns []string) []string {
+	seen := make(map[string]struct{}, len(dns)+3)
+	out := make([]string, 0, len(dns)+3)
+	add := func(raw string) {
 		ip, err := netip.ParseAddr(strings.TrimSpace(raw))
-		if err == nil && ip.Is4() && !ip.IsLoopback() && !ip.IsUnspecified() {
-			chosen = ip.String()
-			break
+		if err != nil || ip.IsLoopback() || ip.IsUnspecified() {
+			return
+		}
+		s := ip.String()
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
 		}
 	}
-	if chosen == "" {
-		chosen = "77.88.8.8"
+	for _, raw := range dns {
+		add(raw)
 	}
+	for _, fb := range []string{"77.88.8.8", "8.8.8.8", "1.1.1.1"} {
+		add(fb)
+	}
+	return out
+}
+
+func getResolverDnsList() []string {
+	resolverMu.RLock()
+	out := make([]string, len(activeResolverDnsList))
+	copy(out, activeResolverDnsList)
+	resolverMu.RUnlock()
+	if len(out) == 0 {
+		return []string{"77.88.8.8", "8.8.8.8", "1.1.1.1"}
+	}
+	return out
+}
+
+func updateGoResolver(dns []string) {
+	list := normalizeDnsServers(dns)
 	resolverMu.Lock()
-	activeResolverDns = chosen
+	activeResolverDnsList = list
 	resolverMu.Unlock()
 }
 
@@ -292,8 +336,141 @@ func jString(env *C.JNIEnv, s string) C.jstring {
 	return C.cstr_to_jstr(env, c)
 }
 
-func (p *ambiPlatform) LocalDNSTransport() libbox.LocalDNSTransport {
+type ambiLocalDNS struct {
+	plat *ambiPlatform
+}
+
+func (l *ambiLocalDNS) Raw() bool {
+	return true
+}
+
+func (l *ambiLocalDNS) Lookup(_ *libbox.ExchangeContext, _ string, _ string) error {
+	return errors.New("raw mode only")
+}
+
+func (l *ambiLocalDNS) Exchange(ctx *libbox.ExchangeContext, message []byte) error {
+	if len(message) < 12 {
+		return errors.New("dns message too short")
+	}
+	servers := getResolverDnsList()
+	resp, err := exchangeRawDNS(context.Background(), servers, message, l.plat.AutoDetectInterfaceControl)
+	if err != nil {
+		return err
+	}
+	ctx.RawSuccess(resp)
 	return nil
+}
+
+func exchangeRawDNS(
+	ctx context.Context,
+	servers []string,
+	message []byte,
+	protectFn func(fd int32) error,
+) ([]byte, error) {
+	makeDialer := func(timeout time.Duration) *net.Dialer {
+		d := &net.Dialer{Timeout: timeout}
+		if protectFn != nil {
+			d.Control = func(_, _ string, c syscall.RawConn) error {
+				var innerErr error
+				if err := c.Control(func(fd uintptr) {
+					innerErr = protectFn(int32(fd))
+				}); err != nil {
+					return err
+				}
+				return innerErr
+			}
+		}
+		return d
+	}
+
+	exchangeUDP := func(server string) ([]byte, bool, error) {
+		dialCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		defer cancel()
+		conn, err := makeDialer(1500*time.Millisecond).DialContext(dialCtx, "udp", net.JoinHostPort(server, "53"))
+		if err != nil {
+			return nil, false, err
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+		if _, err := conn.Write(message); err != nil {
+			return nil, false, err
+		}
+		buf := make([]byte, 4096)
+		n, err := conn.Read(buf)
+		if err != nil {
+			return nil, false, err
+		}
+		if n < 12 || buf[0] != message[0] || buf[1] != message[1] {
+			return nil, false, errors.New("invalid dns udp response")
+		}
+		truncated := (buf[2] & 0x02) != 0
+		return buf[:n], truncated, nil
+	}
+
+	exchangeTCP := func(server string) ([]byte, error) {
+		dialCtx, cancel := context.WithTimeout(ctx, 2000*time.Millisecond)
+		defer cancel()
+		conn, err := makeDialer(2000*time.Millisecond).DialContext(dialCtx, "tcp", net.JoinHostPort(server, "53"))
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2000 * time.Millisecond))
+		pkt := make([]byte, 2+len(message))
+		binary.BigEndian.PutUint16(pkt[:2], uint16(len(message)))
+		copy(pkt[2:], message)
+		if _, err := conn.Write(pkt); err != nil {
+			return nil, err
+		}
+		var lenBuf [2]byte
+		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+			return nil, err
+		}
+		respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+		if respLen < 12 || respLen > 65535 {
+			return nil, errors.New("invalid dns tcp response length")
+		}
+		resp := make([]byte, respLen)
+		if _, err := io.ReadFull(conn, resp); err != nil {
+			return nil, err
+		}
+		if resp[0] != message[0] || resp[1] != message[1] {
+			return nil, errors.New("dns tcp transaction id mismatch")
+		}
+		return resp, nil
+	}
+
+	var lastErr error
+	for _, server := range servers {
+		resp, truncated, err := exchangeUDP(server)
+		if err != nil || truncated {
+			tcpResp, tcpErr := exchangeTCP(server)
+			if tcpErr != nil {
+				if err != nil {
+					lastErr = err
+				} else {
+					lastErr = tcpErr
+				}
+				continue
+			}
+			resp = tcpResp
+		}
+		rcode := resp[3] & 0x0f
+		if rcode == 2 || rcode == 5 {
+			// SERVFAIL / REFUSED: try next upstream DNS server.
+			lastErr = fmt.Errorf("dns server %s returned rcode %d", server, rcode)
+			continue
+		}
+		return resp, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("all local dns servers failed")
+}
+
+func (p *ambiPlatform) LocalDNSTransport() libbox.LocalDNSTransport {
+	return &ambiLocalDNS{plat: p}
 }
 
 func (p *ambiPlatform) UsePlatformAutoDetectInterfaceControl() bool {

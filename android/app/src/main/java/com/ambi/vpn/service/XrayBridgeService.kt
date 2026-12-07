@@ -2,6 +2,7 @@ package com.ambi.vpn.service
 
 import android.app.Service
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -27,6 +28,7 @@ import java.net.Socket
  */
 class XrayBridgeService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var networkTracker: PhysicalNetworkTracker? = null
 
     private val incomingHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
@@ -49,6 +51,7 @@ class XrayBridgeService : Service() {
 
                 ServiceIpcContract.MSG_STOP_XRAY -> {
                     serviceScope.launch {
+                        stopNetworkTracker()
                         val err = runCatching { NativeXray.nativeStop() }.getOrElse { it.message }
                         sendReply(replyTo, ok = err.isNullOrEmpty(), error = err?.ifEmpty { null })
                         stopSelf()
@@ -65,9 +68,27 @@ class XrayBridgeService : Service() {
     override fun onBind(intent: Intent?): IBinder = messenger.binder
 
     override fun onDestroy() {
+        stopNetworkTracker()
         runCatching { NativeXray.nativeStop() }
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun stopNetworkTracker() {
+        networkTracker?.stop()
+        networkTracker = null
+        val cm = getSystemService(ConnectivityManager::class.java)
+        runCatching { cm?.bindProcessToNetwork(null) }
+    }
+
+    private fun bindToPhysicalSnapshot(snap: PhysicalNetworkSnapshot) {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        if (cm != null && snap.network != null) {
+            runCatching { cm.bindProcessToNetwork(snap.network) }
+        }
+        if (runCatching { NativeXray.nativeIsRunning() }.getOrDefault(false)) {
+            runCatching { NativeXray.nativeUpdateDns(snap.mergedDnsCsv) }
+        }
     }
 
     private suspend fun startXrayCore(
@@ -86,14 +107,24 @@ class XrayBridgeService : Service() {
             return "Пустая конфигурация xray.json"
         }
 
-        val err = runCatching { NativeXray.nativeStart(cfgJson, logPath, fallbackDns) }
+        stopNetworkTracker()
+        val tracker = PhysicalNetworkTracker(this, fallbackDns) { snap ->
+            bindToPhysicalSnapshot(snap)
+        }
+        networkTracker = tracker
+        val initialSnap = tracker.start()
+        bindToPhysicalSnapshot(initialSnap)
+
+        val err = runCatching { NativeXray.nativeStart(cfgJson, logPath, initialSnap.mergedDnsCsv) }
             .getOrElse { return "Сбой вызова NativeXray.nativeStart: ${it.message}" }
         if (err.isNotEmpty()) {
+            stopNetworkTracker()
             return "Ошибка запуска Xray: $err"
         }
 
         if (bridgePort > 0 && !waitForBridgePort(bridgePort, timeoutMs = 4_500L)) {
             runCatching { NativeXray.nativeStop() }
+            stopNetworkTracker()
             return "Xray не открыл локальный SOCKS5-мост 127.0.0.1:$bridgePort"
         }
         return null
