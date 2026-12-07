@@ -228,8 +228,9 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
 
         registerNetworkMonitor(isVpnMode = !scanOnly)
 
+        val runtimeDir = File(filesDir, "runtime").apply { mkdirs() }
         if (plan.hasXrayBridge && !plan.xrayConfigPath.isNullOrBlank()) {
-            val xrayLogPath = File(filesDir, "runtime/xray.log").absolutePath
+            val xrayLogPath = File(runtimeDir, "xray.log").absolutePath
             val xrayStart = startXrayBridgeProcess(
                 configPath = plan.xrayConfigPath,
                 logPath = xrayLogPath,
@@ -268,7 +269,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             pfd.fd
         }
 
-        val singboxLogPath = File(filesDir, "runtime/sing-box.log").absolutePath
+        val singboxLogPath = File(runtimeDir, "sing-box.log").absolutePath
         val sbErr = runCatching { NativeSingbox.nativeStart(singboxJson, tunFd, singboxLogPath) }
             .getOrElse { "Исключение sing-box: ${it.message}" }
         if (sbErr.isNotEmpty()) {
@@ -298,6 +299,10 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     }
 
     private suspend fun failStart(reason: String) {
+        runCatching {
+            val runtimeDir = File(filesDir, "runtime").apply { mkdirs() }
+            File(runtimeDir, "runner.log").appendText("[ERROR] $reason\n", Charsets.UTF_8)
+        }
         stopTunnelLocked(broadcastStop = false)
         currentPhase = TunnelPhase.ERROR
         broadcastStatus(TunnelPhase.ERROR, error = reason)

@@ -15,6 +15,7 @@
     public static java.lang.String onPackageNameByUid(int);
     *;
 }
+-keep class com.ambi.vpn.engine.NativeSingbox$PlatformBridgeCallbacks { *; }
 
 # Go Xray JNI exports (libxray_jni.so)
 -keep class com.ambi.vpn.engine.NativeXray {

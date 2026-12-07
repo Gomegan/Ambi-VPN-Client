@@ -5,8 +5,10 @@ use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// 200 GiB threshold: finite limits `0 < total <= 200 GiB` auto-default to Reserve.
+/// 200 GiB threshold: dedicated bypass/metered limits `0 < total <= 200 GiB` auto-default to Reserve.
 pub const RESERVE_AUTO_LIMIT_BYTES: u64 = 200 * 1024 * 1024 * 1024;
+/// 10 GiB threshold for mixed/multi-region subscriptions that contain regular non-Bypass servers.
+pub const TINY_TRIAL_RESERVE_LIMIT_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 // Embedded slices from official INCY-DEV/incy-link-encoder `assets/*.bin`
 const INCY_SALT: &[u8] = b"incydeepcrypt1v2026.06";
@@ -800,14 +802,41 @@ pub fn parse_subscription_userinfo(raw: &str, now_secs: u64) -> Option<Subscript
 }
 
 /// Applies fetched `Subscription-Userinfo` and auto-classifies `Reserve` priority
-/// when `0 < total_bytes <= 200 GiB` unless user already locked priority manually.
+/// unless the user already locked priority manually.
+/// Mixed subscriptions containing normal non-Bypass nodes (e.g. EU/AI + 1 metered Bypass server)
+/// stay `Primary` unless the total quota is tiny (`<= 10 GiB`). Dedicated Bypass-only or
+/// metadata-only metered subscriptions (`<= 200 GiB`) auto-default to `Reserve`.
 pub fn apply_fetched_userinfo(sub: &mut SubscriptionEntry, quota: Option<SubscriptionQuota>) {
     if quota.is_some() {
         sub.userinfo = quota;
     }
     if !sub.priority_manual {
         if let Some(ref q) = sub.userinfo {
-            if q.total_bytes > 0 && q.total_bytes <= RESERVE_AUTO_LIMIT_BYTES {
+            if q.total_bytes == 0 {
+                sub.priority = SubscriptionPriority::Primary;
+                return;
+            }
+            let threshold = if !sub.raw_content.trim().is_empty() {
+                let has_normal_nodes = parse_subscription_text(&sub.raw_content)
+                    .map(|nodes| {
+                        nodes.iter().any(|n| {
+                            !matches!(
+                                n.role,
+                                crate::models::NodeRole::Direct | crate::models::NodeRole::Bypass
+                            )
+                        })
+                    })
+                    .unwrap_or(false);
+                if has_normal_nodes {
+                    TINY_TRIAL_RESERVE_LIMIT_BYTES
+                } else {
+                    RESERVE_AUTO_LIMIT_BYTES
+                }
+            } else {
+                RESERVE_AUTO_LIMIT_BYTES
+            };
+
+            if q.total_bytes <= threshold {
                 sub.priority = SubscriptionPriority::Reserve;
             } else {
                 sub.priority = SubscriptionPriority::Primary;
@@ -880,20 +909,83 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Fetches a subscription URL directly first; if blocked/unreachable (e.g., TSPU block on
-/// subscription domain) and an active local mixed proxy is available, automatically retries
-/// through `socks5h://127.0.0.1:<mixed_port>`.
+/// Resolves unpoisoned IPv4 `A` records via public DoH (`dns.google` / `1.1.1.1`)
+/// to bypass ISP DNS sinkholes and broken IPv6 blackholes on direct subscription fetches.
+async fn resolve_ipv4_via_doh(host: &str) -> Vec<std::net::Ipv4Addr> {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4))
+        .build()
+    else {
+        return Vec::new();
+    };
+
+    let endpoints = [
+        format!("https://dns.google/resolve?name={host}&type=A"),
+        format!("https://1.1.1.1/dns-query?name={host}&type=A"),
+    ];
+
+    for ep in endpoints {
+        let Ok(resp) = client
+            .get(&ep)
+            .header("Accept", "application/dns-json")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(val) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let Some(answers) = val.get("Answer").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut ips = Vec::new();
+        for ans in answers {
+            if ans.get("type").and_then(|v| v.as_u64()) != Some(1) {
+                continue;
+            }
+            if let Some(data) = ans.get("data").and_then(|v| v.as_str()) {
+                if let Ok(ip) = data.trim().parse::<std::net::Ipv4Addr>() {
+                    if !ip.is_unspecified() && !ip.is_loopback() && !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                }
+            }
+        }
+        if !ips.is_empty() {
+            return ips;
+        }
+    }
+    Vec::new()
+}
+
+/// Fetches a subscription URL directly first; if blocked/unreachable (e.g., ISP DNS poisoning
+/// or TSPU block on subscription domain), retries with DoH IPv4 override and then via active
+/// local mixed proxy `socks5h://127.0.0.1:<mixed_port>`.
 /// Never logs the subscription URL or keys.
 pub async fn fetch_subscription_with_fallback(
     sub_url: &str,
     active_mixed_port: Option<u16>,
     opts: SubscriptionFetchOptions<'_>,
 ) -> Result<FetchedSubscription, String> {
-    let _ = validate_http_url(sub_url)?;
+    let parsed_url = validate_http_url(sub_url)?;
     let user_agent = resolve_user_agent(opts.ua_profile, opts.custom_ua)?;
 
     // Attempt 1: Direct (no proxy)
-    let direct_err = match fetch_once(sub_url.trim(), None, 8, &user_agent, opts.device_hwid).await
+    let direct_err = match fetch_once(
+        sub_url.trim(),
+        None,
+        12,
+        &user_agent,
+        opts.device_hwid,
+        None,
+    )
+    .await
     {
         Ok((body, count, userinfo, profile_title, update_interval_hours)) => {
             return Ok(FetchedSubscription {
@@ -912,7 +1004,7 @@ pub async fn fetch_subscription_with_fallback(
     // If INCY profile got an unusable/rejected response directly, retry once with Happ UA
     if opts.ua_profile.eq_ignore_ascii_case("incy") {
         if let Ok((body, count, userinfo, profile_title, update_interval_hours)) =
-            fetch_once(sub_url.trim(), None, 8, "Happ/4.8.11", opts.device_hwid).await
+            fetch_once(sub_url.trim(), None, 12, "Happ/4.8.11", opts.device_hwid, None).await
         {
             return Ok(FetchedSubscription {
                 raw_content: body,
@@ -926,6 +1018,64 @@ pub async fn fetch_subscription_with_fallback(
         }
     }
 
+    // Attempt 1b: Bypass ISP DNS poisoning & IPv6 blackholes via DoH IPv4 override
+    if let Some(host) = parsed_url.host_str() {
+        if host.parse::<std::net::IpAddr>().is_err() {
+            let ips = resolve_ipv4_via_doh(host).await;
+            if !ips.is_empty() {
+                let port = parsed_url.port_or_known_default().unwrap_or(443);
+                let addrs: Vec<std::net::SocketAddr> = ips
+                    .into_iter()
+                    .map(|ip| std::net::SocketAddr::new(std::net::IpAddr::V4(ip), port))
+                    .collect();
+                if let Ok((body, count, userinfo, profile_title, update_interval_hours)) =
+                    fetch_once(
+                        sub_url.trim(),
+                        None,
+                        10,
+                        &user_agent,
+                        opts.device_hwid,
+                        Some((host, &addrs)),
+                    )
+                    .await
+                {
+                    return Ok(FetchedSubscription {
+                        raw_content: body,
+                        node_count: count,
+                        via: "direct (DoH IPv4)".to_string(),
+                        updated_at: unix_now(),
+                        userinfo,
+                        profile_title,
+                        update_interval_hours,
+                    });
+                }
+                if opts.ua_profile.eq_ignore_ascii_case("incy") {
+                    if let Ok((body, count, userinfo, profile_title, update_interval_hours)) =
+                        fetch_once(
+                            sub_url.trim(),
+                            None,
+                            10,
+                            "Happ/4.8.11",
+                            opts.device_hwid,
+                            Some((host, &addrs)),
+                        )
+                        .await
+                    {
+                        return Ok(FetchedSubscription {
+                            raw_content: body,
+                            node_count: count,
+                            via: "direct (DoH IPv4 + UA fallback)".to_string(),
+                            updated_at: unix_now(),
+                            userinfo,
+                            profile_title,
+                            update_interval_hours,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     // Attempt 2: Fallback via active local mixed proxy
     if let Some(mixed_port) = active_mixed_port {
         match fetch_once(
@@ -934,6 +1084,7 @@ pub async fn fetch_subscription_with_fallback(
             12,
             &user_agent,
             opts.device_hwid,
+            None,
         )
         .await
         {
@@ -973,6 +1124,7 @@ async fn fetch_once(
     timeout_secs: u64,
     user_agent: &str,
     device_hwid: &str,
+    override_addrs: Option<(&str, &[std::net::SocketAddr])>,
 ) -> Result<(String, usize, Option<SubscriptionQuota>, Option<String>, Option<u32>), String> {
     let mut headers = HeaderMap::new();
     let hwid_clean = sanitize_header_str(device_hwid);
@@ -1014,9 +1166,13 @@ async fn fetch_once(
 
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(6))
         .user_agent(user_agent)
         .default_headers(headers);
+
+    if let Some((host, addrs)) = override_addrs {
+        builder = builder.resolve_to_addrs(host, addrs);
+    }
 
     if let Some(port) = socks_port {
         let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))

@@ -9,11 +9,15 @@ object NativeXray {
         System.loadLibrary("xray_jni")
     }
 
+    @JvmStatic
     external fun nativeStart(configJson: String, logPath: String, fallbackDns: String): String
 
+    @JvmStatic
     external fun nativeStop(): String
 
+    @JvmStatic
     external fun nativeIsRunning(): Boolean
 
+    @JvmStatic
     external fun nativeVersion(): String
 }

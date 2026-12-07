@@ -32,6 +32,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -41,7 +42,14 @@ import (
 	"github.com/xtls/xray-core/core"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
+	_ "golang.org/x/crypto/x509roots/fallback"
 )
+
+func init() {
+	if os.Getenv("SSL_CERT_DIR") == "" {
+		_ = os.Setenv("SSL_CERT_DIR", "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts")
+	}
+}
 
 var (
 	xrayMu       sync.Mutex

@@ -150,8 +150,10 @@ object AmbiCoreBridge {
         System.loadLibrary("ambi_core")
     }
 
+    @JvmStatic
     external fun nativeInit(dataRoot: String): String
 
+    @JvmStatic
     external fun nativeInvoke(reqJson: String): String
 
     private inline fun <reified T> decodeEnvelope(raw: String): T {

@@ -291,6 +291,7 @@ impl Default for AppState {
             us_cleaned_2ip_v1: true,
             google_ai_migrated_v1: true,
             mobile_ai_domains_migrated_v1: true,
+            mixed_sub_reserve_fixed_v1: true,
             minimize_to_tray: true,
             auto_connect_on_launch: false,
             auto_update_subscriptions: true,
@@ -338,6 +339,15 @@ pub fn load_state(paths: &Paths) -> AppState {
             if !st.mobile_ai_domains_migrated_v1 {
                 ensure_user_us_domains_migrated(paths);
                 st.mobile_ai_domains_migrated_v1 = true;
+                dirty = true;
+            }
+            if !st.mixed_sub_reserve_fixed_v1 {
+                for sub in &mut st.subscriptions {
+                    if !sub.priority_manual {
+                        crate::subscriptions::apply_fetched_userinfo(sub, None);
+                    }
+                }
+                st.mixed_sub_reserve_fixed_v1 = true;
                 dirty = true;
             }
             for sub in &mut st.subscriptions {

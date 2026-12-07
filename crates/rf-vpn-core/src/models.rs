@@ -263,6 +263,8 @@ pub struct AppState {
     pub google_ai_migrated_v1: bool,
     #[serde(default)]
     pub mobile_ai_domains_migrated_v1: bool,
+    #[serde(default)]
+    pub mixed_sub_reserve_fixed_v1: bool,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
     #[serde(default)]

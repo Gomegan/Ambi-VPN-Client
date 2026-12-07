@@ -520,11 +520,27 @@ impl Default for ScannerManager {
 
 fn select_nodes_for_job(nodes: &[Node], kind: &ScanJobKind) -> Result<Vec<Node>, String> {
     let selected: Vec<Node> = match kind {
-        ScanJobKind::PrimaryFull | ScanJobKind::PrimaryPhase1Only => nodes
+        ScanJobKind::PrimaryFull => nodes
             .iter()
             .filter(|n| n.role != NodeRole::Direct && !n.is_reserve)
             .cloned()
             .collect(),
+        ScanJobKind::PrimaryPhase1Only => {
+            let primary: Vec<Node> = nodes
+                .iter()
+                .filter(|n| n.role != NodeRole::Direct && !n.is_reserve)
+                .cloned()
+                .collect();
+            if primary.is_empty() {
+                nodes
+                    .iter()
+                    .filter(|n| n.role != NodeRole::Direct)
+                    .cloned()
+                    .collect()
+            } else {
+                primary
+            }
+        }
         ScanJobKind::ReservePhase1Only => nodes
             .iter()
             .filter(|n| n.role != NodeRole::Direct && n.is_reserve)

@@ -18,15 +18,21 @@ static void log_android(int prio, const char *msg) {
 	__android_log_print(prio, "AMBI_SINGBOX", "%s", msg ? msg : "");
 }
 
-static void init_jni_bridge(JNIEnv *env, jclass cls) {
+static void init_jni_bridge(JNIEnv *env) {
 	if (g_jvm == NULL) {
 		(*env)->GetJavaVM(env, &g_jvm);
+	}
+	jclass local_cls = (*env)->FindClass(env, "com/ambi/vpn/engine/NativeSingbox");
+	if ((*env)->ExceptionCheck(env) || local_cls == NULL) {
+		(*env)->ExceptionClear(env);
+		return;
 	}
 	if (g_cls != NULL) {
 		(*env)->DeleteGlobalRef(env, g_cls);
 		g_cls = NULL;
 	}
-	g_cls = (jclass)(*env)->NewGlobalRef(env, cls);
+	g_cls = (jclass)(*env)->NewGlobalRef(env, local_cls);
+	(*env)->DeleteLocalRef(env, local_cls);
 	g_mid_protect = (*env)->GetStaticMethodID(env, g_cls, "onProtectSocket", "(I)Z");
 	g_mid_find_owner = (*env)->GetStaticMethodID(
 		env, g_cls, "onFindConnectionOwner", "(ILjava/lang/String;ILjava/lang/String;I)I");
@@ -236,6 +242,9 @@ var (
 )
 
 func init() {
+	if os.Getenv("SSL_CERT_DIR") == "" {
+		_ = os.Setenv("SSL_CERT_DIR", "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts")
+	}
 	dialer := &net.Dialer{Timeout: 4 * time.Second}
 	net.DefaultResolver = &net.Resolver{
 		PreferGo: true,
@@ -480,7 +489,7 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeInit(
 	jWorkingDir C.jstring,
 	jTempDir C.jstring,
 ) C.jstring {
-	C.init_jni_bridge(env, clazz)
+	C.init_jni_bridge(env)
 	workDir := goString(env, jWorkingDir)
 	tempDir := goString(env, jTempDir)
 
@@ -544,7 +553,7 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeStart(
 	jTunFd C.jint,
 	jLogPath C.jstring,
 ) C.jstring {
-	C.init_jni_bridge(env, clazz)
+	C.init_jni_bridge(env)
 	cfgJson := goString(env, jConfigJson)
 	tunFd := int32(jTunFd)
 	logPath := strings.TrimSpace(goString(env, jLogPath))

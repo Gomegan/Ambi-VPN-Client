@@ -11,6 +11,7 @@ import android.os.Build
 import com.ambi.vpn.service.AmbiTileService
 import com.ambi.vpn.service.AmbiVpnService
 import com.ambi.vpn.service.ServiceIpcContract
+import com.ambi.vpn.service.XrayBridgeService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,6 +52,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
     private var appliedTunnelRulesKey: String? = null
     private var startupAutoRefreshStarted = false
     private var activeScanJob: Job? = null
+    private var connectWatchdogJob: Job? = null
 
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -76,6 +78,10 @@ class AmbiRepository private constructor(private val appContext: Context) {
             )
 
             if (prevPhase != phase) {
+                if (phase == TunnelPhase.CONNECTED || phase == TunnelPhase.DISCONNECTED || phase == TunnelPhase.ERROR) {
+                    connectWatchdogJob?.cancel()
+                    connectWatchdogJob = null
+                }
                 if (phase == TunnelPhase.DISCONNECTED || phase == TunnelPhase.ERROR) {
                     appliedTunnelRulesKey = null
                 }
@@ -238,6 +244,24 @@ class AmbiRepository private constructor(private val appContext: Context) {
             } else {
                 appContext.startService(intent)
             }
+            connectWatchdogJob?.cancel()
+            connectWatchdogJob = scope.launch {
+                delay(15_000L)
+                if (_tunnelState.value.phase == TunnelPhase.CONNECTING) {
+                    val alive = isLocalPortOpenNow(plan.clashPort)
+                    if (!alive) {
+                        sendSafeStopBroadcast()
+                        runCatching { AmbiCoreBridge.notifyTunnelStopped() }
+                        appliedTunnelRulesKey = null
+                        recomputeDirtyFlags()
+                        _tunnelState.value = _tunnelState.value.copy(
+                            phase = TunnelPhase.ERROR,
+                            lastError = "Служба VPN не ответила вовремя. Откройте «Настройки → Диагностика и логи».",
+                        )
+                        AmbiTileService.requestTileSync(appContext)
+                    }
+                }
+            }
             plan
         } catch (t: Throwable) {
             appliedTunnelRulesKey = null
@@ -266,12 +290,27 @@ class AmbiRepository private constructor(private val appContext: Context) {
     }
 
     suspend fun disconnectVpn() {
-        _tunnelState.value = _tunnelState.value.copy(phase = TunnelPhase.STOPPING)
+        connectWatchdogJob?.cancel()
+        connectWatchdogJob = null
+        _tunnelState.value = _tunnelState.value.copy(phase = TunnelPhase.STOPPING, lastError = null)
         appliedTunnelRulesKey = null
         recomputeDirtyFlags()
         AmbiTileService.requestTileSync(appContext)
         sendSafeStopBroadcast()
+        val deadline = System.currentTimeMillis() + 1_200L
+        while (System.currentTimeMillis() < deadline && _tunnelState.value.phase != TunnelPhase.DISCONNECTED) {
+            delay(100L)
+        }
         runCatching { AmbiCoreBridge.notifyTunnelStopped() }
+        _tunnelState.value = _tunnelState.value.copy(
+            phase = TunnelPhase.DISCONNECTED,
+            downBps = 0L,
+            upBps = 0L,
+            hasXrayBridge = false,
+            lastError = null,
+        )
+        recomputeDirtyFlags()
+        AmbiTileService.requestTileSync(appContext)
         runCatching { refreshSnapshot(refreshLive = false) }
     }
 
@@ -314,7 +353,13 @@ class AmbiRepository private constructor(private val appContext: Context) {
         customUa: String = "",
         forceReserve: Boolean? = null,
     ): AppSnapshot {
-        val snap = AmbiCoreBridge.addSubscription(name, sourceType, urlOrRaw, uaProfile, customUa, forceReserve)
+        val snap = if (sourceType.equals("url", ignoreCase = true)) {
+            withEphemeralProxyFallback {
+                AmbiCoreBridge.addSubscription(name, sourceType, urlOrRaw, uaProfile, customUa, forceReserve)
+            }
+        } else {
+            AmbiCoreBridge.addSubscription(name, sourceType, urlOrRaw, uaProfile, customUa, forceReserve)
+        }
         _snapshot.value = snap
         return snap
     }
@@ -332,7 +377,9 @@ class AmbiRepository private constructor(private val appContext: Context) {
     }
 
     suspend fun refreshSubscription(id: String): AppSnapshot {
-        val snap = AmbiCoreBridge.refreshSubscription(id)
+        val snap = withEphemeralProxyFallback {
+            AmbiCoreBridge.refreshSubscription(id)
+        }
         _snapshot.value = snap
         return snap
     }
@@ -351,9 +398,53 @@ class AmbiRepository private constructor(private val appContext: Context) {
 
     suspend fun importDeeplink(input: String): AppSnapshot {
         ensureInitialized()
-        val snap = AmbiCoreBridge.importDeeplink(input)
+        val snap = withEphemeralProxyFallback {
+            AmbiCoreBridge.importDeeplink(input)
+        }
         _snapshot.value = snap
         return snap
+    }
+
+    private suspend fun <T> withEphemeralProxyFallback(block: suspend () -> T): T {
+        val firstErr = try {
+            return block()
+        } catch (t: Throwable) {
+            t
+        }
+        val canUseEphemeral = _tunnelState.value.phase == TunnelPhase.DISCONNECTED &&
+            (_snapshot.value?.nodes?.isNotEmpty() == true)
+        if (!canUseEphemeral) {
+            throw firstErr
+        }
+
+        var startedEphemeral = false
+        return try {
+            val plan = AmbiCoreBridge.prepareTunnel(mode = AppModes.PROXY, scanOnly = true)
+            val directDns = _snapshot.value?.directDns?.ifBlank { "77.88.8.8" } ?: "77.88.8.8"
+            val intent = Intent(appContext, AmbiVpnService::class.java).apply {
+                action = ServiceIpcContract.ACTION_START_SCAN_CORE
+                putExtra(ServiceIpcContract.EXTRA_PLAN_JSON, AmbiJson.encodeToString(plan))
+                putExtra(ServiceIpcContract.EXTRA_DIRECT_DNS, directDns)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                appContext.startForegroundService(intent)
+            } else {
+                appContext.startService(intent)
+            }
+            startedEphemeral = true
+            val ready = waitForLocalPort(plan.mixedPort, timeoutMs = 10_000L, abortOnTunnelError = true)
+            if (!ready) {
+                throw firstErr
+            }
+            delay(500L)
+            block()
+        } catch (_: Throwable) {
+            throw firstErr
+        } finally {
+            if (startedEphemeral) {
+                stopScanCoreOnly()
+            }
+        }
     }
 
     suspend fun setRoutePolicy(policy: String): AppSnapshot {
@@ -457,10 +548,11 @@ class AmbiRepository private constructor(private val appContext: Context) {
             } else {
                 appContext.startService(intent)
             }
-            val ready = waitForLocalPort(plan.clashPort, timeoutMs = 8_000L)
+            val ready = waitForLocalPort(plan.clashPort, timeoutMs = 12_000L, abortOnTunnelError = true)
             if (!ready) {
+                val errDetail = _tunnelState.value.lastError
                 stopScanCoreOnly()
-                throw AmbiCoreException("Не удалось запустить тестовый прокси для сканирования")
+                throw AmbiCoreException(errDetail ?: "Не удалось запустить тестовый прокси для сканирования")
             }
             startedEphemeralCore = true
         }
@@ -506,6 +598,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
         }
         appContext.sendBroadcast(stopBroadcast)
         runCatching { appContext.stopService(Intent(appContext, AmbiVpnService::class.java)) }
+        runCatching { appContext.stopService(Intent(appContext, XrayBridgeService::class.java)) }
     }
 
     suspend fun exportBackup(includeSubscriptions: Boolean): BackupExportResult =
@@ -590,9 +683,25 @@ class AmbiRepository private constructor(private val appContext: Context) {
             .toList()
     }
 
-    private suspend fun waitForLocalPort(port: Int, timeoutMs: Long): Boolean = withContext(Dispatchers.IO) {
+    private suspend fun isLocalPortOpenNow(port: Int): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            Socket().use { s ->
+                s.connect(InetSocketAddress("127.0.0.1", port), 150)
+                true
+            }
+        }.getOrDefault(false)
+    }
+
+    private suspend fun waitForLocalPort(
+        port: Int,
+        timeoutMs: Long,
+        abortOnTunnelError: Boolean = false,
+    ): Boolean = withContext(Dispatchers.IO) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
+            if (abortOnTunnelError && _tunnelState.value.phase == TunnelPhase.ERROR) {
+                return@withContext false
+            }
             val open = runCatching {
                 Socket().use { s ->
                     s.connect(InetSocketAddress("127.0.0.1", port), 150)

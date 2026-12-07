@@ -368,7 +368,7 @@ fun CountryCodeFlag(
         return
     }
 
-    if (cc.isEmpty() || cc == "WW") {
+    if (cc.isEmpty() || cc == "WW" || cc == "AUTO") {
         if (isAi) {
             Image(
                 painter = painterResource(R.drawable.ic_ai_badge),

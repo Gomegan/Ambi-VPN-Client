@@ -18,8 +18,10 @@ object NativeSingbox {
         System.loadLibrary("singbox_jni")
     }
 
+    @JvmStatic
     external fun nativeInit(workingDir: String, tempDir: String): String
 
+    @JvmStatic
     external fun nativeUpdateDefaultInterface(
         ifName: String,
         ifIndex: Int,
@@ -28,12 +30,16 @@ object NativeSingbox {
         isMetered: Boolean,
     )
 
+    @JvmStatic
     external fun nativeStart(configJson: String, tunFd: Int, logPath: String): String
 
+    @JvmStatic
     external fun nativeStop(): String
 
+    @JvmStatic
     external fun nativeIsRunning(): Boolean
 
+    @JvmStatic
     external fun nativeVersion(): String
 
     @JvmStatic
