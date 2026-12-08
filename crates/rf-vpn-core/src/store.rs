@@ -128,6 +128,8 @@ const DEFAULT_GEMINI_US_DOMAINS: &[&str] = &[
     "x.ai",
     "google.com",
     "mail.google.com",
+    "googleusercontent.com",
+    "gstatic.com",
 ];
 
 fn write_default_rule_file_if_missing(path: &Path, payload: Value) {
@@ -298,6 +300,7 @@ impl Default for AppState {
             google_ai_migrated_v1: true,
             mobile_ai_domains_migrated_v1: true,
             mixed_sub_reserve_fixed_v1: true,
+            google_cdn_ai_migrated_v1: true,
             minimize_to_tray: true,
             auto_connect_on_launch: false,
             auto_update_subscriptions: true,
@@ -354,6 +357,12 @@ pub fn load_state(paths: &Paths) -> AppState {
                     }
                 }
                 st.mixed_sub_reserve_fixed_v1 = true;
+                dirty = true;
+            }
+            if !st.google_cdn_ai_migrated_v1 {
+                let _ = add_user_rule_domain(paths, "us", "googleusercontent.com");
+                let _ = add_user_rule_domain(paths, "us", "gstatic.com");
+                st.google_cdn_ai_migrated_v1 = true;
                 dirty = true;
             }
             for sub in &mut st.subscriptions {
@@ -807,6 +816,48 @@ mod tests {
         assert!(reloaded.google_ai_migrated_v1);
         let final_domains = read_user_rule_domains(&legacy_paths, "us").expect("read final us");
         assert!(!final_domains.iter().any(|d| d == "google.com"));
+        let _ = fs::remove_dir_all(&tmp_legacy);
+    }
+
+    #[test]
+    fn google_cdn_domains_added_to_us_rules_on_fresh_install_and_once_on_legacy_state() {
+        let tmp_fresh = std::env::temp_dir().join(format!("rf-vpn-test-gcdn-fresh-{}", random_hex(4)));
+        let _ = fs::remove_dir_all(&tmp_fresh);
+        let _ = fs::create_dir_all(tmp_fresh.join("rules"));
+        let fresh_paths = Paths::resolve_with_data_dir(Some(&tmp_fresh)).expect("fresh paths");
+
+        let fresh_state = load_state(&fresh_paths);
+        assert!(fresh_state.google_cdn_ai_migrated_v1);
+        let fresh_us = read_user_rule_domains(&fresh_paths, "us").expect("read fresh us rules");
+        assert!(fresh_us.iter().any(|d| d == "googleusercontent.com"));
+        assert!(fresh_us.iter().any(|d| d == "gstatic.com"));
+        let _ = fs::remove_dir_all(&tmp_fresh);
+
+        let tmp_legacy = std::env::temp_dir().join(format!("rf-vpn-test-gcdn-legacy-{}", random_hex(4)));
+        let _ = fs::remove_dir_all(&tmp_legacy);
+        let _ = fs::create_dir_all(tmp_legacy.join("rules"));
+        let legacy_paths = Paths::resolve_with_data_dir(Some(&tmp_legacy)).expect("legacy paths");
+
+        let _ = add_user_rule_domain(&legacy_paths, "us", "google.com").unwrap();
+        let legacy = AppState {
+            google_cdn_ai_migrated_v1: false,
+            ..Default::default()
+        };
+        save_state(&legacy_paths, &legacy).expect("save legacy");
+
+        let migrated = load_state(&legacy_paths);
+        assert!(migrated.google_cdn_ai_migrated_v1);
+        let domains = read_user_rule_domains(&legacy_paths, "us").expect("read migrated us");
+        assert_eq!(domains.iter().filter(|d| d.as_str() == "googleusercontent.com").count(), 1);
+        assert_eq!(domains.iter().filter(|d| d.as_str() == "gstatic.com").count(), 1);
+
+        let after_rm = remove_user_rule_domain(&legacy_paths, "us", "gstatic.com").expect("remove gstatic.com");
+        assert!(!after_rm.iter().any(|d| d == "gstatic.com"));
+        let reloaded = load_state(&legacy_paths);
+        assert!(reloaded.google_cdn_ai_migrated_v1);
+        let final_domains = read_user_rule_domains(&legacy_paths, "us").expect("read final us");
+        assert!(!final_domains.iter().any(|d| d == "gstatic.com"));
+        assert!(final_domains.iter().any(|d| d == "googleusercontent.com"));
         let _ = fs::remove_dir_all(&tmp_legacy);
     }
 }

@@ -34,7 +34,9 @@
         "grok.com",
         "x.ai",
         "google.com",
-        "mail.google.com"
+        "mail.google.com",
+        "googleusercontent.com",
+        "gstatic.com"
       ]
     }
   ],
