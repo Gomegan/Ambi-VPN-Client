@@ -9,6 +9,7 @@ use crate::store::{load_state, resolve_nodes_from_state};
 use crate::win_net::{
     clear_system_proxy, detect_physical_nic, flush_dns_cache, get_system_proxy_status, is_elevated,
     is_pid_alive, launch_elevated, open_url_unelevated, set_system_proxy, JobGuard,
+    OwnerProcessWatch,
 };
 use crate::xray_gen::{generate_xray_config, DEFAULT_XRAY_BRIDGE_PORT};
 
@@ -654,8 +655,9 @@ fn start_background_inner(
         }
     }
 
+    let gui_pid = std::process::id();
     if !scan_only && mode == AppMode::Tun && resolve_plan_file.is_none() {
-        match crate::service_ipc::try_service_start_tun(paths, state) {
+        match crate::service_ipc::try_service_start_tun_with_owner(paths, state, Some(gui_pid)) {
             crate::service_ipc::ServiceStartOutcome::Started(ctrl) => return Ok(ctrl),
             crate::service_ipc::ServiceStartOutcome::Failed(err) => return Err(err),
             crate::service_ipc::ServiceStartOutcome::Unavailable => {}
@@ -674,8 +676,8 @@ fn start_background_inner(
             TunStack::Mixed => "mixed",
         };
         let mut args = format!(
-            "--data-dir \"{}\" runner --mode tun --stack {} --dns \"{}\" --skip-gen",
-            data_dir_arg, stack_arg, state.direct_dns
+            "--data-dir \"{}\" runner --mode tun --stack {} --dns \"{}\" --skip-gen --owner-pid {}",
+            data_dir_arg, stack_arg, state.direct_dns, gui_pid
         );
         if let Some(plan_path) = resolve_plan_file {
             args.push_str(&format!(
@@ -702,6 +704,8 @@ fn start_background_inner(
             .arg("--dns")
             .arg(&state.direct_dns)
             .arg("--skip-gen")
+            .arg("--owner-pid")
+            .arg(gui_pid.to_string())
             .current_dir(&paths.root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -848,6 +852,7 @@ pub fn start_orchestrated(
         false,
         true,
         false,
+        None,
     )
 }
 
@@ -872,6 +877,7 @@ pub fn run_runner_loop(
     skip_gen: bool,
     apply_system_proxy: bool,
     scan_only: bool,
+    owner_pid: Option<u32>,
 ) -> Result<(), String> {
     let result = run_runner_inner(
         paths,
@@ -883,6 +889,7 @@ pub fn run_runner_loop(
         skip_gen,
         apply_system_proxy,
         scan_only,
+        owner_pid,
     );
     if let Err(ref e) = result {
         append_runner_log(paths, &format!("[FATAL] {e}"));
@@ -1051,7 +1058,22 @@ fn run_runner_inner(
     skip_gen: bool,
     apply_system_proxy: bool,
     scan_only: bool,
+    owner_pid: Option<u32>,
 ) -> Result<(), String> {
+    let owner_watch = match owner_pid {
+        Some(opid) => match OwnerProcessWatch::acquire(opid) {
+            Some(w) => Some(w),
+            None => {
+                append_runner_log(
+                    paths,
+                    "[INFO] Родительский процесс Ambi уже завершился до старта ядра — выход.",
+                );
+                return Ok(());
+            }
+        },
+        None => None,
+    };
+
     if mode == AppMode::Tun && input_path.is_none() {
         let mut st = load_state(paths);
         st.mode = AppMode::Tun;
@@ -1218,6 +1240,14 @@ fn run_runner_inner(
     }
 
     while !stop_flag.load(Ordering::Relaxed) && !CONSOLE_STOP.load(Ordering::Relaxed) {
+        if owner_watch.as_ref().is_some_and(|w| !w.is_alive()) {
+            append_runner_log(
+                paths,
+                "[INFO] Родительский процесс Ambi завершился — остановка ядра.",
+            );
+            stop_flag.store(true, Ordering::SeqCst);
+            break;
+        }
         for (name, ch) in &mut children {
             if let Ok(Some(status)) = ch.try_wait() {
                 let msg = format!("Дочерний процесс {name} завершился ({status}). Остановка...");
@@ -1256,10 +1286,19 @@ pub fn spawn_tunnel_for_service(
     paths: &Paths,
     state: &AppState,
     stop_flag: Arc<AtomicBool>,
+    owner_pid: Option<u32>,
 ) -> Result<(ControlInfo, std::thread::JoinHandle<()>), String> {
     if !is_elevated() {
         return Err("Служба AmbiService должна работать с повышенными правами".to_string());
     }
+
+    let owner_watch = match owner_pid {
+        Some(opid) => match OwnerProcessWatch::acquire(opid) {
+            Some(w) => Some(w),
+            None => return Err("Процесс Ambi уже завершился до старта TUN".to_string()),
+        },
+        None => None,
+    };
 
     let _ = fs::remove_file(&paths.runner_log);
     append_runner_log(
@@ -1391,6 +1430,14 @@ pub fn spawn_tunnel_for_service(
     let monitor_handle = std::thread::spawn(move || {
         let _job_guard = job;
         while !stop_flag.load(Ordering::Relaxed) {
+            if owner_watch.as_ref().is_some_and(|w| !w.is_alive()) {
+                append_runner_log(
+                    &paths_c,
+                    "[INFO] Родительский процесс Ambi завершился — остановка AmbiService TUN.",
+                );
+                stop_flag.store(true, Ordering::SeqCst);
+                break;
+            }
             for (name, ch) in &mut children {
                 if let Ok(Some(status)) = ch.try_wait() {
                     append_runner_log(

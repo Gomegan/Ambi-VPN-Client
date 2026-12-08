@@ -73,6 +73,8 @@ enum Commands {
         scan_only: bool,
         #[arg(long)]
         resolve_conflicts_file: Option<PathBuf>,
+        #[arg(long)]
+        owner_pid: Option<u32>,
     },
     /// Запустить 2-фазный сканер скорости / анти-ТСПУ / ИИ из консоли
     Scan,
@@ -147,6 +149,7 @@ fn main() {
             no_sysproxy,
             scan_only,
             resolve_conflicts_file,
+            owner_pid,
         } => {
             detach_console();
             if let Some(plan_path) = resolve_conflicts_file.as_deref() {
@@ -181,6 +184,7 @@ fn main() {
                 skip_gen,
                 !no_sysproxy,
                 scan_only,
+                owner_pid,
             )
         }
         Commands::Scan => {

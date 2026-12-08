@@ -35,6 +35,8 @@ pub enum ServiceRequest {
         mode: AppMode,
         stack: TunStack,
         direct_dns: String,
+        #[serde(default)]
+        owner_pid: Option<u32>,
     },
     Stop {
         #[serde(default)]
@@ -296,11 +298,20 @@ pub fn is_service_available() -> bool {
 }
 
 pub fn try_service_start_tun(paths: &Paths, state: &AppState) -> ServiceStartOutcome {
+    try_service_start_tun_with_owner(paths, state, None)
+}
+
+pub fn try_service_start_tun_with_owner(
+    paths: &Paths,
+    state: &AppState,
+    owner_pid: Option<u32>,
+) -> ServiceStartOutcome {
     let req = ServiceRequest::Start {
         data_dir: paths.root.to_string_lossy().into_owned(),
         mode: AppMode::Tun,
         stack: state.stack,
         direct_dns: state.direct_dns.clone(),
+        owner_pid,
     };
     match send_service_request_inner(&req, Duration::from_secs(15)) {
         Ok(resp) => {
@@ -435,6 +446,7 @@ mod tests {
             mode: AppMode::Tun,
             stack: TunStack::Mixed,
             direct_dns: "77.88.8.8".into(),
+            owner_pid: Some(1234),
         };
         let raw = serde_json::to_string(&req).unwrap();
         assert!(raw.contains(r#""cmd":"start""#));

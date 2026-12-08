@@ -7,7 +7,7 @@ use std::process::Child;
 use std::ptr::{null, null_mut};
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, WAIT_TIMEOUT};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetAdaptersAddresses, GetBestRoute2, GetIpForwardTable2,
     GAA_FLAG_INCLUDE_GATEWAYS, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
@@ -25,7 +25,10 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_ALL_ACCESS};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject, PROCESS_ALL_ACCESS,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
@@ -657,6 +660,69 @@ impl Drop for JobGuard {
     }
 }
 
+/// Monitors an owning GUI process handle so background/elevated runners automatically
+/// shut down if the UI is terminated abruptly (e.g., Taskbar "End task" / Task Manager).
+pub struct OwnerProcessWatch {
+    handle: Option<HANDLE>,
+    pid: u32,
+}
+
+unsafe impl Send for OwnerProcessWatch {}
+unsafe impl Sync for OwnerProcessWatch {}
+
+impl OwnerProcessWatch {
+    /// Opens a kernel handle to `owner_pid` (pinning the PID against reuse).
+    /// Returns `None` if the owner process has already exited or `owner_pid` is invalid.
+    pub fn acquire(owner_pid: u32) -> Option<Self> {
+        if owner_pid == 0 || owner_pid == std::process::id() {
+            return None;
+        }
+        unsafe {
+            match OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                owner_pid,
+            ) {
+                Ok(h) => {
+                    let watch = Self {
+                        handle: Some(h),
+                        pid: owner_pid,
+                    };
+                    if watch.is_alive() {
+                        Some(watch)
+                    } else {
+                        None
+                    }
+                }
+                Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => Some(Self {
+                    handle: None,
+                    pid: owner_pid,
+                }),
+                Err(_) => None,
+            }
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        match self.handle {
+            Some(h) => unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT },
+            None => is_pid_alive(self.pid),
+        }
+    }
+}
+
+impl Drop for OwnerProcessWatch {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            if !h.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+}
+
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -705,5 +771,27 @@ mod tests {
         assert!(is_conflicting_vpn_adapter("CloudflareWARP", "Cloudflare WARP", 53));
         assert!(is_conflicting_vpn_adapter("AmneziaWG", "AmneziaWG Tunnel", 53));
         assert!(is_conflicting_vpn_adapter("OpenVPN Data Channel Offload", "TAP-Windows Adapter V9", 6));
+    }
+
+    #[test]
+    fn owner_process_watch_detects_termination_and_invalid_pid() {
+        assert!(OwnerProcessWatch::acquire(0).is_none());
+        assert!(OwnerProcessWatch::acquire(std::process::id()).is_none());
+        assert!(OwnerProcessWatch::acquire(999_999_999).is_none());
+
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/c", "ping -n 6 127.0.0.1 >nul"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+            .expect("spawn cmd child");
+        let watch = OwnerProcessWatch::acquire(child.id()).expect("should open live child");
+        assert!(watch.is_alive());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!watch.is_alive());
     }
 }

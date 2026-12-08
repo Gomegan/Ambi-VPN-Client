@@ -222,6 +222,7 @@ fn handle_service_request(rt: &ServiceRuntime, req: ServiceRequest) -> ServiceRe
             mode,
             stack,
             direct_dns,
+            owner_pid,
         } => {
             if mode != AppMode::Tun {
                 return ServiceResponse::err("AmbiService запускает только режим TUN");
@@ -260,7 +261,7 @@ fn handle_service_request(rt: &ServiceRuntime, req: ServiceRequest) -> ServiceRe
             state.direct_dns = validated_dns;
 
             let stop_flag = Arc::new(AtomicBool::new(false));
-            match spawn_tunnel_for_service(&paths, &state, Arc::clone(&stop_flag)) {
+            match spawn_tunnel_for_service(&paths, &state, Arc::clone(&stop_flag), owner_pid) {
                 Ok((control, monitor)) => {
                     *rt.active.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveTunnel {
                         data_dir: paths.root.clone(),
