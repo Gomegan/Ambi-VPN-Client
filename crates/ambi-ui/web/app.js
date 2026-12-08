@@ -2,7 +2,8 @@
   "use strict";
 
   let snap = null;
-  let appVersion = "1.0.3";
+  let appVersion = "1.0.6";
+  let lastScanRunning = false;
   let activeTab = "connect";
   let appsSubTab = "apps";
   let domainCategory = "direct";
@@ -86,10 +87,26 @@
     else entry.reject(new Error(typeof val === "string" ? val : "Ошибка"));
   };
 
+  function applySnapshot(nextSnap, isBoot = false) {
+    const prevRunning = lastScanRunning;
+    const nextScan = nextSnap && nextSnap.scan ? nextSnap.scan : null;
+    const nextRunning = !!(nextScan && nextScan.running);
+    snap = nextSnap;
+    lastScanRunning = nextRunning;
+    if (isBoot) {
+      subsExpanded = !snap.subscriptions || snap.subscriptions.length === 0;
+    }
+    renderAll();
+    if (!isBoot && prevRunning && !nextRunning && nextScan) {
+      const phase = nextScan.phase || "";
+      const msg = nextScan.message || "Проверка завершена";
+      showNotice(phase === "error", msg);
+    }
+  }
+
   window.__ambiEvent = (type, data) => {
     if (type === "snapshot") {
-      snap = data;
-      renderAll();
+      applySnapshot(data, false);
     } else if (type === "traffic" && snap) {
       snap.up_bps = data.up_bps || 0;
       snap.down_bps = data.down_bps || 0;
@@ -569,7 +586,7 @@
       html += `<div><button id="btn-manual-sub" type="button" class="btn btn-sm">Добавить подписку вручную…</button></div>`;
     }
 
-    if (scanning || (snap.scan && snap.scan.total > 0 && snap.scan.message)) {
+    if (scanning) {
       const done = snap.scan.completed ?? snap.scan.done ?? 0;
       const total = Math.max(1, snap.scan.total || 1);
       const pct = Math.min(100, (done / total) * 100);
@@ -1704,9 +1721,7 @@
     .then((res) => {
       if (res?.version) appVersion = res.version;
       if (res?.snapshot) {
-        snap = res.snapshot;
-        subsExpanded = !snap.subscriptions || snap.subscriptions.length === 0;
-        renderAll();
+        applySnapshot(res.snapshot, true);
       }
     })
     .catch((e) => showNotice(true, e.message));

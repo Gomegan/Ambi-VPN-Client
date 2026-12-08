@@ -456,6 +456,16 @@ private fun AmbiAppShell(
         }
     }
 
+    var prevScanRunning by remember { mutableStateOf(false) }
+    LaunchedEffect(snapshot?.scan?.running, snapshot?.scan?.phase, snapshot?.scan?.message) {
+        val scan = snapshot?.scan ?: return@LaunchedEffect
+        if (prevScanRunning && !scan.running && scan.phase in setOf("done", "stopped", "error")) {
+            val msg = scan.message.ifBlank { "Проверка завершена" }
+            showToast(msg, isError = (scan.phase == "error"))
+        }
+        prevScanRunning = scan.running
+    }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(lifecycleOwner, tunnelState.phase) {
         if (tunnelState.phase != TunnelPhase.CONNECTED) return@LaunchedEffect
