@@ -41,8 +41,8 @@ use rf_vpn_core::store::{
 };
 use rf_vpn_core::subscriptions::{
     apply_fetched_userinfo, clean_host_fallback, fetch_subscription_with_fallback,
-    is_subscription_due_for_auto_update, normalize_ua_profile, resolve_subscription_input,
-    SubscriptionFetchOptions,
+    format_subscription_error_short, is_subscription_due_for_auto_update, normalize_ua_profile,
+    resolve_subscription_input, SubscriptionFetchOptions,
 };
 use rf_vpn_core::updater::{
     check_for_update, download_update_asset, launch_windows_update_and_prepare_exit,
@@ -231,7 +231,7 @@ fn build_subscription_views(subs: &[SubscriptionEntry]) -> Vec<SubscriptionPubli
             has_url: s.url.as_ref().map(|u| !u.trim().is_empty()).unwrap_or(false),
             node_count: s.node_count,
             updated_at: s.updated_at,
-            last_error: s.last_error.clone(),
+            last_error: s.last_error.as_deref().map(format_subscription_error_short),
             ua_profile: s.ua_profile.clone(),
             custom_ua: s.custom_ua.clone(),
             priority: s.priority,
@@ -990,25 +990,32 @@ pub async fn refresh_subscription_impl(
 }
 
 pub async fn refresh_all_subscriptions_impl(shared: Arc<SharedApp>) -> Result<(), String> {
-    let ids: Vec<String> = {
+    let subs: Vec<(String, String)> = {
         let _g = shared.lock_state();
         load_state(&shared.paths)
             .subscriptions
             .into_iter()
             .filter(|s| s.url.as_ref().map(|u| !u.trim().is_empty()).unwrap_or(false))
-            .map(|s| s.id)
+            .map(|s| (s.id, s.name))
             .collect()
     };
-    let mut first_err: Option<String> = None;
-    for id in ids {
+    let mut first_err: Option<(String, String)> = None;
+    let mut failed_count = 0usize;
+    for (id, name) in subs {
         if let Err(e) = refresh_subscription_impl(Arc::clone(&shared), id).await {
+            failed_count += 1;
             if first_err.is_none() {
-                first_err = Some(e);
+                first_err = Some((name, e));
             }
         }
     }
-    if let Some(e) = first_err {
-        Err(e)
+    if let Some((name, e)) = first_err {
+        let short = format_subscription_error_short(&e);
+        if failed_count > 1 {
+            Err(format!("{name}: {short} (и ещё {})", failed_count - 1))
+        } else {
+            Err(format!("{name}: {short}"))
+        }
     } else {
         Ok(())
     }

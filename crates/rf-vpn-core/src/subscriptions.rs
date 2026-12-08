@@ -1001,8 +1001,8 @@ pub async fn fetch_subscription_with_fallback(
         Err(e) => e,
     };
 
-    // If INCY profile got an unusable/rejected response directly, retry once with Happ UA
-    if opts.ua_profile.eq_ignore_ascii_case("incy") {
+    // If INCY profile got an unusable/rejected response directly (not HWID limit), retry once with Happ UA
+    if opts.ua_profile.eq_ignore_ascii_case("incy") && !direct_err.contains("Превышен лимит") {
         if let Ok((body, count, userinfo, profile_title, update_interval_hours)) =
             fetch_once(sub_url.trim(), None, 12, "Happ/4.8.11", opts.device_hwid, None).await
         {
@@ -1016,6 +1016,12 @@ pub async fn fetch_subscription_with_fallback(
                 update_interval_hours,
             });
         }
+    }
+
+    // If the subscription server responded and explicitly rejected the client/HWID,
+    // retrying via DoH or local proxy will only produce the exact same rejection.
+    if is_server_rejection_error(&direct_err) {
+        return Err(format_subscription_error_short(&direct_err));
     }
 
     // Attempt 1b: Bypass ISP DNS poisoning & IPv6 blackholes via DoH IPv4 override
@@ -1100,16 +1106,58 @@ pub async fn fetch_subscription_with_fallback(
                 });
             }
             Err(proxy_err) => {
+                let d_clean = format_subscription_error_short(&direct_err);
+                let p_clean = format_subscription_error_short(&proxy_err);
+                if p_clean == d_clean || is_server_rejection_error(&p_clean) {
+                    return Err(p_clean);
+                }
                 return Err(format!(
-                    "Не удалось скачать ни напрямую ({direct_err}), ни через прокси ({proxy_err})"
+                    "Не удалось обновить: {d_clean} (через прокси: {p_clean})"
                 ));
             }
         }
     }
 
     Err(format!(
-        "Прямая загрузка не удалась ({direct_err}). Включите VPN для автоматического fallback через прокси."
+        "Не удалось загрузить: {}",
+        format_subscription_error_short(&direct_err)
     ))
+}
+
+const ERR_HWID_LIMIT: &str = "Превышен лимит устройств (HWID). Смените HWID в настройках.";
+const ERR_HWID_REJECTED: &str = "Сервер отклонил HWID. Смените HWID или User-Agent.";
+
+pub fn is_server_rejection_error(err: &str) -> bool {
+    err.contains("Превышен лимит")
+        || err.contains("Сервер отклонил")
+        || err.contains("отклонил клиент")
+        || err.contains("x-hwid-max-devices-reached")
+        || err.contains("Clash YAML")
+        || err.contains("Clash/Mihomo")
+        || err.contains("HTTP 401")
+        || err.contains("HTTP 403")
+        || err.contains("HTTP 404")
+        || err.contains("HTTP 410")
+}
+
+pub fn format_subscription_error_short(raw: &str) -> String {
+    let cleaned = crate::parser::strip_emojis_and_symbols(raw);
+    let low = cleaned.to_lowercase();
+    if low.contains("x-hwid-max-devices-reached")
+        || low.contains("превышен лимит устройств")
+        || low.contains("превышен лимит подключ")
+    {
+        return ERR_HWID_LIMIT.to_string();
+    }
+    if low.contains("x-hwid-not-supported") || low.contains("отклонил hwid") {
+        return ERR_HWID_REJECTED.to_string();
+    }
+    let clipped: String = cleaned.chars().take(140).collect();
+    if clipped.len() < cleaned.len() {
+        format!("{}…", clipped.trim_end())
+    } else {
+        clipped
+    }
 }
 
 fn header_utf8<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -1221,12 +1269,12 @@ async fn fetch_once(
 
     if !status.is_success() {
         if hwid_limit_reached {
-            return Err(format!("HTTP {status} (превышен лимит устройств HWID)"));
+            return Err(ERR_HWID_LIMIT.to_string());
         }
         if hwid_not_supported {
-            return Err(format!("HTTP {status} (сервер требует или отклонил HWID)"));
+            return Err(ERR_HWID_REJECTED.to_string());
         }
-        return Err(format!("HTTP {status}"));
+        return Err(format!("Ошибка сервера: HTTP {}", status.as_u16()));
     }
 
     let body = resp
@@ -1241,9 +1289,11 @@ async fn fetch_once(
 
     let nodes = parse_subscription_text(&body).map_err(|parse_err| {
         if hwid_limit_reached {
-            format!("Превышен лимит устройств по HWID (x-hwid-max-devices-reached). {parse_err}")
+            ERR_HWID_LIMIT.to_string()
+        } else if hwid_not_supported {
+            ERR_HWID_REJECTED.to_string()
         } else {
-            parse_err
+            format_subscription_error_short(&parse_err)
         }
     })?;
     Ok((
@@ -1506,5 +1556,17 @@ mod tests {
         .expect("ambi://import?url=...");
         assert_eq!(r2.fetch_url, "https://sub.example.invalid/two");
         assert_eq!(r2.suggested_name.as_deref(), Some("AmbiSub"));
+    }
+
+    #[test]
+    fn formats_verbose_legacy_hwid_error_cleanly_without_emoji() {
+        let legacy = "Не удалось скачать ни напрямую (Превышен лимит устройств по HWID (x-hwid-max-devices-reached). Сервер подписки отклонил клиент («📱 Превышен лимит подключённых устройств»). Попробуйте сменить профиль User-Agent или HWID.), ни через прокси (Превышен лимит устройств по HWID (x-hwid-max-devices-reached).)";
+        let short = format_subscription_error_short(legacy);
+        assert_eq!(
+            short,
+            "Превышен лимит устройств (HWID). Смените HWID в настройках."
+        );
+        assert!(is_server_rejection_error(&short));
+        assert!(!short.contains('📱'));
     }
 }

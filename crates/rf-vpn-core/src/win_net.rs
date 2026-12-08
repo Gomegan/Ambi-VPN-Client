@@ -568,7 +568,15 @@ fn append_win_log(log_path: Option<&Path>, line: &str) {
 /// Must ONLY be called in the background `runner` subcommand, never in CLI commands.
 pub fn detach_console() {
     unsafe {
-        let _ = windows::Win32::System::Console::FreeConsole();
+        use windows::Win32::System::Console::{
+            FreeConsole, SetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let _ = FreeConsole();
+        // Clear stale ConDrv handles left in PEB standard slots after FreeConsole(),
+        // preventing ERROR_NOT_SUPPORTED (os error 50) when spawning child processes.
+        let _ = SetStdHandle(STD_INPUT_HANDLE, HANDLE::default());
+        let _ = SetStdHandle(STD_OUTPUT_HANDLE, HANDLE::default());
+        let _ = SetStdHandle(STD_ERROR_HANDLE, HANDLE::default());
     }
 }
 

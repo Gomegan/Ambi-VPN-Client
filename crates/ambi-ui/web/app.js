@@ -142,7 +142,7 @@
     if (!availableUpdate || updateInstalling) return;
     updateInstalling = true;
     renderUpdateBanner();
-    showNotice(false, `Загрузка обновления Ambi v${availableUpdate.latest_version}…`);
+    showNotice(false, `Загрузка обновления Ambi v${availableUpdate.latestVersion}…`);
     try {
       await rpc("install_update", { info: availableUpdate });
     } catch (e) {
@@ -159,7 +159,7 @@
       return;
     }
     $("update-banner-text").textContent =
-      `Доступно обновление Ambi v${availableUpdate.latest_version} (текущая v${availableUpdate.current_version})`;
+      `Доступно обновление Ambi v${availableUpdate.latestVersion} (текущая v${availableUpdate.currentVersion})`;
     const btn = $("update-banner-btn");
     btn.disabled = updateInstalling;
     btn.textContent = updateInstalling ? "Установка…" : "Обновить";
@@ -560,7 +560,7 @@
               </div>
               <div style="font-size:12px;color:var(--text-secondary)">${esc(subText)}</div>
               ${quotaHtml}
-              ${s.last_error ? `<div style="font-size:12px;color:var(--danger-text)">${esc(s.last_error)}</div>` : ""}
+              ${s.last_error ? `<div class="sub-error">${esc(s.last_error)}</div>` : ""}
             </div>
           `;
         }
@@ -1102,7 +1102,7 @@
     }
 
     const updBtnHtml = availableUpdate
-      ? `<button id="btn-about-upd" type="button" class="btn btn-primary btn-sm" ${updateInstalling ? "disabled" : ""}>${updateInstalling ? "Установка…" : `Обновить до v${esc(availableUpdate.latest_version)}`}</button>`
+      ? `<button id="btn-about-upd" type="button" class="btn btn-primary btn-sm" ${updateInstalling ? "disabled" : ""}>${updateInstalling ? "Установка…" : `Обновить до v${esc(availableUpdate.latestVersion)}`}</button>`
       : `<button id="btn-about-check" type="button" class="btn btn-sm" ${updateChecking ? "disabled" : ""}>${updateChecking ? "Проверка…" : "Проверить обновления"}</button>`;
 
     html += `
@@ -1204,7 +1204,7 @@
           availableUpdate = upd;
           updateDismissed = false;
           renderUpdateBanner();
-          showNotice(false, `Доступно обновление Ambi v${upd.latest_version}`);
+          showNotice(false, `Доступно обновление Ambi v${upd.latestVersion}`);
         } else {
           availableUpdate = null;
           showNotice(false, `Установлена последняя версия Ambi v${appVersion}`);
@@ -1477,9 +1477,9 @@
     const renderProcs = (root) => {
       const q = search.trim().toLowerCase();
       const filtered = procs.filter((p) => {
-        if (!showSystem && p.is_system) return false;
+        if (!showSystem && p.isSystem) return false;
         if (!q) return true;
-        return p.display_name.toLowerCase().includes(q) || p.exe_name.toLowerCase().includes(q);
+        return (p.displayName || "").toLowerCase().includes(q) || (p.exeName || "").toLowerCase().includes(q);
       });
       const listEl = root.querySelector(".picker-list");
       if (filtered.length === 0) {
@@ -1487,13 +1487,13 @@
         return;
       }
       listEl.innerHTML = filtered.map((p) => `
-        <button type="button" class="picker-item" data-exe="${esc(p.exe_name)}" data-lbl="${esc(p.display_name)}">
-          <img class="app-icon-img" src="http://ambi.localhost/icon/${encodeURIComponent(p.exe_name)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">
+        <button type="button" class="picker-item" data-exe="${esc(p.exeName)}" data-lbl="${esc(p.displayName)}">
+          <img class="app-icon-img" src="http://ambi.localhost/icon/${encodeURIComponent(p.exeName)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">
           <div style="flex:1;min-width:0">
-            <div class="row-title">${esc(p.display_name)}</div>
-            <div class="row-sub">${esc(p.exe_name)}</div>
+            <div class="row-title">${esc(p.displayName)}</div>
+            <div class="row-sub">${esc(p.exeName)}</div>
           </div>
-          ${p.is_system ? `<span class="badge">Системный</span>` : ""}
+          ${p.isSystem ? `<span class="badge">Системный</span>` : ""}
         </button>
       `).join("");
       listEl.querySelectorAll("[data-exe]").forEach((b) => {

@@ -15,19 +15,46 @@ pub fn is_placeholder_endpoint(server: &str, port: u16) -> bool {
     cleaned.is_empty() || cleaned == "0.0.0.0" || cleaned == "::" || port <= 1
 }
 
-fn sanitize_placeholder_label(raw: &str) -> String {
-    let compact: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+fn is_emoji_or_pictograph(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x200B..=0x200F
+            | 0x20E3
+            | 0x2300..=0x23FF
+            | 0x2600..=0x27BF
+            | 0x2B00..=0x2BFF
+            | 0xFE0E..=0xFE0F
+            | 0x1F000..=0x1FAFF
+    )
+}
+
+pub fn strip_emojis_and_symbols(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_control() || is_emoji_or_pictograph(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ");
-    let clipped: String = compact.chars().take(120).collect();
+        .join(" ")
+}
+
+fn sanitize_placeholder_label(raw: &str) -> String {
+    let compact = strip_emojis_and_symbols(raw);
+    let trimmed = compact.trim_matches(|c: char| {
+        matches!(c, '|' | '•' | '·' | '—' | '–' | '-' | ':' | '/' | '!' | ' ')
+    });
+    let clipped: String = trimmed.chars().take(80).collect();
+    let clipped = clipped.trim();
     if clipped.is_empty() {
         "неизвестная причина".to_string()
     } else {
-        clipped
+        clipped.to_string()
     }
 }
 
@@ -107,13 +134,11 @@ pub fn parse_subscription_text(raw: &str) -> Result<Vec<Node>, String> {
     if nodes.is_empty() {
         if let Some(first_label) = placeholders.first() {
             let clean = sanitize_placeholder_label(first_label);
-            return Err(format!(
-                "Сервер подписки отклонил клиент («{clean}»). Попробуйте сменить профиль User-Agent или HWID."
-            ));
+            return Err(format!("Сервер отклонил запрос: {clean}"));
         }
         if trimmed.starts_with("proxies:") || trimmed.contains("\nproxies:") {
             return Err(
-                "Сервер вернул Clash/Mihomo YAML (обычно для FlClash). Переключите профиль User-Agent на Happ, v2rayN или Hiddify."
+                "Сервер вернул формат Clash YAML. Смените профиль User-Agent на Happ или v2rayN."
                     .to_string(),
             );
         }
@@ -1682,6 +1707,16 @@ mod tests {
     }
 
     #[test]
+    fn strips_emojis_from_placeholder_rejection_reason() {
+        let encoded = STANDARD.encode(
+            "vless://00000000-0000-0000-0000-000000000000@0.0.0.0:1#%F0%9F%93%B1%20%D0%9F%D1%80%D0%B5%D0%B2%D1%8B%D1%88%D0%B5%D0%BD%20%D0%BB%D0%B8%D0%BC%D0%B8%D1%82%20%D1%83%D1%81%D1%82%D1%80%D0%BE%D0%B9%D1%81%D1%82%D0%B2",
+        );
+        let err = parse_subscription_text(&encoded).unwrap_err();
+        assert_eq!(err, "Сервер отклонил запрос: Превышен лимит устройств");
+        assert!(!err.contains('📱'), "emoji should be stripped: {err}");
+    }
+
+    #[test]
     fn filters_placeholder_nodes_when_real_nodes_present() {
         let raw = "\
 vless://00000000-0000-0000-0000-000000000000@0.0.0.0:1#Info\n\
@@ -1697,7 +1732,7 @@ hy2://pass@fi.example.invalid:443#FI-Voice\n";
     fn rejects_clash_yaml_with_clear_hint() {
         let yaml = "proxies:\n  - name: DE\n    type: vless\n    server: de.example.invalid\n    port: 443\n";
         let err = parse_subscription_text(yaml).unwrap_err();
-        assert!(err.contains("Clash/Mihomo YAML"), "unexpected err: {err}");
+        assert!(err.contains("Clash YAML"), "unexpected err: {err}");
     }
 
     #[test]

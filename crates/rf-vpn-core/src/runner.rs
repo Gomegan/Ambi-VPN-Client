@@ -442,7 +442,8 @@ pub fn validate_configs(paths: &Paths, check_xray: bool) -> Result<(), String> {
     sb_cmd
         .args(["check", "--disable-color", "-c"])
         .arg(&paths.singbox_cfg)
-        .current_dir(&paths.root);
+        .current_dir(&paths.root)
+        .stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -463,7 +464,8 @@ pub fn validate_configs(paths: &Paths, check_xray: bool) -> Result<(), String> {
         xr_cmd
             .args(["run", "-test", "-c"])
             .arg(&paths.xray_cfg)
-            .current_dir(&paths.root);
+            .current_dir(&paths.root)
+            .stdin(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1103,6 +1105,7 @@ fn run_runner_inner(
         cmd.args(["run", "-c"])
             .arg(&paths.xray_cfg)
             .current_dir(&paths.root)
+            .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file));
         #[cfg(windows)]
@@ -1126,6 +1129,7 @@ fn run_runner_inner(
         .args(["run", "--disable-color", "-c"])
         .arg(&paths.singbox_cfg)
         .current_dir(&paths.root)
+        .stdin(Stdio::null())
         .stdout(Stdio::from(sb_log))
         .stderr(Stdio::from(sb_err));
     #[cfg(windows)]
@@ -1275,6 +1279,7 @@ pub fn spawn_tunnel_for_service(
         cmd.args(["run", "-c"])
             .arg(&paths.xray_cfg)
             .current_dir(&paths.root)
+            .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file));
         #[cfg(windows)]
@@ -1300,6 +1305,7 @@ pub fn spawn_tunnel_for_service(
         .args(["run", "--disable-color", "-c"])
         .arg(&paths.singbox_cfg)
         .current_dir(&paths.root)
+        .stdin(Stdio::null())
         .stdout(Stdio::from(sb_log))
         .stderr(Stdio::from(sb_err));
     #[cfg(windows)]
