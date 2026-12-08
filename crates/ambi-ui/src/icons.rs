@@ -49,9 +49,9 @@ const MASCOT_BYPASS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBo
   <circle cx="324" cy="272" r="18" fill="#18181c"/>
 </svg>"##;
 
-pub const AI_STAR_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#9cc8f5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2z"/></svg>"##;
-
 pub const GLOBE_ROUTE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#a8adb8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M12 3a13 13 0 0 1 0 18"/><path d="M12 3a13 13 0 0 0 0 18"/></svg>"##;
+
+pub const APP_DEFAULT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#9ba1ae" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18"/><circle cx="6.5" cy="6.5" r="0.8" fill="#9ba1ae" stroke="none"/><circle cx="9.5" cy="6.5" r="0.8" fill="#9ba1ae" stroke="none"/></svg>"##;
 
 pub fn mascot_svg_bytes(state: MascotState) -> &'static [u8] {
     match state {

@@ -26,6 +26,13 @@
   const dialogTitle = $("dialog-title");
   const dialogBody = $("dialog-body");
 
+  const SVG_GEAR = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
+  const SVG_SPEEDOMETER = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/><circle cx="12" cy="14" r="1.4" fill="currentColor" stroke="none"/></svg>`;
+  const SVG_REFRESH = `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 4.5v4h-4"/><path d="M3.5 15.5v-4h4"/><path d="M5.1 7.3A6.5 6.5 0 0 1 16 8.5"/><path d="M14.9 12.7A6.5 6.5 0 0 1 4 11.5"/></svg>`;
+  const SVG_CLOSE = `<svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>`;
+  const SVG_TOAST_INFO = `<svg width="18" height="18" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="9" fill="#2f8bf0"/><rect x="9.1" y="8.8" width="1.8" height="5.8" rx="0.9" fill="#ffffff"/><circle cx="10" cy="6.1" r="1.05" fill="#ffffff"/></svg>`;
+  const SVG_TOAST_ERR = `<svg width="18" height="18" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="9" fill="#d94b4b"/><rect x="9.1" y="5.4" width="1.8" height="5.8" rx="0.9" fill="#ffffff"/><circle cx="10" cy="13.9" r="1.05" fill="#ffffff"/></svg>`;
+
   function esc(s) {
     return String(s ?? "")
       .replace(/&/g, "&amp;")
@@ -107,12 +114,14 @@
   function showNotice(isErr, text) {
     const bar = $("toast-bar");
     const txt = $("toast-text");
+    const ico = $("toast-icon");
     if (!text) {
       bar.hidden = true;
       return;
     }
     txt.textContent = text;
-    bar.className = `toast-bar ${isErr ? "is-err" : "is-ok"}`;
+    ico.innerHTML = isErr ? SVG_TOAST_ERR : SVG_TOAST_INFO;
+    bar.className = `toast-float ${isErr ? "is-err" : "is-ok"}`;
     bar.hidden = false;
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
@@ -120,7 +129,7 @@
     }, 5000);
   }
 
-  $("toast-close").addEventListener("click", () => {
+  $("toast-bar").addEventListener("click", () => {
     $("toast-bar").hidden = true;
   });
 
@@ -363,6 +372,10 @@
           <span id="hero-failover-badge" class="badge is-warn" ${snap.connected && snap.auto_failover_bypass ? "" : "hidden"}>Автообход активен</span>
         </div>
         <button id="btn-connect-cta" type="button" class="${ctaClass}" ${snap.busy ? "disabled" : ""}>${ctaLabel}</button>
+        <div class="segmented hero-policy">
+          <button type="button" class="seg-btn ${snap.route_policy === "variant_a" ? "is-active" : ""}" data-policy="variant_a">Только выбранные (${snap.variant_a_count})</button>
+          <button type="button" class="seg-btn ${snap.route_policy === "variant_b" ? "is-active" : ""}" data-policy="variant_b">Все, кроме исключений (${snap.variant_b_count})</button>
+        </div>
       </div>
 
       <div class="routes-grid">
@@ -384,8 +397,8 @@
             <div class="route-main">
               ${
                 aiCc
-                  ? `<img src="http://ambi.localhost/flag/${encodeURIComponent(aiCc)}.svg?ai=1" width="18" height="18" alt="">`
-                  : `<span class="badge">AI</span>`
+                  ? `<img src="http://ambi.localhost/flag/${encodeURIComponent(aiCc)}.svg" width="18" height="18" alt="">`
+                  : `<img src="http://ambi.localhost/flag/GLOBE.svg" width="18" height="18" alt="">`
               }
               <span>${esc(aiName)}</span>
             </div>
@@ -393,14 +406,6 @@
           </div>
           <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M7.5 4.5l5.5 5.5-5.5 5.5"/></svg>
         </button>
-      </div>
-
-      <div class="panel policy-bar">
-        <div class="segmented">
-          <button type="button" class="seg-btn ${snap.route_policy === "variant_a" ? "is-active" : ""}" data-policy="variant_a">Только выбранные (${snap.variant_a_count})</button>
-          <button type="button" class="seg-btn ${snap.route_policy === "variant_b" ? "is-active" : ""}" data-policy="variant_b">Все, кроме исключений (${snap.variant_b_count})</button>
-        </div>
-        <button id="btn-open-apps" type="button" class="btn btn-sm">Настроить</button>
       </div>
     `;
 
@@ -431,10 +436,6 @@
     $("card-route-ai").addEventListener("click", () => openNodePicker("ai"));
     el.querySelectorAll("[data-policy]").forEach((b) => {
       b.addEventListener("click", () => runAction("set_route_policy", { policy: b.dataset.policy }));
-    });
-    $("btn-open-apps").addEventListener("click", () => {
-      appsSubTab = "apps";
-      switchTab("apps");
     });
     $("btn-empty-add-sub")?.addEventListener("click", handleQuickAddSub);
     $("btn-reconnect-dirty")?.addEventListener("click", () => runAction("reconnect_tun"));
@@ -552,9 +553,9 @@
                 <span class="sub-title">${esc(s.name)}</span>
                 <div class="flex-row">
                   ${s.priority === "reserve" ? `<span class="badge is-warn">Резерв</span>` : ""}
-                  ${s.has_url ? `<button type="button" class="btn-square" data-sub-refresh="${esc(s.id)}" title="Обновить">↻</button>` : ""}
-                  <button type="button" class="btn-square" data-sub-edit="${esc(s.id)}" title="Настроить">⚙</button>
-                  <button type="button" class="btn-square is-danger" data-sub-del="${esc(s.id)}" data-sub-name="${esc(s.name)}" title="Удалить">✕</button>
+                  ${s.has_url ? `<button type="button" class="btn-square" data-sub-refresh="${esc(s.id)}" title="Обновить">${SVG_REFRESH}</button>` : ""}
+                  <button type="button" class="btn-square" data-sub-edit="${esc(s.id)}" title="Настроить">${SVG_GEAR}</button>
+                  <button type="button" class="btn-square is-danger" data-sub-del="${esc(s.id)}" data-sub-name="${esc(s.name)}" title="Удалить">${SVG_CLOSE}</button>
                 </div>
               </div>
               <div style="font-size:12px;color:var(--text-secondary)">${esc(subText)}</div>
@@ -628,14 +629,14 @@
         html += `
           <div class="server-card ${selected ? "is-selected" : ""}" data-select-node="${esc(n.tag)}">
             <div class="server-top">
-              <img src="http://ambi.localhost/flag/${encodeURIComponent(n.countryCode)}.svg${n.role === "aius" ? "?ai=1" : ""}" width="20" height="20" alt="">
+              <img src="http://ambi.localhost/flag/${encodeURIComponent(n.countryCode)}.svg" width="20" height="20" alt="">
               <div class="server-info">
                 <div class="server-name">${esc(n.displayName)}</div>
                 <div class="server-sub">${esc(n.subscriptionName)} · ${esc(n.protocol.toUpperCase())}</div>
               </div>
               <div class="flex-row" style="flex-shrink:0">
-                <button type="button" class="btn-square" data-test-node="${esc(n.tag)}" ${scanning ? "disabled" : ""} title="Тест скорости">⚡</button>
-                <button type="button" class="btn-square" data-role-node="${esc(n.key)}" data-role-name="${esc(n.displayName)}" data-role-cur="${esc(n.overrideRole)}" title="Роль сервера">⚙</button>
+                <button type="button" class="btn-square" data-test-node="${esc(n.tag)}" ${scanning ? "disabled" : ""} title="Тест скорости">${SVG_SPEEDOMETER}</button>
+                <button type="button" class="btn-square" data-role-node="${esc(n.key)}" data-role-name="${esc(n.displayName)}" data-role-cur="${esc(n.overrideRole)}" title="Роль сервера">${SVG_GEAR}</button>
               </div>
             </div>
             <div class="server-meta">
@@ -773,15 +774,19 @@
           <button type="button" class="seg-btn ${snap.route_policy === "variant_b" ? "is-active" : ""}" data-policy="variant_b">Все, кроме исключений (${snap.variant_b_count})</button>
         </div>
 
-        <div class="flex-row">
-          <button id="btn-running-procs" type="button" class="btn btn-primary btn-sm">Запущенные процессы…</button>
-          <button id="btn-pick-exe" type="button" class="btn btn-sm">Выбрать .exe</button>
-          <button id="btn-pick-folder" type="button" class="btn btn-sm">Выбрать папку</button>
-          <span style="margin-left:8px;font-size:12px;color:var(--text-muted)">Наборы:</span>
-          <button type="button" class="btn btn-sm" data-preset="browsers">+ Браузеры</button>
-          <button type="button" class="btn btn-sm" data-preset="messengers">+ Мессенджеры</button>
-          <button type="button" class="btn btn-sm" data-preset="terminals">+ Терминалы</button>
-          <button type="button" class="btn btn-sm" data-preset="games">+ Игры</button>
+        <div class="apps-actions-col">
+          <div class="flex-row">
+            <button id="btn-running-procs" type="button" class="btn btn-primary btn-sm">Запущенные процессы…</button>
+            <button id="btn-pick-exe" type="button" class="btn btn-sm">Выбрать .exe</button>
+            <button id="btn-pick-folder" type="button" class="btn btn-sm">Выбрать папку</button>
+          </div>
+          <div class="presets-row">
+            <span style="font-size:12px;color:var(--text-muted);white-space:nowrap">Наборы:</span>
+            <button type="button" class="btn btn-sm" data-preset="browsers">+ Браузеры</button>
+            <button type="button" class="btn btn-sm" data-preset="messengers">+ Мессенджеры</button>
+            <button type="button" class="btn btn-sm" data-preset="terminals">+ Терминалы</button>
+            <button type="button" class="btn btn-sm" data-preset="games">+ Игры</button>
+          </div>
         </div>
       `;
 
@@ -793,7 +798,7 @@
           const isFolder = item.kind === "process_path_regex";
           const iconHtml = isFolder
             ? `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#9ba1ae" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`
-            : `<img class="app-icon-img" src="http://ambi.localhost/icon/${encodeURIComponent(item.pattern)}.png" onerror="this.style.visibility='hidden'" alt="">`;
+            : `<img class="app-icon-img" src="http://ambi.localhost/icon/${encodeURIComponent(item.pattern)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">`;
           const subKind = isFolder ? "Все .exe в папке" : item.pattern;
           html += `
             <div class="panel-row">
@@ -806,7 +811,7 @@
               </div>
               <div class="row-actions">
                 <input type="checkbox" class="switch-input" data-toggle-app="${esc(item.id)}" ${item.enabled ? "checked" : ""}>
-                <button type="button" class="btn-square is-danger" data-del-app="${esc(item.id)}" title="Удалить">✕</button>
+                <button type="button" class="btn-square is-danger" data-del-app="${esc(item.id)}" title="Удалить">${SVG_CLOSE}</button>
               </div>
             </div>
           `;
@@ -1273,7 +1278,7 @@
         const g = geminiBadgeLabel(m);
         h += `
           <button type="button" class="picker-item ${currentSel === n.tag ? "is-selected" : ""}" data-pick-tag="${esc(n.tag)}">
-            <img src="http://ambi.localhost/flag/${encodeURIComponent(n.countryCode)}.svg${isAi ? "?ai=1" : ""}" width="20" height="20" alt="">
+            <img src="http://ambi.localhost/flag/${encodeURIComponent(n.countryCode)}.svg" width="20" height="20" alt="">
             <div style="flex:1;min-width:0">
               <div class="row-title">${esc(n.displayName)}</div>
               <div class="row-sub">${esc(n.subscriptionName)}</div>
@@ -1483,7 +1488,7 @@
       }
       listEl.innerHTML = filtered.map((p) => `
         <button type="button" class="picker-item" data-exe="${esc(p.exe_name)}" data-lbl="${esc(p.display_name)}">
-          <img class="app-icon-img" src="http://ambi.localhost/icon/${encodeURIComponent(p.exe_name)}.png" onerror="this.style.visibility='hidden'" alt="">
+          <img class="app-icon-img" src="http://ambi.localhost/icon/${encodeURIComponent(p.exe_name)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">
           <div style="flex:1;min-width:0">
             <div class="row-title">${esc(p.display_name)}</div>
             <div class="row-sub">${esc(p.exe_name)}</div>

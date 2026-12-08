@@ -30,7 +30,7 @@ use controller::{
     ResolvedRoutesCache, SharedApp, APP_VERSION,
 };
 use flags::flag_svg_bytes;
-use icons::{mascot_svg_bytes, MascotState};
+use icons::{mascot_svg_bytes, MascotState, APP_DEFAULT_SVG};
 use platform::{
     acquire_single_instance, apply_win32_chrome_to_tao_window, extract_deeplink_from_args,
     install_panic_hook, SingleInstanceGuard,
@@ -55,7 +55,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Window, WindowBuilder};
 use win32_tray::{spawn_win32_tray, TrayCommand};
 use wry::http::{header::CONTENT_TYPE, Response, StatusCode};
-use wry::{WebContext, WebView, WebViewBuilder};
+use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_CSS: &str = include_str!("../web/app.css");
@@ -216,17 +216,19 @@ fn handle_custom_protocol(
             Cow::Borrowed(mascot_svg_bytes(state)),
         );
     }
+    if path == "/icon-default.svg" {
+        return build_http_response(
+            StatusCode::OK,
+            "image/svg+xml; charset=utf-8",
+            Cow::Borrowed(APP_DEFAULT_SVG),
+        );
+    }
     if let Some(rest) = path.strip_prefix("/flag/") {
-        let ai_fallback = req
-            .uri()
-            .query()
-            .map(|q| q.contains("ai=1"))
-            .unwrap_or(false);
         let code = rest.strip_suffix(".svg").unwrap_or(rest);
         return build_http_response(
             StatusCode::OK,
             "image/svg+xml; charset=utf-8",
-            Cow::Borrowed(flag_svg_bytes(code, ai_fallback)),
+            Cow::Borrowed(flag_svg_bytes(code)),
         );
     }
     if let Some(rest) = path.strip_prefix("/icon/") {
@@ -238,7 +240,11 @@ fn handle_custom_protocol(
         if let Some(png) = get_app_icon_png(&decoded, &shared.app_icons_cache) {
             return build_http_response(StatusCode::OK, "image/png", Cow::Owned(png));
         }
-        return build_http_response(StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(b""));
+        return build_http_response(
+            StatusCode::OK,
+            "image/svg+xml; charset=utf-8",
+            Cow::Borrowed(APP_DEFAULT_SVG),
+        );
     }
     build_http_response(StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(b"Not Found"))
 }
@@ -268,6 +274,9 @@ fn create_main_window(
     let webview = WebViewBuilder::new_with_web_context(web_context)
         .with_background_color((13, 13, 15, 255))
         .with_devtools(cfg!(debug_assertions))
+        .with_additional_browser_args(
+            "--disable-extensions --disable-background-networking --disable-component-update --disable-sync --disable-features=msEdgeOnRamp,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions --js-flags=--max-old-space-size=64",
+        )
         .with_custom_protocol("ambi".into(), move |_id, req| {
             handle_custom_protocol(&shared_proto, req)
         })

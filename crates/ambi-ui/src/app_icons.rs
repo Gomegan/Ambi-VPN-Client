@@ -275,6 +275,37 @@ pub fn resolve_exe_path(
         }
     }
 
+    if exe_name.eq_ignore_ascii_case("msedge.exe") {
+        for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+            if let Some(pf) = std::env::var_os(env_key) {
+                let edge_path = PathBuf::from(pf)
+                    .join("Microsoft")
+                    .join("Edge")
+                    .join("Application")
+                    .join("msedge.exe");
+                if edge_path.is_file() {
+                    return Some(edge_path);
+                }
+            }
+        }
+    }
+
+    if exe_name.eq_ignore_ascii_case("pwsh.exe") {
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(pf) = std::env::var_os(env_key) {
+                for sub in ["7", "7-preview"] {
+                    let pwsh_path = PathBuf::from(&pf)
+                        .join("PowerShell")
+                        .join(sub)
+                        .join("pwsh.exe");
+                    if pwsh_path.is_file() {
+                        return Some(pwsh_path);
+                    }
+                }
+            }
+        }
+    }
+
     None
 }
 

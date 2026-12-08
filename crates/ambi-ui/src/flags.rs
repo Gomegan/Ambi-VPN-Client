@@ -1,4 +1,4 @@
-use crate::icons::{AI_STAR_SVG, GLOBE_ROUTE_SVG};
+use crate::icons::GLOBE_ROUTE_SVG;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -57,7 +57,7 @@ fn build_flag_cache() -> HashMap<&'static str, &'static [u8]> {
     map
 }
 
-pub fn flag_svg_bytes(country_code: &str, fallback_ai: bool) -> &'static [u8] {
+pub fn flag_svg_bytes(country_code: &str) -> &'static [u8] {
     let norm = match country_code.trim().to_ascii_uppercase().as_str() {
         "UK" => "GB".to_string(),
         other => other.to_string(),
@@ -65,8 +65,6 @@ pub fn flag_svg_bytes(country_code: &str, fallback_ai: bool) -> &'static [u8] {
     let cache = FLAG_CACHE.get_or_init(build_flag_cache);
     if let Some(bytes) = cache.get(norm.as_str()) {
         bytes
-    } else if fallback_ai {
-        AI_STAR_SVG
     } else {
         GLOBE_ROUTE_SVG
     }

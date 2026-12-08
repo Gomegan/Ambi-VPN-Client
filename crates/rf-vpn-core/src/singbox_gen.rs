@@ -574,7 +574,7 @@ fn generate_singbox_config_inner(
     let plan = build_selector_plan(nodes, state)?;
 
     let (urltest_interval, urltest_idle_timeout) = match target {
-        ConfigTarget::Android => ("10m", "3m"),
+        ConfigTarget::Android => ("10m", "15m"),
         ConfigTarget::Desktop { .. } => ("3m", "10m"),
     };
 
@@ -1521,7 +1521,13 @@ mod tests {
             .find(|o| o["tag"] == "auto-eu")
             .unwrap();
         assert_eq!(auto_eu["interval"], "10m");
-        assert_eq!(auto_eu["idle_timeout"], "3m");
+        assert_eq!(auto_eu["idle_timeout"], "15m");
+        // sing-box enforces interval <= idle_timeout on urltest outbounds
+        let parse_mins = |s: &str| s.trim_end_matches('m').parse::<u32>().unwrap();
+        assert!(
+            parse_mins(auto_eu["interval"].as_str().unwrap())
+                <= parse_mins(auto_eu["idle_timeout"].as_str().unwrap())
+        );
 
         let route_rules = gen.config["route"]["rules"].as_array().unwrap();
         let ru_idx = route_rules
