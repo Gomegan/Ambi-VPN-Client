@@ -2,6 +2,7 @@ package com.ambi.vpn
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
@@ -17,6 +18,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -53,6 +55,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.ambi.vpn.core.AmbiRepository
+import com.ambi.vpn.core.AndroidUpdateInfo
+import com.ambi.vpn.core.AppUpdater
 import com.ambi.vpn.core.DiagnosticsReport
 import com.ambi.vpn.core.InstalledAppInfo
 import com.ambi.vpn.core.NodePublicView
@@ -74,6 +78,7 @@ import com.ambi.vpn.ui.screens.SettingsScreen
 import com.ambi.vpn.ui.theme.AmbiColors
 import com.ambi.vpn.ui.theme.AmbiTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -170,11 +175,119 @@ private fun AmbiAppShell(
     var diagnostics by remember { mutableStateOf<DiagnosticsReport?>(null) }
     var pendingBackupJson by remember { mutableStateOf<String?>(null) }
     var coldAutoConnectChecked by remember { mutableStateOf(false) }
+    var availableUpdate by remember { mutableStateOf<AndroidUpdateInfo?>(null) }
+    var updateChecking by remember { mutableStateOf(false) }
+    var updateInstalling by remember { mutableStateOf(false) }
+    var updateBannerDismissed by remember { mutableStateOf(false) }
+    var toastTimerJob by remember { mutableStateOf<Job?>(null) }
 
     fun showToast(msg: String) {
+        toastTimerJob?.cancel()
         scope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
-            snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Short)
+            toastTimerJob = launch {
+                delay(5_000L)
+                snackbarHostState.currentSnackbarData?.dismiss()
+            }
+            snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Indefinite)
+        }
+    }
+
+    fun checkForUpdates(manual: Boolean) {
+        if (updateChecking || updateInstalling) return
+        updateChecking = true
+        scope.launch {
+            runCatching { AppUpdater.checkForUpdate(snapshot?.mixedPort) }
+                .onSuccess { info ->
+                    updateChecking = false
+                    availableUpdate = info
+                    if (info != null) {
+                        updateBannerDismissed = false
+                        if (manual) showToast("Доступно обновление Ambi v${info.latestVersion}")
+                    } else if (manual) {
+                        showToast("Установлена последняя версия Ambi v${BuildConfig.VERSION_NAME}")
+                    }
+                }
+                .onFailure { err ->
+                    updateChecking = false
+                    if (manual) showToast("Не удалось проверить обновления: ${err.message}")
+                }
+        }
+    }
+
+    fun installAvailableUpdate() {
+        val info = availableUpdate ?: return
+        if (updateInstalling) return
+        updateInstalling = true
+        showToast("Загрузка обновления Ambi v${info.latestVersion}…")
+        scope.launch {
+            runCatching {
+                val apkFile = AppUpdater.downloadApk(context, info, snapshot?.mixedPort)
+                AppUpdater.launchApkInstaller(context, apkFile)
+            }.onFailure { err ->
+                showToast(err.message ?: "Ошибка загрузки обновления")
+            }
+            updateInstalling = false
+        }
+    }
+
+    fun openAddSubscriptionFromClipboard() {
+        val cm = context.getSystemService(ClipboardManager::class.java)
+        val rawClip = cm?.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(context)
+            ?.toString()
+            ?.trim()
+            .orEmpty()
+
+        val low = rawClip.lowercase()
+        val looksLikeLink = low.startsWith("http://") ||
+            low.startsWith("https://") ||
+            low.startsWith("incy://") ||
+            low.startsWith("ambi://") ||
+            low.startsWith("happ://") ||
+            low.startsWith("vless://") ||
+            low.startsWith("vmess://") ||
+            low.startsWith("trojan://") ||
+            low.startsWith("ss://") ||
+            low.startsWith("hysteria2://") ||
+            low.startsWith("hy2://") ||
+            low.startsWith("tuic://") ||
+            low.startsWith("sing-box://") ||
+            low.startsWith("hiddify://") ||
+            low.startsWith("v2rayng://") ||
+            low.startsWith("v2raytun://") ||
+            low.startsWith("flclash://") ||
+            low.startsWith("clash://")
+
+        if (rawClip.isNotEmpty() && looksLikeLink) {
+            val isUrl = low.startsWith("http://") ||
+                low.startsWith("https://") ||
+                low.startsWith("incy://") ||
+                low.startsWith("ambi://") ||
+                low.startsWith("happ://")
+            val ua = if (low.startsWith("incy://")) "incy" else "happ"
+            showToast("Добавление подписки из буфера…")
+            scope.launch {
+                runCatching {
+                    repository.addSubscription(
+                        name = "",
+                        sourceType = if (isUrl) "url" else "raw",
+                        urlOrRaw = rawClip,
+                        uaProfile = ua,
+                        customUa = "",
+                        forceReserve = null,
+                    )
+                }.onSuccess {
+                    showToast("Подписка добавлена из буфера")
+                }.onFailure { err ->
+                    showToast(err.message ?: "Не удалось добавить подписку из буфера")
+                }
+            }
+        } else {
+            subError = null
+            activeModal = ActiveModal.SubscriptionForm(editSub = null)
         }
     }
 
@@ -286,6 +399,8 @@ private fun AmbiAppShell(
                 runCatching { repository.connectVpn() }
             }
         }
+        delay(3_000L)
+        checkForUpdates(manual = false)
     }
 
     LaunchedEffect(activeTab) {
@@ -394,6 +509,50 @@ private fun AmbiAppShell(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                val upd = availableUpdate
+                if (upd != null && !updateBannerDismissed) {
+                    androidx.compose.material3.Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = AmbiColors.BgSurface,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, AmbiColors.BorderAccent),
+                    ) {
+                        androidx.compose.foundation.layout.Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Доступно обновление v${upd.latestVersion}",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AmbiColors.TextPrimary,
+                                modifier = Modifier.weight(1f),
+                            )
+                            androidx.compose.material3.Button(
+                                onClick = { installAvailableUpdate() },
+                                enabled = !updateInstalling,
+                                shape = RoundedCornerShape(8.dp),
+                                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                                    containerColor = AmbiColors.AccentPrimary,
+                                ),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = if (updateInstalling) "Загрузка…" else "Обновить",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+                Box(modifier = Modifier.weight(1f).fillMaxSize()) {
             when (activeTab) {
                 MainTab.CONNECT -> ConnectScreen(
                     snapshot = snapshot,
@@ -415,12 +574,6 @@ private fun AmbiAppShell(
                                 .onFailure { showToast(it.message ?: "Ошибка переподключения") }
                         }
                     },
-                    onScenarioChange = { scenario ->
-                        scope.launch {
-                            runCatching { repository.setScenario(scenario) }
-                                .onFailure { showToast(it.message ?: "Не удалось переключить сценарий") }
-                        }
-                    },
                     onRoutePolicyChange = { policy ->
                         scope.launch {
                             runCatching { repository.setRoutePolicy(policy) }
@@ -432,16 +585,14 @@ private fun AmbiAppShell(
                     },
                     onOpenAppsTab = { activeTab = MainTab.APPS },
                     onOpenAddSubscription = {
-                        subError = null
-                        activeModal = ActiveModal.SubscriptionForm(editSub = null)
+                        openAddSubscriptionFromClipboard()
                     },
                 )
 
                 MainTab.SERVERS -> ServersScreen(
                     snapshot = snapshot,
                     onOpenAddSubscription = {
-                        subError = null
-                        activeModal = ActiveModal.SubscriptionForm(editSub = null)
+                        openAddSubscriptionFromClipboard()
                     },
                     onOpenEditSubscription = { sub ->
                         subError = null
@@ -537,6 +688,9 @@ private fun AmbiAppShell(
                     autoConnectOnLaunch = autoConnectOnLaunch,
                     geoUpdating = geoUpdating,
                     diagnostics = diagnostics,
+                    availableUpdate = availableUpdate,
+                    updateChecking = updateChecking,
+                    updateInstalling = updateInstalling,
                     onSetStack = { stack ->
                         val dns = snapshot?.directDns ?: "77.88.8.8"
                         scope.launch {
@@ -601,8 +755,12 @@ private fun AmbiAppShell(
                             diagnostics = runCatching { repository.readDiagnostics(140) }.getOrNull()
                         }
                     },
+                    onCheckForUpdate = { checkForUpdates(manual = true) },
+                    onInstallUpdate = { installAvailableUpdate() },
                     onToastMessage = { msg -> showToast(msg) },
                 )
+            }
+                }
             }
         }
     }

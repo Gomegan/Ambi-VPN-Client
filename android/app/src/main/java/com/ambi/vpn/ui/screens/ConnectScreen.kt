@@ -64,7 +64,6 @@ fun ConnectScreen(
     initError: String?,
     onToggleConnect: () -> Unit,
     onReconnect: () -> Unit,
-    onScenarioChange: (String) -> Unit,
     onRoutePolicyChange: (String) -> Unit,
     onOpenPicker: (PickerTarget) -> Unit,
     onOpenAppsTab: () -> Unit,
@@ -157,6 +156,9 @@ fun ConnectScreen(
                             ),
                             color = AmbiColors.OkText,
                         )
+                        if (activeScenario == TrafficScenarios.BYPASS) {
+                            AmbiBadge(text = "Автообход", tone = BadgeTone.WARN)
+                        }
                         if (tunnelState.hasXrayBridge) {
                             AmbiBadge(text = "Hybrid Xray", tone = BadgeTone.NEUTRAL)
                         }
@@ -194,17 +196,6 @@ fun ConnectScreen(
                         fontWeight = FontWeight.Bold,
                     )
                 }
-
-                Spacer(Modifier.height(2.dp))
-
-                AmbiSegmentedControl(
-                    items = listOf(
-                        TrafficScenarios.NORMAL to "Обычный",
-                        TrafficScenarios.BYPASS to "Обход блокировок",
-                    ),
-                    selected = activeScenario,
-                    onSelect = onScenarioChange,
-                )
             }
         }
 

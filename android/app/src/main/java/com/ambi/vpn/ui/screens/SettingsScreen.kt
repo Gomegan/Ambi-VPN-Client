@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ambi.vpn.BuildConfig
 import com.ambi.vpn.R
+import com.ambi.vpn.core.AndroidUpdateInfo
 import com.ambi.vpn.core.AppSnapshot
 import com.ambi.vpn.core.DiagnosticsReport
 import com.ambi.vpn.core.RuleAssetsSeeder
@@ -69,6 +70,9 @@ fun SettingsScreen(
     autoConnectOnLaunch: Boolean,
     geoUpdating: Boolean,
     diagnostics: DiagnosticsReport?,
+    availableUpdate: AndroidUpdateInfo?,
+    updateChecking: Boolean,
+    updateInstalling: Boolean,
     onSetStack: (String) -> Unit,
     onSaveDirectDns: (String) -> Unit,
     onSaveHwid: (String) -> Unit,
@@ -80,6 +84,8 @@ fun SettingsScreen(
     onTriggerImportBackup: () -> Unit,
     onRequestResetSettings: () -> Unit,
     onRefreshDiagnostics: () -> Unit,
+    onCheckForUpdate: () -> Unit,
+    onInstallUpdate: () -> Unit,
     onToastMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -198,6 +204,75 @@ fun SettingsScreen(
                             modifier = Modifier.weight(1f),
                         ) {
                             Text("Сбросить HWID", fontSize = 12.5.sp)
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = AmbiColors.BorderSubtle)
+
+                val mixedPort = snapshot.mixedPort ?: 17808
+                val proxyAddr = "127.0.0.1:$mixedPort"
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Локальные прокси-порты", fontSize = 13.sp, color = AmbiColors.TextPrimary)
+                    Text(
+                        text = if (snapshot.tunnelRunning && snapshot.mixedPort != null) {
+                            "Активен сейчас (HTTP и SOCKS5 на одном mixed-порту)"
+                        } else {
+                            "Порт по умолчанию (активируется при запуске VPN)"
+                        },
+                        fontSize = 12.sp,
+                        color = AmbiColors.TextSecondary,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "HTTP: $proxyAddr",
+                            fontSize = 12.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = AmbiColors.TextPrimary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText("Ambi HTTP Proxy", "http://$proxyAddr"))
+                                onToastMessage("HTTP-прокси http://$proxyAddr скопирован")
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text("Копировать", fontSize = 11.5.sp)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "SOCKS5: $proxyAddr",
+                            fontSize = 12.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = AmbiColors.TextPrimary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText("Ambi SOCKS5 Proxy", "socks5://$proxyAddr"))
+                                onToastMessage("SOCKS5-прокси socks5://$proxyAddr скопирован")
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text("Копировать", fontSize = 11.5.sp)
                         }
                     }
                 }
@@ -414,12 +489,49 @@ fun SettingsScreen(
             }
         }
 
-        Text(
-            text = "Ambi Android · v${BuildConfig.VERSION_NAME} · sing-box + Xray",
-            fontSize = 12.sp,
-            color = AmbiColors.TextMuted,
-            modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 2.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Ambi Android · v${BuildConfig.VERSION_NAME}",
+                fontSize = 12.sp,
+                color = AmbiColors.TextMuted,
+                modifier = Modifier.weight(1f),
+            )
+            if (availableUpdate != null) {
+                Button(
+                    onClick = onInstallUpdate,
+                    enabled = !updateInstalling,
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = if (updateInstalling) "Загрузка…" else "Обновить до v${availableUpdate.latestVersion}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onCheckForUpdate,
+                    enabled = !updateChecking,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = if (updateChecking) "Проверка…" else "Проверить обновления",
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+        }
     }
 }
 

@@ -43,6 +43,10 @@ use rf_vpn_core::subscriptions::{
     is_subscription_due_for_auto_update, normalize_ua_profile, resolve_subscription_input,
     SubscriptionFetchOptions,
 };
+use rf_vpn_core::updater::{
+    check_for_update, download_update_asset, launch_windows_update_and_prepare_exit,
+    ReleaseAssetKind, UpdateInfo,
+};
 use rf_vpn_core::win_net::{clear_system_proxy, detect_physical_nic, is_elevated, open_url_smart};
 use std::fs;
 use std::path::Path;
@@ -1725,6 +1729,60 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
         tray_log,
         report_text,
     }
+}
+
+/// Returns `Some((is_url, trimmed_text))` if clipboard text looks like a subscription URL/deeplink
+/// or a valid raw node list; `None` if clipboard is empty or unrelated text.
+pub fn try_classify_clipboard_subscription(raw: &str) -> Option<(bool, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("incy://")
+        || low.starts_with("ambi://")
+        || low.starts_with("happ://")
+    {
+        return Some((true, trimmed.to_string()));
+    }
+    if resolve_subscription_input(trimmed).is_ok() && !trimmed.contains('\n') {
+        return Some((true, trimmed.to_string()));
+    }
+    if parse_subscription_text(trimmed).is_ok() {
+        return Some((false, trimmed.to_string()));
+    }
+    None
+}
+
+pub async fn check_desktop_update_async(
+    shared: Arc<SharedApp>,
+) -> Result<Option<UpdateInfo>, String> {
+    let kind = if shared.paths.is_portable() {
+        ReleaseAssetKind::WindowsPortable
+    } else {
+        ReleaseAssetKind::WindowsSetup
+    };
+    let mixed = check_live_control(&shared.paths).map(|c| c.mixed_port);
+    check_for_update(APP_VERSION, kind, mixed).await
+}
+
+pub async fn download_and_launch_desktop_update(
+    shared: Arc<SharedApp>,
+    info: UpdateInfo,
+) -> Result<(), String> {
+    let mixed = check_live_control(&shared.paths).map(|c| c.mixed_port);
+    let updates_dir = shared.paths.runtime_dir.join("updates");
+    let dest = updates_dir.join(&info.asset_name);
+    let downloaded = download_update_asset(&info, &dest, mixed).await?;
+    let paths = shared.paths.clone();
+    let kind = info.kind;
+    tokio::task::spawn_blocking(move || {
+        launch_windows_update_and_prepare_exit(&paths, &downloaded, kind)
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока установки обновления: {e}"))?
 }
 
 #[cfg(test)]

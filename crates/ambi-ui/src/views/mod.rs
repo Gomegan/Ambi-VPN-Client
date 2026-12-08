@@ -27,6 +27,9 @@ pub struct UiViewCtx<'a> {
     pub modal: Option<&'a crate::state::Modal>,
     pub icon_handles: &'a std::collections::HashMap<String, iced::widget::image::Handle>,
     pub diagnostics_logs: &'a crate::controller::DiagnosticsLogs,
+    pub available_update: Option<&'a rf_vpn_core::updater::UpdateInfo>,
+    pub update_checking: bool,
+    pub update_installing: bool,
     pub snap: &'a AppSnapshot,
 }
 

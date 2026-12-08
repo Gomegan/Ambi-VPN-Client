@@ -18,6 +18,7 @@ pub mod service_ipc;
 pub mod singbox_gen;
 pub mod store;
 pub mod subscriptions;
+pub mod updater;
 #[cfg(windows)]
 pub mod win_net;
 pub mod xray_gen;

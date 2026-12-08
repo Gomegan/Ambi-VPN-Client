@@ -12,6 +12,7 @@ futures-util = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 tokio = { workspace = true }
 url = { workspace = true }
 
@@ -47,4 +48,3 @@ features = [
 [target.'cfg(not(windows))'.dependencies]
 reqwest = { workspace = true, features = ["rustls-tls"] }
 aes-gcm = "0.10"
-sha2 = "0.10"

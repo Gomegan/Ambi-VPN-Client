@@ -190,15 +190,6 @@ fun ServerPickerDialog(
             .asSequence()
             .filter { it.role != NodeRoles.DIRECT }
             .filter { n ->
-                if (!isAi && scen == TrafficScenarios.BYPASS) {
-                    n.role == NodeRoles.BYPASS
-                } else if (scen == TrafficScenarios.NORMAL) {
-                    n.role != NodeRoles.BYPASS
-                } else {
-                    true
-                }
-            }
-            .filter { n ->
                 q.isEmpty() ||
                     n.displayName.lowercase().contains(q) ||
                     n.countryNameRu.lowercase().contains(q) ||
@@ -246,8 +237,8 @@ fun ServerPickerDialog(
 
         val autoSubtitle = when {
             isAi -> "Лучший сервер для ИИ"
-            scen == TrafficScenarios.BYPASS -> "Только серверы обхода блокировок"
-            else -> "Только основные серверы (без обхода БС)"
+            scen == TrafficScenarios.BYPASS -> "Автовыбор с обходом блокировок"
+            else -> "Автовыбор с переключением на обход при сбое"
         }
 
         LazyColumn(

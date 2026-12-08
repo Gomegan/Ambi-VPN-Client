@@ -361,7 +361,7 @@ pub fn view_connect<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                     button(text("+ Добавить подписку").size(13).font(font_semibold()))
                         .padding([6, 12])
                         .style(secondary_button_style)
-                        .on_press(Message::OpenAddSubscription),
+                        .on_press(Message::QuickAddSubscriptionFromClipboard),
                 ]
                 .align_y(Alignment::Center),
             )

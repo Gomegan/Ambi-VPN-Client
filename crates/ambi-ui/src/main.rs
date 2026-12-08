@@ -14,21 +14,23 @@ use app_icons::{fetch_app_icons_batch_rgba, AppIconCache};
 use controller::{
     add_app_rule_exe_impl, add_app_rule_folder_impl, add_domain_rule_impl,
     add_subscription_impl, apply_app_preset_impl, apply_backup_impl,
-    auto_refresh_due_subscriptions_impl, build_snapshot, check_live_control,
-    check_tun_conflicts_async, connect_vpn, delete_app_rule_impl, delete_subscription_impl,
-    disconnect_vpn, export_backup_to_file_impl, list_running_processes_async,
-    load_and_validate_backup_file, lock_or_recover, open_data_dir_impl,
-    open_third_party_notices_impl, open_zashboard_impl, read_diagnostics_logs,
-    refresh_all_subscriptions_impl, refresh_clash_resolved_routes, refresh_subscription_impl,
-    remove_domain_rule_impl, reset_all_settings_impl, reset_device_hwid_impl, reset_network_impl,
-    resolve_conflicts_and_connect_vpn, select_ai_node_impl, select_main_node_impl,
-    set_auto_connect_on_launch_impl, set_auto_update_subscriptions_impl, set_autostart_impl,
-    set_device_hwid_impl, set_direct_dns_impl, set_minimize_to_tray_impl, set_mode_impl,
-    set_node_role_impl, set_route_policy_impl, set_stack_impl, set_sub_update_interval_hours_impl,
+    auto_refresh_due_subscriptions_impl, build_snapshot, check_desktop_update_async,
+    check_live_control, check_tun_conflicts_async, connect_vpn, delete_app_rule_impl,
+    delete_subscription_impl, disconnect_vpn, download_and_launch_desktop_update,
+    export_backup_to_file_impl, list_running_processes_async, load_and_validate_backup_file,
+    lock_or_recover, open_data_dir_impl, open_third_party_notices_impl, open_zashboard_impl,
+    read_diagnostics_logs, refresh_all_subscriptions_impl, refresh_clash_resolved_routes,
+    refresh_subscription_impl, remove_domain_rule_impl, reset_all_settings_impl,
+    reset_device_hwid_impl, reset_network_impl, resolve_conflicts_and_connect_vpn,
+    select_ai_node_impl, select_main_node_impl, set_auto_connect_on_launch_impl,
+    set_auto_update_subscriptions_impl, set_autostart_impl, set_device_hwid_impl,
+    set_direct_dns_impl, set_minimize_to_tray_impl, set_mode_impl, set_node_role_impl,
+    set_route_policy_impl, set_stack_impl, set_sub_update_interval_hours_impl,
     start_ping_scan_impl, start_primary_scan_impl, start_reserve_scan_impl,
-    start_single_speed_test_impl, stop_scan_impl, toggle_app_rule_impl, uninstall_ambi_impl,
-    update_rf_geo_databases_impl, update_subscription_settings_impl, validate_and_apply_scenario,
-    AppSnapshot, DiagnosticsLogs, ResolvedRoutesCache, SharedApp,
+    start_single_speed_test_impl, stop_scan_impl, toggle_app_rule_impl,
+    try_classify_clipboard_subscription, uninstall_ambi_impl, update_rf_geo_databases_impl,
+    update_subscription_settings_impl, validate_and_apply_scenario, AppSnapshot, DiagnosticsLogs,
+    ResolvedRoutesCache, SharedApp,
 };
 use iced::futures::SinkExt;
 use iced::widget::{container, image, space, stack};
@@ -213,9 +215,15 @@ struct AmbiApp {
     hwid_input: String,
     modal: Option<Modal>,
     notice: Option<(bool, String)>,
+    notice_seq: u64,
+    notice_last_val: Option<(bool, String)>,
     icon_handles: HashMap<String, image::Handle>,
     diagnostics_logs: DiagnosticsLogs,
     last_state_mtime: Option<std::time::SystemTime>,
+    available_update: Option<rf_vpn_core::updater::UpdateInfo>,
+    update_checking: bool,
+    update_installing: bool,
+    update_banner_dismissed: bool,
 }
 
 fn read_file_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
@@ -325,6 +333,14 @@ impl AmbiApp {
             }
         };
 
+        tasks.push(Task::perform(
+            async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                false
+            },
+            Message::CheckForUpdates,
+        ));
+
         let app = Self {
             shared,
             main_window,
@@ -343,9 +359,15 @@ impl AmbiApp {
             hwid_input,
             modal,
             notice: None,
+            notice_seq: 0,
+            notice_last_val: None,
             icon_handles: HashMap::new(),
             diagnostics_logs,
             last_state_mtime,
+            available_update: None,
+            update_checking: false,
+            update_installing: false,
+            update_banner_dismissed: false,
         };
 
         (app, Task::batch(tasks))
@@ -408,6 +430,26 @@ impl AmbiApp {
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
+        let task = self.update_inner(msg);
+        if self.notice.as_ref() != self.notice_last_val.as_ref() {
+            self.notice_last_val = self.notice.clone();
+            if self.notice.is_some() {
+                self.notice_seq = self.notice_seq.wrapping_add(1);
+                let seq = self.notice_seq;
+                let timer = Task::perform(
+                    async move {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        seq
+                    },
+                    Message::AutoDismissNotice,
+                );
+                return Task::batch([task, timer]);
+            }
+        }
+        task
+    }
+
+    fn update_inner(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Noop => Task::none(),
 
@@ -826,6 +868,64 @@ impl AmbiApp {
                     error: None,
                 }));
                 Task::none()
+            }
+
+            Message::QuickAddSubscriptionFromClipboard => {
+                iced::clipboard::read().map(Message::QuickAddClipboardRead)
+            }
+
+            Message::QuickAddClipboardRead(opt) => {
+                let Some(raw) = opt else {
+                    self.notice = Some((
+                        true,
+                        "Буфер обмена пуст — вставьте ссылку подписки вручную".to_string(),
+                    ));
+                    return self.update_inner(Message::OpenAddSubscription);
+                };
+                let Some((is_url, clean)) = try_classify_clipboard_subscription(&raw) else {
+                    self.notice = Some((
+                        true,
+                        "В буфере нет ссылки подписки — добавьте вручную".to_string(),
+                    ));
+                    return self.update_inner(Message::OpenAddSubscription);
+                };
+                let source_type = if is_url { "url" } else { "raw" }.to_string();
+                let ua_profile = if clean.to_ascii_lowercase().starts_with("incy://") {
+                    "incy"
+                } else {
+                    "happ"
+                }
+                .to_string();
+                self.notice = Some((false, "Добавление подписки из буфера…".to_string()));
+                let sh = Arc::clone(&self.shared);
+                Task::perform(
+                    async move {
+                        add_subscription_impl(
+                            sh,
+                            String::new(),
+                            source_type,
+                            clean,
+                            ua_profile,
+                            String::new(),
+                            None,
+                        )
+                        .await
+                        .map(|_| "Подписка добавлена из буфера".to_string())
+                    },
+                    Message::QuickAddSubscriptionFinished,
+                )
+            }
+
+            Message::QuickAddSubscriptionFinished(res) => {
+                match res {
+                    Ok(msg) => {
+                        self.notice = Some((false, msg));
+                    }
+                    Err(e) => {
+                        self.notice = Some((true, e));
+                    }
+                }
+                self.reload_snapshot_task()
             }
 
             Message::OpenEditSubscription(id) => {
@@ -1555,6 +1655,100 @@ impl AmbiApp {
                 Task::none()
             }
 
+            Message::AutoDismissNotice(seq) => {
+                if self.notice_seq == seq {
+                    self.notice = None;
+                }
+                Task::none()
+            }
+
+            Message::CopyText(val, label) => {
+                self.notice = Some((false, label));
+                iced::clipboard::write(val)
+            }
+
+            Message::CheckForUpdates(manual) => {
+                if self.update_checking || self.update_installing {
+                    return Task::none();
+                }
+                self.update_checking = true;
+                let sh = Arc::clone(&self.shared);
+                Task::perform(
+                    async move { check_desktop_update_async(sh).await },
+                    move |res| Message::UpdateCheckFinished(manual, res),
+                )
+            }
+
+            Message::UpdateCheckFinished(manual, res) => {
+                self.update_checking = false;
+                match res {
+                    Ok(Some(info)) => {
+                        self.update_banner_dismissed = false;
+                        self.available_update = Some(info.clone());
+                        if manual {
+                            self.notice = Some((
+                                false,
+                                format!("Доступно обновление Ambi v{}", info.latest_version),
+                            ));
+                        }
+                    }
+                    Ok(None) => {
+                        self.available_update = None;
+                        if manual {
+                            self.notice = Some((
+                                false,
+                                format!("Установлена последняя версия Ambi v{}", controller::APP_VERSION),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.notice = Some((true, format!("Не удалось проверить обновления: {e}")));
+                        }
+                    }
+                }
+                Task::none()
+            }
+
+            Message::InstallAvailableUpdate => {
+                let Some(info) = self.available_update.clone() else {
+                    return Task::none();
+                };
+                if self.update_installing {
+                    return Task::none();
+                }
+                self.update_installing = true;
+                self.notice = Some((
+                    false,
+                    format!("Загрузка обновления Ambi v{}…", info.latest_version),
+                ));
+                let sh = Arc::clone(&self.shared);
+                Task::perform(
+                    async move { download_and_launch_desktop_update(sh, info).await },
+                    Message::InstallUpdateFinished,
+                )
+            }
+
+            Message::InstallUpdateFinished(res) => {
+                self.update_installing = false;
+                match res {
+                    Ok(()) => {
+                        self.shared.exit_requested.store(true, Ordering::SeqCst);
+                        stop_traffic_watcher(&self.shared);
+                        iced::exit()
+                    }
+                    Err(e) => {
+                        self.notice = Some((true, format!("Ошибка установки обновления: {e}")));
+                        Task::none()
+                    }
+                }
+            }
+
+            Message::DismissUpdateBanner => {
+                self.update_banner_dismissed = true;
+                Task::none()
+            }
+
             Message::ForceExit => {
                 self.shared.exit_requested.store(true, Ordering::SeqCst);
                 stop_traffic_watcher(&self.shared);
@@ -1587,6 +1781,9 @@ impl AmbiApp {
             modal: self.modal.as_ref(),
             icon_handles: &self.icon_handles,
             diagnostics_logs: &self.diagnostics_logs,
+            available_update: self.available_update.as_ref(),
+            update_checking: self.update_checking,
+            update_installing: self.update_installing,
             snap: &self.snap,
         };
 
@@ -1598,6 +1795,59 @@ impl AmbiApp {
         };
 
         let mut base_col = iced::widget::column![];
+        if let Some(ref upd) = self.available_update {
+            if !self.update_banner_dismissed {
+                let install_lbl = if self.update_installing {
+                    "Установка…"
+                } else {
+                    "Обновить"
+                };
+                let mut upd_btn = iced::widget::button(
+                    iced::widget::text(install_lbl)
+                        .size(12.5)
+                        .font(font_semibold()),
+                )
+                .padding([5, 12])
+                .style(theme::accent_button_style);
+                if !self.update_installing {
+                    upd_btn = upd_btn.on_press(Message::InstallAvailableUpdate);
+                }
+
+                let upd_bar = container(
+                    iced::widget::row![
+                        iced::widget::text(format!(
+                            "Доступно обновление Ambi v{} (текущая v{})",
+                            upd.latest_version, upd.current_version
+                        ))
+                        .size(13)
+                        .font(font_semibold())
+                        .color(TEXT_PRIMARY)
+                        .width(Length::Fill),
+                        upd_btn,
+                        iced::widget::button(iced::widget::text("×").size(16))
+                            .padding([2, 8])
+                            .style(theme::ghost_button_style)
+                            .on_press(Message::DismissUpdateBanner),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 14])
+                .style(theme::card_style);
+
+                base_col = base_col.push(
+                    container(upd_bar)
+                        .padding(iced::Padding {
+                            top: 12.0,
+                            right: 22.0,
+                            bottom: 0.0,
+                            left: 22.0,
+                        })
+                        .width(Length::Fill),
+                );
+            }
+        }
         if let Some((is_err, ref text_msg)) = self.notice {
             let banner = container(
                 iced::widget::row![
@@ -1696,14 +1946,6 @@ fn parse_cli_tab(args: &[String]) -> Tab {
 }
 
 fn main() -> iced::Result {
-    // Pin wgpu strictly to DirectX 12 low-power adapter and prevent OpenGL/Vulkan probing.
-    if std::env::var_os("WGPU_BACKEND").is_none() {
-        std::env::set_var("WGPU_BACKEND", "dx12");
-    }
-    if std::env::var_os("WGPU_POWER_PREFERENCE").is_none() {
-        std::env::set_var("WGPU_POWER_PREFERENCE", "low");
-    }
-
     let args: Vec<String> = std::env::args().collect();
     let boot_deeplink = extract_deeplink_from_args(&args);
     let start_minimized = args

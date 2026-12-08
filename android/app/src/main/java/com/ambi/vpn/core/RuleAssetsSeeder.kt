@@ -13,8 +13,13 @@ import java.util.UUID
  */
 object RuleAssetsSeeder {
     private val BUNDLED_RULE_FILES = listOf(
-        "geoip-ru.srs" to 512L,
-        "geosite-category-ru.srs" to 512L,
+        "geoip-ru.srs" to 128L,
+        "geosite-category-ru.srs" to 128L,
+        "geosite-category-gov-ru.srs" to 128L,
+        "geosite-category-bank-ru.srs" to 128L,
+        "geosite-category-ecommerce-ru.srs" to 128L,
+        "geosite-category-education-ru.srs" to 128L,
+        "geosite-category-media-ru.srs" to 128L,
         "user-direct.json" to 10L,
         "user-eu.json" to 10L,
         "user-us.json" to 10L,

@@ -143,6 +143,66 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
+            rule::horizontal(1).style(subtle_rule_style),
+            {
+                let mixed_port = ctx
+                    .snap
+                    .mixed_port
+                    .unwrap_or(rf_vpn_core::singbox_gen::DEFAULT_MIXED_INBOUND_PORT);
+                let http_addr = format!("127.0.0.1:{mixed_port}");
+                let socks_addr = format!("127.0.0.1:{mixed_port}");
+                let proxy_sub = if ctx.snap.connected && ctx.snap.mixed_port.is_some() {
+                    "Активен сейчас (HTTP и SOCKS5 на одном mixed-порту)"
+                } else {
+                    "Порт по умолчанию (активируется при подключении)"
+                };
+                column![
+                    column![
+                        text("Локальные прокси-порты").size(14).color(TEXT_PRIMARY),
+                        text(proxy_sub).size(12.5).color(TEXT_SECONDARY),
+                    ]
+                    .spacing(2),
+                    row![
+                        text("HTTP прокси")
+                            .size(13)
+                            .color(TEXT_SECONDARY)
+                            .width(Length::Fill),
+                        text(http_addr.clone())
+                            .size(13)
+                            .font(font_mono())
+                            .color(TEXT_PRIMARY),
+                        button(text("Копировать").size(12.5).font(font_semibold()))
+                            .padding([5, 10])
+                            .style(secondary_button_style)
+                            .on_press(Message::CopyText(
+                                format!("http://{http_addr}"),
+                                format!("HTTP-прокси http://{http_addr} скопирован"),
+                            )),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    row![
+                        text("SOCKS5 прокси")
+                            .size(13)
+                            .color(TEXT_SECONDARY)
+                            .width(Length::Fill),
+                        text(socks_addr.clone())
+                            .size(13)
+                            .font(font_mono())
+                            .color(TEXT_PRIMARY),
+                        button(text("Копировать").size(12.5).font(font_semibold()))
+                            .padding([5, 10])
+                            .style(secondary_button_style)
+                            .on_press(Message::CopyText(
+                                format!("socks5://{socks_addr}"),
+                                format!("SOCKS5-прокси socks5://{socks_addr} скопирован"),
+                            )),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(8)
+            },
         ]
         .spacing(12),
     )
@@ -523,6 +583,44 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
     } else {
         "UAC"
     };
+    let update_btn: Element<'a, Message, Theme> = if let Some(upd) = ctx.available_update {
+        let label = if ctx.update_installing {
+            "Установка…".to_string()
+        } else {
+            format!("Обновить до v{}", upd.latest_version)
+        };
+        let mut b = button(
+            text(label)
+                .size(13)
+                .font(font_semibold())
+                .wrapping(text::Wrapping::None),
+        )
+        .padding([7, 12])
+        .style(accent_button_style);
+        if !ctx.update_installing {
+            b = b.on_press(Message::InstallAvailableUpdate);
+        }
+        b.into()
+    } else {
+        let label = if ctx.update_checking {
+            "Проверка…"
+        } else {
+            "Проверить обновления"
+        };
+        let mut b = button(
+            text(label)
+                .size(13)
+                .font(font_semibold())
+                .wrapping(text::Wrapping::None),
+        )
+        .padding([7, 12])
+        .style(secondary_button_style);
+        if !ctx.update_checking {
+            b = b.on_press(Message::CheckForUpdates(true));
+        }
+        b.into()
+    };
+
     let about_card = container(
         row![
             svg(mascot_svg(MascotState::Normal)).width(38).height(26),
@@ -541,6 +639,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
             ]
             .spacing(3),
             space::horizontal(),
+            update_btn,
             button(
                 text("Лицензии")
                     .size(13)

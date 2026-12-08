@@ -22,6 +22,7 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.Process
 import androidx.core.app.NotificationCompat
 import com.ambi.vpn.MainActivity
@@ -55,6 +56,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -79,6 +81,21 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     private var networkTracker: PhysicalNetworkTracker? = null
 
     private var trafficJob: Job? = null
+    private var failoverJob: Job? = null
+    @Volatile
+    private var activeFailoverBypass: Boolean = false
+    @Volatile
+    private var isScreenInteractive: Boolean = true
+    @Volatile
+    private var lastNotifText: String? = null
+    @Volatile
+    private var lastBroadcastPhase: TunnelPhase? = null
+    @Volatile
+    private var lastBroadcastDownBps: Long = -1L
+    @Volatile
+    private var lastBroadcastUpBps: Long = -1L
+    @Volatile
+    private var lastNetworkKey: String? = null
     private var xrayConnection: ServiceConnection? = null
     private var xrayMessenger: Messenger? = null
     private var pendingXrayReply: CompletableDeferred<Result<Unit>>? = null
@@ -115,10 +132,40 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         }
     }
 
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenInteractive = false
+                    trafficJob?.cancel()
+                    trafficJob = null
+                    val plan = activePlan
+                    if (plan != null && currentPhase == TunnelPhase.CONNECTED) {
+                        updateForegroundNotificationIfChanged(
+                            buildIdleConnectedSummary(),
+                            showStopAction = true,
+                        )
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    isScreenInteractive = true
+                    val plan = activePlan
+                    if (plan != null && currentPhase == TunnelPhase.CONNECTED) {
+                        startTrafficTelemetryLoop(plan, scanOnly = false)
+                        triggerFailoverCheckSoon(plan, delayMs = 1_500L)
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         NativeSingbox.hostCallbacks = this
         ensureNotificationChannel()
+        isScreenInteractive = runCatching {
+            getSystemService(PowerManager::class.java)?.isInteractive ?: true
+        }.getOrDefault(true)
         val filter = IntentFilter(ServiceIpcContract.ACTION_REQUEST_STOP)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(stopRequestReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -126,6 +173,11 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(stopRequestReceiver, filter)
         }
+        val screenFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        registerReceiver(screenStateReceiver, screenFilter)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -187,6 +239,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(stopRequestReceiver) }
+        runCatching { unregisterReceiver(screenStateReceiver) }
         NativeSingbox.hostCallbacks = null
         runCatching { NativeSingbox.nativeStop() }
         runCatching { vpnInterface?.close() }
@@ -291,8 +344,15 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
 
         val livePhase = if (scanOnly) TunnelPhase.SCAN_ONLY else TunnelPhase.CONNECTED
         currentPhase = livePhase
+        activeFailoverBypass = false
+        lastNotifText = null
+        val initSummary = if (isScreenInteractive) {
+            buildConnectedSummary(plan, downBps = 0L, upBps = 0L, scanOnly = scanOnly)
+        } else {
+            buildIdleConnectedSummary()
+        }
         promoteForeground(
-            statusText = buildConnectedSummary(plan, downBps = 0L, upBps = 0L, scanOnly = scanOnly),
+            statusText = initSummary,
             showStopAction = !scanOnly,
         )
         broadcastStatus(
@@ -300,7 +360,12 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             scenario = plan.activeScenario,
             hasXrayBridge = plan.hasXrayBridge,
         )
-        startTrafficTelemetryLoop(plan, scanOnly)
+        if (scanOnly || isScreenInteractive) {
+            startTrafficTelemetryLoop(plan, scanOnly)
+        }
+        if (!scanOnly) {
+            triggerFailoverCheckSoon(plan, delayMs = 2_500L)
+        }
     }
 
     private suspend fun failStart(reason: String) {
@@ -320,6 +385,14 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     ) {
         trafficJob?.cancel()
         trafficJob = null
+        failoverJob?.cancel()
+        failoverJob = null
+        activeFailoverBypass = false
+        lastNotifText = null
+        lastBroadcastPhase = null
+        lastBroadcastDownBps = -1L
+        lastBroadcastUpBps = -1L
+        lastNetworkKey = null
 
         val oldPlan = activePlan
         activePlan = null
@@ -439,6 +512,13 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                 netHandle,
             )
         }
+        val netKey = "${snap.ifName}:$netHandle"
+        if (isVpnMode && currentPhase == TunnelPhase.CONNECTED && netKey != lastNetworkKey) {
+            lastNetworkKey = netKey
+            activePlan?.let { triggerFailoverCheckSoon(it, delayMs = 2_000L) }
+        } else {
+            lastNetworkKey = netKey
+        }
     }
 
     private fun unregisterNetworkMonitor() {
@@ -552,7 +632,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         trafficJob?.cancel()
         trafficJob = serviceScope.launch {
             var lastNotifMs = 0L
-            while (isActive && activePlan != null) {
+            while (isActive && activePlan != null && (scanOnly || isScreenInteractive)) {
                 var conn: HttpURLConnection? = null
                 try {
                     val url = URL("http://127.0.0.1:${plan.clashPort}/traffic")
@@ -563,7 +643,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                     }
                     if (conn.responseCode in 200..299) {
                         BufferedReader(InputStreamReader(conn.inputStream)).use { reader ->
-                            while (isActive && activePlan != null) {
+                            while (isActive && activePlan != null && (scanOnly || isScreenInteractive)) {
                                 val line = reader.readLine() ?: break
                                 if (line.isBlank()) continue
                                 val obj = runCatching { JSONObject(line) }.getOrNull() ?: continue
@@ -574,13 +654,13 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                                     phase = phase,
                                     downBps = down,
                                     upBps = up,
-                                    scenario = plan.activeScenario,
+                                    scenario = currentEffectiveScenario(plan),
                                     hasXrayBridge = plan.hasXrayBridge,
                                 )
                                 val now = System.currentTimeMillis()
-                                if (now - lastNotifMs >= 1_500L) {
+                                if (now - lastNotifMs >= 3_000L) {
                                     lastNotifMs = now
-                                    updateForegroundNotification(
+                                    updateForegroundNotificationIfChanged(
                                         buildConnectedSummary(plan, down, up, scanOnly),
                                         showStopAction = !scanOnly,
                                     )
@@ -593,8 +673,149 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                 } finally {
                     runCatching { conn?.disconnect() }
                 }
-                delay(1_000L)
+                delay(1_500L)
             }
+        }
+    }
+
+    private fun currentEffectiveScenario(plan: PreparedTunnelPlan): String {
+        return if (activeFailoverBypass) TrafficScenarios.BYPASS else plan.activeScenario
+    }
+
+    private fun triggerFailoverCheckSoon(plan: PreparedTunnelPlan, delayMs: Long) {
+        if (plan.resolvedEuTarget != "auto-eu") return
+        failoverJob?.cancel()
+        failoverJob = serviceScope.launch {
+            delay(delayMs)
+            while (isActive && activePlan != null && currentPhase == TunnelPhase.CONNECTED) {
+                if (isScreenInteractive) {
+                    evaluateAutoBypassFailover(plan)
+                }
+                delay(90_000L)
+            }
+        }
+    }
+
+    private fun evaluateAutoBypassFailover(plan: PreparedTunnelPlan) {
+        val proxies = fetchClashProxies(plan.clashPort, plan.clashSecret) ?: return
+        if (!proxies.has("auto-bypass")) return
+
+        val euOk = probeClashGroupDelay(plan.clashPort, plan.clashSecret, "auto-eu")
+        if (!activeFailoverBypass) {
+            if (euOk) return
+            // Confirm once more after 2 seconds to avoid switching on a single transient packet loss
+            Thread.sleep(2_000L)
+            if (activePlan == null || currentPhase != TunnelPhase.CONNECTED) return
+            if (probeClashGroupDelay(plan.clashPort, plan.clashSecret, "auto-eu")) return
+
+            val switchedEu = putClashSelector(plan.clashPort, plan.clashSecret, "proxy-eu", "auto-bypass")
+            if (switchedEu) {
+                if (proxies.has("proxy-ai")) {
+                    putClashSelector(plan.clashPort, plan.clashSecret, "proxy-ai", "auto-bypass")
+                }
+                if (proxies.has("proxy-voice")) {
+                    putClashSelector(plan.clashPort, plan.clashSecret, "proxy-voice", "auto-bypass")
+                }
+                activeFailoverBypass = true
+                broadcastStatus(
+                    phase = TunnelPhase.CONNECTED,
+                    scenario = TrafficScenarios.BYPASS,
+                    hasXrayBridge = plan.hasXrayBridge,
+                )
+                updateForegroundNotificationIfChanged(
+                    if (isScreenInteractive) {
+                        buildConnectedSummary(plan, 0L, 0L, scanOnly = false)
+                    } else {
+                        buildIdleConnectedSummary()
+                    },
+                    showStopAction = true,
+                )
+            }
+        } else if (euOk) {
+            val restoredEu = putClashSelector(plan.clashPort, plan.clashSecret, "proxy-eu", "auto-eu")
+            if (restoredEu) {
+                if (proxies.has("proxy-ai")) {
+                    putClashSelector(plan.clashPort, plan.clashSecret, "proxy-ai", plan.resolvedAiTarget)
+                }
+                if (proxies.has("proxy-voice")) {
+                    putClashSelector(plan.clashPort, plan.clashSecret, "proxy-voice", plan.resolvedVoiceTarget)
+                }
+                activeFailoverBypass = false
+                broadcastStatus(
+                    phase = TunnelPhase.CONNECTED,
+                    scenario = plan.activeScenario,
+                    hasXrayBridge = plan.hasXrayBridge,
+                )
+                updateForegroundNotificationIfChanged(
+                    if (isScreenInteractive) {
+                        buildConnectedSummary(plan, 0L, 0L, scanOnly = false)
+                    } else {
+                        buildIdleConnectedSummary()
+                    },
+                    showStopAction = true,
+                )
+            }
+        }
+    }
+
+    private fun fetchClashProxies(clashPort: Int, secret: String): JSONObject? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("http://127.0.0.1:$clashPort/proxies").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 1_500
+                readTimeout = 2_000
+                setRequestProperty("Authorization", "Bearer $secret")
+            }
+            if (conn.responseCode !in 200..299) return null
+            val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            JSONObject(raw).optJSONObject("proxies")
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    private fun probeClashGroupDelay(clashPort: Int, secret: String, groupName: String): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            val encodedGroup = URLEncoder.encode(groupName, "UTF-8")
+            val probeUrl = URLEncoder.encode("https://cp.cloudflare.com/generate_204", "UTF-8")
+            val fullUrl = "http://127.0.0.1:$clashPort/proxies/$encodedGroup/delay?url=$probeUrl&timeout=4000"
+            conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2_000
+                readTimeout = 5_000
+                setRequestProperty("Authorization", "Bearer $secret")
+            }
+            if (conn.responseCode !in 200..299) return false
+            val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            JSONObject(raw).optInt("delay", 0) > 0
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    private fun putClashSelector(clashPort: Int, secret: String, selector: String, target: String): Boolean {
+        var conn: HttpURLConnection? = null
+        return try {
+            val encodedSel = URLEncoder.encode(selector, "UTF-8")
+            conn = (URL("http://127.0.0.1:$clashPort/proxies/$encodedSel").openConnection() as HttpURLConnection).apply {
+                requestMethod = "PUT"
+                doOutput = true
+                connectTimeout = 1_500
+                readTimeout = 2_000
+                setRequestProperty("Authorization", "Bearer $secret")
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val payload = JSONObject().put("name", target).toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            conn.responseCode in 200..299
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 
@@ -647,10 +868,18 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         phase: TunnelPhase,
         downBps: Long = 0L,
         upBps: Long = 0L,
-        scenario: String = activePlan?.activeScenario ?: TrafficScenarios.NORMAL,
+        scenario: String = activePlan?.let { currentEffectiveScenario(it) } ?: TrafficScenarios.NORMAL,
         hasXrayBridge: Boolean = activePlan?.hasXrayBridge ?: false,
         error: String? = null,
     ) {
+        val phaseChanged = (phase != lastBroadcastPhase)
+        if (!phaseChanged && downBps == 0L && upBps == 0L && lastBroadcastDownBps == 0L && lastBroadcastUpBps == 0L && error.isNullOrBlank()) {
+            return
+        }
+        lastBroadcastPhase = phase
+        lastBroadcastDownBps = downBps
+        lastBroadcastUpBps = upBps
+
         val intent = Intent(ServiceIpcContract.ACTION_TUNNEL_STATUS).apply {
             setPackage(packageName)
             putExtra(ServiceIpcContract.EXTRA_PHASE, phase.name)
@@ -663,9 +892,13 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             }
         }
         sendBroadcast(intent)
-        if (downBps == 0L && upBps == 0L) {
+        if (phaseChanged) {
             AmbiTileService.requestTileSync(this)
         }
+    }
+
+    private fun buildIdleConnectedSummary(): String {
+        return if (activeFailoverBypass) "Подключено · Автообход" else "Подключено"
     }
 
     private fun buildConnectedSummary(
@@ -677,8 +910,8 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         if (scanOnly) {
             return getString(R.string.notif_status_scanning)
         }
-        val modeLabel = if (plan.activeScenario == TrafficScenarios.BYPASS) {
-            "Обход блокировок"
+        val modeLabel = if (currentEffectiveScenario(plan) == TrafficScenarios.BYPASS) {
+            "Автообход"
         } else {
             "Обычный"
         }
@@ -744,6 +977,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     }
 
     private fun promoteForeground(statusText: String, showStopAction: Boolean) {
+        lastNotifText = statusText
         val notification = buildNotification(statusText, showStopAction)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
@@ -756,7 +990,9 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         }
     }
 
-    private fun updateForegroundNotification(statusText: String, showStopAction: Boolean) {
+    private fun updateForegroundNotificationIfChanged(statusText: String, showStopAction: Boolean) {
+        if (statusText == lastNotifText) return
+        lastNotifText = statusText
         val nm = getSystemService(NotificationManager::class.java) ?: return
         nm.notify(ServiceIpcContract.NOTIF_ID_VPN, buildNotification(statusText, showStopAction))
     }

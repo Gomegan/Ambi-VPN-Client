@@ -86,6 +86,11 @@ val syncBundledRules by tasks.registering(Copy::class) {
         include(
             "geoip-ru.srs",
             "geosite-category-ru.srs",
+            "geosite-category-gov-ru.srs",
+            "geosite-category-bank-ru.srs",
+            "geosite-category-ecommerce-ru.srs",
+            "geosite-category-education-ru.srs",
+            "geosite-category-media-ru.srs",
             "user-direct.json",
             "user-eu.json",
             "user-us.json",

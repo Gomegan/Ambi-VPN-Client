@@ -3,17 +3,60 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const SRS_MIN_BYTES: usize = 512;
+pub const SRS_MIN_BYTES: usize = 128;
 pub const SRS_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 pub const GEOIP_RU_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geoip/geoip-ru.srs",
+    "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/rule-set-geoip/geoip-ru.srs",
     "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ru.srs",
     "https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-ru.srs",
 ];
 
 pub const GEOSITE_RU_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite/geosite-category-ru.srs",
+    "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/rule-set-geosite/geosite-category-ru.srs",
     "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ru.srs",
     "https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-category-ru.srs",
+];
+
+pub const EXTRA_RU_GEOSITE_FILES: &[(&str, &[&str])] = &[
+    (
+        "geosite-category-gov-ru.srs",
+        &[
+            "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite/geosite-category-gov-ru.srs",
+            "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/rule-set-geosite/geosite-category-gov-ru.srs",
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-gov-ru.srs",
+        ],
+    ),
+    (
+        "geosite-category-bank-ru.srs",
+        &[
+            "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite/geosite-category-bank-ru.srs",
+            "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/rule-set-geosite/geosite-category-bank-ru.srs",
+        ],
+    ),
+    (
+        "geosite-category-ecommerce-ru.srs",
+        &[
+            "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite/geosite-category-ecommerce-ru.srs",
+            "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/rule-set-geosite/geosite-category-ecommerce-ru.srs",
+        ],
+    ),
+    (
+        "geosite-category-education-ru.srs",
+        &[
+            "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite/geosite-category-education-ru.srs",
+            "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/rule-set-geosite/geosite-category-education-ru.srs",
+        ],
+    ),
+    (
+        "geosite-category-media-ru.srs",
+        &[
+            "https://raw.githubusercontent.com/runetfreedom/russia-v2ray-rules-dat/release/sing-box/rule-set-geosite/geosite-category-media-ru.srs",
+            "https://cdn.jsdelivr.net/gh/runetfreedom/russia-v2ray-rules-dat@release/sing-box/rule-set-geosite/geosite-category-media-ru.srs",
+        ],
+    ),
 ];
 
 #[derive(Debug, Clone)]
@@ -94,7 +137,15 @@ pub fn write_validated_srs_atomic(target: &Path, bytes: &[u8]) -> Result<(), Str
 pub fn read_geo_rules_updated_at(paths: &Paths) -> Option<u64> {
     let rules_dir = paths.root.join("rules");
     let mut best: Option<u64> = None;
-    for name in ["geoip-ru.srs", "geosite-category-ru.srs"] {
+    for name in [
+        "geoip-ru.srs",
+        "geosite-category-ru.srs",
+        "geosite-category-gov-ru.srs",
+        "geosite-category-bank-ru.srs",
+        "geosite-category-ecommerce-ru.srs",
+        "geosite-category-education-ru.srs",
+        "geosite-category-media-ru.srs",
+    ] {
         if let Ok(meta) = fs::metadata(rules_dir.join(name)) {
             if let Ok(mod_time) = meta.modified() {
                 if let Ok(dur) = mod_time.duration_since(UNIX_EPOCH) {
@@ -170,7 +221,8 @@ async fn download_srs_with_mirrors(
     })
 }
 
-/// Downloads, validates, and atomically replaces `geoip-ru.srs` and `geosite-category-ru.srs`.
+/// Downloads, validates, and atomically replaces `geoip-ru.srs`, `geosite-category-ru.srs`,
+/// and extra Russian category `.srs` rule-sets.
 pub async fn update_rf_geo_databases(
     paths: &Paths,
     active_mixed_port: Option<u16>,
@@ -184,6 +236,15 @@ pub async fn update_rf_geo_databases(
     write_validated_srs_atomic(&rules_dir.join("geoip-ru.srs"), &geoip_bytes)?;
     write_validated_srs_atomic(&rules_dir.join("geosite-category-ru.srs"), &geosite_bytes)?;
 
+    let mut total_geosite_bytes = geosite_bytes.len();
+    for (file_name, urls) in EXTRA_RU_GEOSITE_FILES {
+        if let Ok((extra_bytes, _)) = download_srs_with_mirrors(urls, active_mixed_port).await {
+            if write_validated_srs_atomic(&rules_dir.join(file_name), &extra_bytes).is_ok() {
+                total_geosite_bytes += extra_bytes.len();
+            }
+        }
+    }
+
     let updated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -196,7 +257,7 @@ pub async fn update_rf_geo_databases(
 
     Ok(GeoUpdateSummary {
         geoip_bytes: geoip_bytes.len(),
-        geosite_bytes: geosite_bytes.len(),
+        geosite_bytes: total_geosite_bytes,
         via,
         updated_at,
     })

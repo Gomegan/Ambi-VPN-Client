@@ -4,6 +4,7 @@ use rf_vpn_core::app_rules::{AppPresetId, RunningProcessInfo};
 use rf_vpn_core::backup::{AmbiBackupV1, BackupImportSummary};
 use rf_vpn_core::conflicts::ConflictReport;
 use rf_vpn_core::models::{AppMode, RoleOverride, RoutePolicy, TrafficScenario, TunStack};
+use rf_vpn_core::updater::UpdateInfo;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +276,9 @@ pub enum Message {
     DeleteSubscription(String),
 
     OpenAddSubscription,
+    QuickAddSubscriptionFromClipboard,
+    QuickAddClipboardRead(Option<String>),
+    QuickAddSubscriptionFinished(Result<String, String>),
     OpenEditSubscription(String),
     SubFormNameChanged(String),
     SubFormSourceChanged(SubSourceType),
@@ -347,6 +351,13 @@ pub enum Message {
     ResetNetwork,
     CloseModal,
     DismissNotice,
+    AutoDismissNotice(u64),
+    CopyText(String, String),
+    CheckForUpdates(bool),
+    UpdateCheckFinished(bool, Result<Option<UpdateInfo>, String>),
+    InstallAvailableUpdate,
+    InstallUpdateFinished(Result<(), String>),
+    DismissUpdateBanner,
     ForceExit,
 }
 

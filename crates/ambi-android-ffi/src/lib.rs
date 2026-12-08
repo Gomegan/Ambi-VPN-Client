@@ -724,9 +724,23 @@ impl AndroidCore {
                         {
                             return Err("В режиме «Только выбранные» не выбрано ни одного приложения. Выберите приложения во вкладке «Приложения» или включите «Все, кроме исключений».".to_string());
                         }
-                        let p = build_selector_plan(&nodes, &gen_state)?;
-                        validate_bypass_plan_available(&nodes, &gen_state, &p)?;
-                        p
+                        match build_selector_plan(&nodes, &gen_state) {
+                            Ok(p) => {
+                                validate_bypass_plan_available(&nodes, &gen_state, &p)?;
+                                p
+                            }
+                            Err(e) if gen_state.active_scenario == TrafficScenario::Normal => {
+                                gen_state.active_scenario = TrafficScenario::Bypass;
+                                match build_selector_plan(&nodes, &gen_state) {
+                                    Ok(p) => {
+                                        validate_bypass_plan_available(&nodes, &gen_state, &p)?;
+                                        p
+                                    }
+                                    Err(_) => return Err(e),
+                                }
+                            }
+                            Err(e) => return Err(e),
+                        }
                     };
                     let direct_dns = if state.direct_dns.trim().is_empty() {
                         "77.88.8.8"
@@ -875,6 +889,9 @@ impl AndroidCore {
                                         .to_string(),
                                 );
                             }
+                            if scenario_override.is_none() {
+                                s.active_scenario = TrafficScenario::Bypass;
+                            }
                             s.selected_bypass_tag = Some(target.clone());
                         } else {
                             if scenario_override == Some(TrafficScenario::Bypass) {
@@ -883,13 +900,15 @@ impl AndroidCore {
                                         .to_string(),
                                 );
                             }
+                            if scenario_override.is_none() {
+                                s.active_scenario = TrafficScenario::Normal;
+                            }
                             s.selected_main_tag = Some(target.clone());
                         }
                     } else {
-                        match s.active_scenario {
-                            TrafficScenario::Normal => s.selected_main_tag = None,
-                            TrafficScenario::Bypass => s.selected_bypass_tag = None,
-                        }
+                        s.active_scenario = TrafficScenario::Normal;
+                        s.selected_main_tag = None;
+                        s.selected_bypass_tag = None;
                     }
                     let plan = if live {
                         let p = build_selector_plan(&nodes, &s)?;

@@ -13,6 +13,62 @@ pub const DEFAULT_MIXED_INBOUND_PORT: u16 = 17808;
 pub const DEFAULT_TEST_SOCKS_PORT: u16 = 17899;
 pub const DEFAULT_CLASH_API_PORT: u16 = 19097;
 
+const OPTIONAL_RU_GEOSITE_TAGS: &[&str] = &[
+    "geosite-category-gov-ru",
+    "geosite-category-bank-ru",
+    "geosite-category-ecommerce-ru",
+    "geosite-category-education-ru",
+    "geosite-category-media-ru",
+];
+
+const RU_DIRECT_DOMAIN_SUFFIXES: &[&str] = &[
+    ".ru",
+    ".su",
+    ".xn--p1ai",
+    ".xn--p1acf",
+    ".xn--80asehdb",
+    ".xn--80aswg",
+    ".moscow",
+    ".tatar",
+    "dnevnik.ru",
+    "userapi.com",
+    "vk.com",
+    "vk.me",
+    "vk.cc",
+    "vkuser.net",
+    "vk-cdn.net",
+    "mycdn.me",
+    "yastatic.net",
+    "yandex.net",
+    "yandex.com",
+    "imgsmail.ru",
+    "avito.st",
+    "wbstatic.net",
+    "wbbasket.ru",
+    "ozonusercontent.com",
+    "2gis.com",
+    "tildacdn.com",
+    "tilda.ws",
+    "ngenix.net",
+    "ddos-guard.net",
+    "qrator.net",
+    "ivi.tv",
+    "okko.tv",
+    "premier.one",
+    "more.tv",
+    "boosty.to",
+    "sberbank.com",
+    "tinkoff.com",
+    "alfabank.com",
+    "vtb.com",
+    "habr.com",
+    "championat.com",
+    "lenta.com",
+    "dodopizza.com",
+    "pobeda.aero",
+    "gismeteo.net",
+];
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct RuntimePorts {
     pub mixed_port: u16,
@@ -517,15 +573,20 @@ fn generate_singbox_config_inner(
 
     let plan = build_selector_plan(nodes, state)?;
 
+    let (urltest_interval, urltest_idle_timeout) = match target {
+        ConfigTarget::Android => ("10m", "3m"),
+        ConfigTarget::Desktop { .. } => ("3m", "10m"),
+    };
+
     if plan.has_auto_eu {
         outbounds.push(json!({
             "type": "urltest",
             "tag": "auto-eu",
             "outbounds": plan.auto_eu_tags,
             "url": "https://cp.cloudflare.com/generate_204",
-            "interval": "1m",
+            "interval": urltest_interval,
             "tolerance": 80,
-            "idle_timeout": "10m",
+            "idle_timeout": urltest_idle_timeout,
             "interrupt_exist_connections": true
         }));
     }
@@ -536,9 +597,9 @@ fn generate_singbox_config_inner(
             "tag": "auto-bypass",
             "outbounds": plan.auto_bypass_tags,
             "url": "https://cp.cloudflare.com/generate_204",
-            "interval": "1m",
+            "interval": urltest_interval,
             "tolerance": 80,
-            "idle_timeout": "10m",
+            "idle_timeout": urltest_idle_timeout,
             "interrupt_exist_connections": true
         }));
     }
@@ -728,12 +789,29 @@ fn generate_singbox_config_inner(
         "rule_set": ["user-us"],
         "server": "dns-proxy"
     }));
+    let rules_dir = project_root.join("rules");
+    let present_extra_ru_tags: Vec<&'static str> = OPTIONAL_RU_GEOSITE_TAGS
+        .iter()
+        .copied()
+        .filter(|tag| rules_dir.join(format!("{tag}.srs")).is_file())
+        .collect();
+    let mut ru_dns_rule_sets = vec!["geosite-category-ru".to_string()];
+    let mut ru_route_rule_sets = vec!["geosite-category-ru".to_string(), "geoip-ru".to_string()];
+    for tag in &present_extra_ru_tags {
+        ru_dns_rule_sets.push((*tag).to_string());
+        ru_route_rule_sets.push((*tag).to_string());
+    }
+
     dns_rules.push(json!({
         "rule_set": ["user-eu"],
         "server": "dns-proxy"
     }));
     dns_rules.push(json!({
-        "rule_set": ["geosite-category-ru"],
+        "rule_set": ru_dns_rule_sets,
+        "server": "dns-direct"
+    }));
+    dns_rules.push(json!({
+        "domain_suffix": RU_DIRECT_DOMAIN_SUFFIXES,
         "server": "dns-direct"
     }));
 
@@ -876,7 +954,11 @@ fn generate_singbox_config_inner(
         "outbound": "proxy-eu"
     }));
     rules.push(json!({
-        "rule_set": ["geosite-category-ru", "geoip-ru"],
+        "rule_set": ru_route_rule_sets,
+        "outbound": "direct"
+    }));
+    rules.push(json!({
+        "domain_suffix": RU_DIRECT_DOMAIN_SUFFIXES,
         "outbound": "direct"
     }));
 
@@ -911,50 +993,59 @@ fn generate_singbox_config_inner(
         }
     }
 
-    let rules_dir = project_root.join("rules");
     let path_str = |p: &Path| p.to_string_lossy().replace('\\', "/");
+
+    let mut rule_set_entries = vec![
+        json!({
+            "tag": "geosite-category-ru",
+            "type": "local",
+            "format": "binary",
+            "path": path_str(&rules_dir.join("geosite-category-ru.srs"))
+        }),
+        json!({
+            "tag": "geoip-ru",
+            "type": "local",
+            "format": "binary",
+            "path": path_str(&rules_dir.join("geoip-ru.srs"))
+        }),
+        json!({
+            "tag": "user-direct",
+            "type": "local",
+            "format": "source",
+            "path": path_str(&rules_dir.join("user-direct.json"))
+        }),
+        json!({
+            "tag": "user-eu",
+            "type": "local",
+            "format": "source",
+            "path": path_str(&rules_dir.join("user-eu.json"))
+        }),
+        json!({
+            "tag": "user-us",
+            "type": "local",
+            "format": "source",
+            "path": path_str(&rules_dir.join("user-us.json"))
+        }),
+        json!({
+            "tag": "user-block",
+            "type": "local",
+            "format": "source",
+            "path": path_str(&rules_dir.join("user-block.json"))
+        }),
+    ];
+    for tag in &present_extra_ru_tags {
+        rule_set_entries.push(json!({
+            "tag": tag,
+            "type": "local",
+            "format": "binary",
+            "path": path_str(&rules_dir.join(format!("{tag}.srs")))
+        }));
+    }
 
     let route = json!({
         "auto_detect_interface": true,
         "default_domain_resolver": "dns-direct",
-        "rule_set": [
-            {
-                "tag": "geosite-category-ru",
-                "type": "local",
-                "format": "binary",
-                "path": path_str(&rules_dir.join("geosite-category-ru.srs"))
-            },
-            {
-                "tag": "geoip-ru",
-                "type": "local",
-                "format": "binary",
-                "path": path_str(&rules_dir.join("geoip-ru.srs"))
-            },
-            {
-                "tag": "user-direct",
-                "type": "local",
-                "format": "source",
-                "path": path_str(&rules_dir.join("user-direct.json"))
-            },
-            {
-                "tag": "user-eu",
-                "type": "local",
-                "format": "source",
-                "path": path_str(&rules_dir.join("user-eu.json"))
-            },
-            {
-                "tag": "user-us",
-                "type": "local",
-                "format": "source",
-                "path": path_str(&rules_dir.join("user-us.json"))
-            },
-            {
-                "tag": "user-block",
-                "type": "local",
-                "format": "source",
-                "path": path_str(&rules_dir.join("user-block.json"))
-            }
-        ],
+        "rule_set": rule_set_entries,
         "rules": rules,
         "final": "proxy-eu"
     });
@@ -1063,7 +1154,7 @@ mod tests {
 
         let outbounds = gen.config["outbounds"].as_array().unwrap();
         let auto_eu = outbounds.iter().find(|o| o["tag"] == "auto-eu").unwrap();
-        assert_eq!(auto_eu["interval"], "1m");
+        assert_eq!(auto_eu["interval"], "3m");
         assert_eq!(auto_eu["idle_timeout"], "10m");
         assert_eq!(auto_eu["tolerance"], 80);
         assert_eq!(auto_eu["interrupt_exist_connections"], true);
@@ -1080,7 +1171,7 @@ mod tests {
         assert!(!auto_list.contains(&"DE-reserve"));
 
         let auto_bypass = outbounds.iter().find(|o| o["tag"] == "auto-bypass").unwrap();
-        assert_eq!(auto_bypass["interval"], "1m");
+        assert_eq!(auto_bypass["interval"], "3m");
         assert_eq!(auto_bypass["idle_timeout"], "10m");
         assert_eq!(auto_bypass["tolerance"], 80);
         assert_eq!(auto_bypass["interrupt_exist_connections"], true);
@@ -1398,5 +1489,54 @@ mod tests {
             .position(|r| r["process_name"] == json!(["xray.exe"]) && r["outbound"] == "direct")
             .expect("xray.exe -> direct must exist");
         assert!(priv_idx < xray_idx, "ip_is_private -> direct-local must precede xray.exe -> direct");
+    }
+
+    #[test]
+    fn android_uses_battery_friendly_urltest_and_ru_direct_suffixes() {
+        let nodes = vec![
+            mk_node("n1", "DE-eu", NodeRole::Eu, false),
+            mk_node("n2", "WL-bypass", NodeRole::Bypass, false),
+        ];
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            test_socks_port: 17899,
+            clash_port: 19097,
+            xray_bridge_port: 20170,
+        };
+        let gen = generate_singbox_config_android(
+            Path::new("/nonexistent/android/files"),
+            &nodes,
+            &[],
+            &AppState::default(),
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+
+        let auto_eu = gen.config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "auto-eu")
+            .unwrap();
+        assert_eq!(auto_eu["interval"], "10m");
+        assert_eq!(auto_eu["idle_timeout"], "3m");
+
+        let route_rules = gen.config["route"]["rules"].as_array().unwrap();
+        let ru_idx = route_rules
+            .iter()
+            .position(|r| {
+                r["outbound"] == "direct"
+                    && r["domain_suffix"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == "dnevnik.ru") && a.iter().any(|v| v == ".ru"))
+            })
+            .expect("RU_DIRECT_DOMAIN_SUFFIXES direct rule must exist");
+        let us_idx = route_rules
+            .iter()
+            .position(|r| r["rule_set"] == json!(["user-us"]))
+            .unwrap();
+        assert!(us_idx < ru_idx, "user-us must precede built-in RU direct suffixes");
     }
 }

@@ -277,7 +277,7 @@ pub fn view_servers<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
         button(text("+ Подписка").size(13).font(font_semibold()))
             .padding([8, 12])
             .style(accent_button_style)
-            .on_press(Message::OpenAddSubscription),
+            .on_press(Message::QuickAddSubscriptionFromClipboard),
         button(text("Обновить все").size(13).font(font_semibold()))
             .padding([8, 11])
             .style(secondary_button_style)
