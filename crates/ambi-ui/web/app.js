@@ -570,7 +570,7 @@
     }
 
     if (scanning || (snap.scan && snap.scan.total > 0 && snap.scan.message)) {
-      const done = snap.scan.done || 0;
+      const done = snap.scan.completed ?? snap.scan.done ?? 0;
       const total = Math.max(1, snap.scan.total || 1);
       const pct = Math.min(100, (done / total) * 100);
       html += `
@@ -945,7 +945,7 @@
             <div class="row-title">Прямой РФ DNS</div>
             <div class="row-sub">DNS для российских сайтов и исключений</div>
           </div>
-          <div class="flex-row">
+          <div class="flex-row" style="flex-wrap:nowrap;flex-shrink:0">
             <input id="inp-dns" type="text" class="input mono" style="width:140px" value="${esc(snap.direct_dns)}">
             <button id="btn-save-dns" type="button" class="btn btn-sm">Применить</button>
           </div>
@@ -955,8 +955,8 @@
             <div class="row-title">Device HWID (для подписок)</div>
             <div class="row-sub">Идентификатор устройства для привязки подписки</div>
           </div>
-          <div class="flex-row">
-            <input id="inp-hwid" type="text" class="input mono" style="width:230px" value="${esc(snap.device_hwid)}">
+          <div class="flex-row" style="flex-wrap:nowrap;flex-shrink:0">
+            <input id="inp-hwid" type="text" class="input mono" style="width:clamp(185px,25vw,248px);font-size:12px" value="${esc(snap.device_hwid)}">
             <button id="btn-save-hwid" type="button" class="btn btn-sm">Сохранить</button>
             <button id="btn-reset-hwid" type="button" class="btn btn-sm">Сбросить</button>
           </div>

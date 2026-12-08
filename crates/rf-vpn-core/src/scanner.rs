@@ -5,16 +5,18 @@ use crate::runner::{start_scan_runner_from_state, stop_active};
 use crate::store::{load_scan_cache, resolve_nodes_from_state, save_scan_cache};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{watch, Semaphore};
 
 const PROBE_BYTES_TARGET: usize = 131_072; // 128 KB anti-TSPU probe
 const PHASE2_BYTES_TARGET: usize = 8_388_608; // 8 MB speed ramp
 const PHASE2_WARMUP_MS: u64 = 800; // discard TCP slow-start window
 const PHASE2_WINDOW_MS: u64 = 3_500; // cap per-node speed window to 3.5s
 const PHASE1_CONCURRENCY: usize = 4;
+const PHASE1_NODE_HARD_TIMEOUT_SECS: u64 = 25;
+const PHASE2_NODE_HARD_TIMEOUT_SECS: u64 = 18;
 const PHASE2_TOP_N: usize = 5;
 
 #[derive(Debug, Clone)]
@@ -28,12 +30,34 @@ enum ScanJobKind {
 #[derive(Clone)]
 pub struct ScannerManager {
     snapshot: Arc<Mutex<ScanSnapshot>>,
+    revision: Arc<AtomicU64>,
     cancel_flag: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
+    cancel_tx: watch::Sender<bool>,
+}
+
+struct RunningResetGuard<'a>(&'a ScannerManager);
+impl Drop for RunningResetGuard<'_> {
+    fn drop(&mut self) {
+        let mut changed = false;
+        if let Ok(mut s) = self.0.snapshot.lock() {
+            if s.running {
+                s.running = false;
+                if s.phase != "done" && s.phase != "stopped" && s.phase != "error" {
+                    s.phase = "error".to_string();
+                    s.message = "Сканирование прервано".to_string();
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.0.bump_revision();
+        }
+    }
 }
 
 impl ScannerManager {
     pub fn new() -> Self {
+        let (cancel_tx, _rx) = watch::channel(false);
         Self {
             snapshot: Arc::new(Mutex::new(ScanSnapshot {
                 running: false,
@@ -43,9 +67,18 @@ impl ScannerManager {
                 total: 0,
                 results: HashMap::new(),
             })),
+            revision: Arc::new(AtomicU64::new(0)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
-            cancel_notify: Arc::new(Notify::new()),
+            cancel_tx,
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn load_cached_results(&self, paths: &Paths, state: &AppState) {
@@ -72,6 +105,7 @@ impl ScannerManager {
                 s.results.insert(n.tag.clone(), entry);
             }
         }
+        self.bump_revision();
     }
 
     pub fn get_snapshot(&self) -> ScanSnapshot {
@@ -80,11 +114,12 @@ impl ScannerManager {
 
     pub fn request_stop(&self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_waiters();
+        let _ = self.cancel_tx.send(true);
         let mut s = self.snapshot.lock().unwrap();
         if s.running {
             s.message = "Остановка сканирования...".to_string();
         }
+        self.bump_revision();
     }
 
     pub fn start_scan(
@@ -144,9 +179,12 @@ impl ScannerManager {
         }
 
         self.cancel_flag.store(false, Ordering::SeqCst);
+        let _ = self.cancel_tx.send(false);
+        self.bump_revision();
         let mgr = self.clone();
 
         handle.spawn(async move {
+            let _reset_guard = RunningResetGuard(&mgr);
             let res = mgr.run_scan_inner(&paths, &state, kind).await;
             let results_snapshot = {
                 let mut s = mgr.snapshot.lock().unwrap();
@@ -158,6 +196,7 @@ impl ScannerManager {
                             s.message = "Сканирование остановлено пользователем".to_string();
                         } else {
                             s.phase = "done".to_string();
+                            s.completed = s.total;
                             s.message = "Проверка завершена".to_string();
                         }
                     }
@@ -168,6 +207,7 @@ impl ScannerManager {
                 }
                 s.results.clone()
             };
+            mgr.bump_revision();
 
             let mut cache = load_scan_cache(&paths);
             for m in results_snapshot.values() {
@@ -237,10 +277,9 @@ impl ScannerManager {
         } else {
             if temp_pid.is_some() {
                 // Give freshly spawned sing-box / xray listeners 800ms to settle before firing probes
-                let notified = self.cancel_notify.notified();
-                tokio::pin!(notified);
+                let mut rx = self.cancel_tx.subscribe();
                 tokio::select! {
-                    _ = &mut notified => {}
+                    _ = rx.wait_for(|&c| c) => {}
                     _ = tokio::time::sleep(Duration::from_millis(800)) => {}
                 }
             }
@@ -349,6 +388,7 @@ impl ScannerManager {
                 }
             };
         }
+        self.bump_revision();
 
         // Skip Phase 1 in single-speed mode only if we run fresh Phase 1+2 cleanly
         let sem = Arc::new(Semaphore::new(PHASE1_CONCURRENCY));
@@ -357,6 +397,7 @@ impl ScannerManager {
         for node in scannable_nodes.iter().cloned() {
             let sem_c = Arc::clone(&sem);
             let snap = Arc::clone(&self.snapshot);
+            let rev = Arc::clone(&self.revision);
             let cancel = Arc::clone(&self.cancel_flag);
             let port = ctrl.test_socks_port;
             let pass = ctrl.test_socks_password.clone();
@@ -371,21 +412,49 @@ impl ScannerManager {
                     if let Some(m) = st.results.get_mut(&node.tag) {
                         m.status_text = "Фаза 1: проверка...".to_string();
                     }
+                    rev.fetch_add(1, Ordering::Release);
                 }
-                let mut metrics = run_phase1_node(&node, port, &pass, &cancel).await;
+                let mut metrics = match tokio::time::timeout(
+                    Duration::from_secs(PHASE1_NODE_HARD_TIMEOUT_SECS),
+                    run_phase1_node(&node, port, &pass, &cancel),
+                )
+                .await
+                {
+                    Ok(m) => m,
+                    Err(_) => NodeScanMetrics {
+                        tag: node.tag.clone(),
+                        key: node.key.clone(),
+                        name: if node.display_name.is_empty() {
+                            node.name.clone()
+                        } else {
+                            node.display_name.clone()
+                        },
+                        status_text: "Таймаут проверки".to_string(),
+                        ttfb_ms: None,
+                        probe_bytes: 0,
+                        anti_tspu_ok: Some(false),
+                        exit_ip: None,
+                        country: None,
+                        gemini_status: None,
+                        openai_status: None,
+                        phase2_mbps: None,
+                    },
+                };
                 let mut st = snap.lock().unwrap();
                 if let Some(prev) = st.results.get(&node.tag) {
-                    metrics.phase2_mbps = prev.phase2_mbps;
+                    if metrics.phase2_mbps.is_none() {
+                        metrics.phase2_mbps = prev.phase2_mbps;
+                    }
                 }
                 st.results.insert(node.tag.clone(), metrics);
                 st.completed += 1;
+                rev.fetch_add(1, Ordering::Release);
             }));
         }
 
         let abort_handles: Vec<tokio::task::AbortHandle> =
             handles.iter().map(|h| h.abort_handle()).collect();
-        let notified = self.cancel_notify.notified();
-        tokio::pin!(notified);
+        let mut cancel_rx = self.cancel_tx.subscribe();
         if self.cancel_flag.load(Ordering::SeqCst) {
             for ah in abort_handles {
                 ah.abort();
@@ -399,7 +468,7 @@ impl ScannerManager {
             }
         };
         tokio::select! {
-            _ = &mut notified => {
+            _ = cancel_rx.wait_for(|&c| c) => {
                 for ah in abort_handles {
                     ah.abort();
                 }
@@ -463,10 +532,9 @@ impl ScannerManager {
                 top_nodes.len()
             );
         }
+        self.bump_revision();
 
         for node in &top_nodes {
-            let notified = self.cancel_notify.notified();
-            tokio::pin!(notified);
             if self.cancel_flag.load(Ordering::SeqCst) {
                 return Ok(true);
             }
@@ -482,30 +550,41 @@ impl ScannerManager {
                     m.status_text = "Фаза 2: замер скорости...".to_string();
                 }
             }
+            self.bump_revision();
 
+            let mut cancel_rx = self.cancel_tx.subscribe();
             let speed_res = tokio::select! {
-                _ = &mut notified => return Ok(true),
-                res = run_phase2_node(
-                    node,
-                    ctrl.test_socks_port,
-                    &ctrl.test_socks_password,
-                    &self.cancel_flag,
-                ) => res,
+                _ = cancel_rx.wait_for(|&c| c) => return Ok(true),
+                res = tokio::time::timeout(
+                    Duration::from_secs(PHASE2_NODE_HARD_TIMEOUT_SECS),
+                    run_phase2_node(
+                        node,
+                        ctrl.test_socks_port,
+                        &ctrl.test_socks_password,
+                        &self.cancel_flag,
+                    ),
+                ) => match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err("Таймаут замера скорости".to_string()),
+                },
             };
 
-            let mut st = self.snapshot.lock().unwrap();
-            if let Some(m) = st.results.get_mut(&node.tag) {
-                match speed_res {
-                    Ok(mbps) => {
-                        m.phase2_mbps = Some(mbps);
-                        m.status_text = format!("ОК ({mbps:.1} Мбит/с)");
-                    }
-                    Err(e) => {
-                        m.status_text = format!("Фаза 1 ОК, Фаза 2: {e}");
+            {
+                let mut st = self.snapshot.lock().unwrap();
+                if let Some(m) = st.results.get_mut(&node.tag) {
+                    match speed_res {
+                        Ok(mbps) => {
+                            m.phase2_mbps = Some(mbps);
+                            m.status_text = format!("ОК ({mbps:.1} Мбит/с)");
+                        }
+                        Err(e) => {
+                            m.status_text = format!("Фаза 1 ОК, Фаза 2: {e}");
+                        }
                     }
                 }
+                st.completed += 1;
             }
-            st.completed += 1;
+            self.bump_revision();
         }
 
         Ok(self.cancel_flag.load(Ordering::Relaxed))
@@ -907,7 +986,7 @@ async fn run_phase2_node(
     password: &str,
     cancel: &AtomicBool,
 ) -> Result<f64, String> {
-    let client = build_socks_client(&node.tag, password, socks_port, 16)?;
+    let client = build_socks_client(&node.tag, password, socks_port, 9)?;
     let targets = [
         (format!("https://speed.cloudflare.com/__down?bytes={PHASE2_BYTES_TARGET}"), false),
         ("https://proof.ovh.net/files/10Mb.dat".to_string(), true),

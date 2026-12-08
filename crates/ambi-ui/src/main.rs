@@ -1026,6 +1026,9 @@ fn main() {
         let px_mon = proxy.clone();
         rt_handle.spawn(async move {
             let mut last_mtime = read_file_mtime(&sh_mon.paths.state_file);
+            let mut last_scan_rev = sh_mon.scanner.revision();
+            let mut last_busy = sh_mon.busy.load(Ordering::Relaxed);
+            let mut last_geo_updating = sh_mon.geo_updating.load(Ordering::Relaxed);
             let mut last_connected = check_live_control(&sh_mon.paths).is_some();
             if last_connected {
                 if let Some(ctrl) = check_live_control(&sh_mon.paths) {
@@ -1034,7 +1037,10 @@ fn main() {
             }
             let mut ticks: u64 = 0;
             loop {
-                tokio::time::sleep(Duration::from_millis(1000)).await;
+                let fast_tick = sh_mon.scanner.get_snapshot().running
+                    || sh_mon.busy.load(Ordering::Relaxed)
+                    || sh_mon.geo_updating.load(Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(if fast_tick { 500 } else { 1000 })).await;
                 if sh_mon.exit_requested.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1053,12 +1059,21 @@ fn main() {
                 }
 
                 let cur_mtime = read_file_mtime(&sh_mon.paths.state_file);
-                let scan_running = sh_mon.scanner.get_snapshot().running;
+                let cur_scan_rev = sh_mon.scanner.revision();
                 let busy = sh_mon.busy.load(Ordering::Relaxed);
                 let geo_updating = sh_mon.geo_updating.load(Ordering::Relaxed);
 
-                if scan_running || busy || geo_updating || cur_mtime != last_mtime {
+                if cur_scan_rev != last_scan_rev
+                    || busy != last_busy
+                    || busy
+                    || geo_updating != last_geo_updating
+                    || geo_updating
+                    || cur_mtime != last_mtime
+                {
                     last_mtime = cur_mtime;
+                    last_scan_rev = cur_scan_rev;
+                    last_busy = busy;
+                    last_geo_updating = geo_updating;
                     let snap = refresh_and_build_snapshot(Arc::clone(&sh_mon)).await;
                     last_connected = snap.connected;
                     if let Ok(v) = serde_json::to_value(&snap) {

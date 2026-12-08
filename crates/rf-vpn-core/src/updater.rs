@@ -13,6 +13,8 @@ pub const GITHUB_OWNER: &str = "Gomegan";
 pub const GITHUB_REPO: &str = "Ambi-VPN-Client";
 pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/Gomegan/Ambi-VPN-Client/releases/latest";
+pub const GITHUB_LATEST_RELEASE_WEB: &str =
+    "https://github.com/Gomegan/Ambi-VPN-Client/releases/latest";
 
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "github.com",
@@ -181,14 +183,14 @@ async fn get_text_with_fallback(
     active_mixed_port: Option<u16>,
     accept_header: Option<&str>,
 ) -> Result<String, String> {
+    let mut proxy_attempts = vec![None];
+    if let Some(p) = active_mixed_port {
+        proxy_attempts.push(Some(p));
+    }
+
     let mut last_err = String::new();
-    for proxy_port in [None, active_mixed_port] {
-        if proxy_port.is_none() && last_err.is_empty() {
-            // direct attempt
-        } else if proxy_port.is_none() {
-            continue;
-        }
-        let Ok(client) = build_http_client(current_version, Duration::from_secs(12), proxy_port)
+    for proxy_port in proxy_attempts {
+        let Ok(client) = build_http_client(current_version, Duration::from_secs(10), proxy_port)
         else {
             continue;
         };
@@ -218,18 +220,172 @@ async fn get_text_with_fallback(
     })
 }
 
+async fn resolve_final_url_with_fallback(
+    url: &str,
+    current_version: &str,
+    active_mixed_port: Option<u16>,
+) -> Result<String, String> {
+    let mut proxy_attempts = vec![None];
+    if let Some(p) = active_mixed_port {
+        proxy_attempts.push(Some(p));
+    }
+
+    let mut last_err = String::new();
+    for proxy_port in proxy_attempts {
+        let Ok(client) = build_http_client(current_version, Duration::from_secs(10), proxy_port)
+        else {
+            continue;
+        };
+        match client.get(url).header("Accept", "text/html").send().await {
+            Ok(resp) => {
+                if resp.status().is_success() {
+                    return Ok(resp.url().as_str().to_string());
+                }
+                last_err = format!("HTTP {}", resp.status());
+            }
+            Err(e) => {
+                last_err = format!("ошибка сети: {e}");
+            }
+        }
+    }
+    Err(if last_err.is_empty() {
+        "Не удалось подключиться к GitHub".to_string()
+    } else {
+        last_err
+    })
+}
+
+pub fn extract_release_tag_from_web_url(final_url: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let pos = final_url.find(marker)?;
+    let raw = &final_url[pos + marker.len()..];
+    let tag = raw
+        .split(['?', '#', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+pub fn parse_expanded_assets_html(html: &str, tag: &str) -> Vec<GitHubAssetDto> {
+    let needle = format!("/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag}/");
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut rest = html;
+
+    while let Some(pos) = rest.find(&needle) {
+        let after = &rest[pos + needle.len()..];
+        let Some(end) = after.find(['"', '\'', '<', ' ', '?']) else {
+            break;
+        };
+        let filename = after[..end].trim();
+        if !filename.is_empty() && !filename.contains('/') && seen.insert(filename.to_string()) {
+            out.push(GitHubAssetDto {
+                name: filename.to_string(),
+                browser_download_url: format!("https://github.com{needle}{filename}"),
+                size: 0,
+            });
+        }
+        rest = &after[end..];
+    }
+    out
+}
+
+async fn check_for_update_via_web(
+    current_version: &str,
+    kind: ReleaseAssetKind,
+    active_mixed_port: Option<u16>,
+) -> Result<Option<UpdateInfo>, String> {
+    let final_url =
+        resolve_final_url_with_fallback(GITHUB_LATEST_RELEASE_WEB, current_version, active_mixed_port)
+            .await?;
+
+    let Some(tag) = extract_release_tag_from_web_url(&final_url) else {
+        // Redirected to `/releases` without `/tag/...` -> no published releases yet.
+        return Ok(None);
+    };
+
+    let latest_clean = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    if !is_newer_version(current_version, &latest_clean) {
+        return Ok(None);
+    }
+
+    let expanded_url =
+        format!("https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/expanded_assets/{tag}");
+    let html = get_text_with_fallback(&expanded_url, current_version, active_mixed_port, Some("text/html")).await?;
+    let assets = parse_expanded_assets_html(&html, &tag);
+    let Some(asset) = select_release_asset(&assets, kind) else {
+        return Ok(None);
+    };
+    if !is_allowed_download_url(&asset.browser_download_url) {
+        return Err("URL файла обновления не прошёл проверку домена GitHub".to_string());
+    }
+
+    let mut expected_sha256 = None;
+    if let Some(sums_asset) = assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+    {
+        if is_allowed_download_url(&sums_asset.browser_download_url) {
+            if let Ok(sums_txt) = get_text_with_fallback(
+                &sums_asset.browser_download_url,
+                current_version,
+                active_mixed_port,
+                None,
+            )
+            .await
+            {
+                expected_sha256 = parse_sha256sums(&sums_txt, &asset.name);
+            }
+        }
+    }
+
+    Ok(Some(UpdateInfo {
+        current_version: current_version.trim().trim_start_matches(['v', 'V']).to_string(),
+        latest_version: latest_clean,
+        release_url: final_url,
+        notes: String::new(),
+        asset_name: asset.name.clone(),
+        download_url: asset.browser_download_url.clone(),
+        asset_size: asset.size,
+        expected_sha256,
+        kind,
+    }))
+}
+
 pub async fn check_for_update(
     current_version: &str,
     kind: ReleaseAssetKind,
     active_mixed_port: Option<u16>,
 ) -> Result<Option<UpdateInfo>, String> {
-    let body = get_text_with_fallback(
+    let body = match get_text_with_fallback(
         GITHUB_LATEST_RELEASE_API,
         current_version,
         active_mixed_port,
         Some("application/vnd.github+json"),
     )
-    .await?;
+    .await
+    {
+        Ok(b) => b,
+        Err(api_err) => {
+            // Unauthenticated api.github.com is strictly capped at 60 req/hr per IP (HTTP 403/429).
+            // Fall back to standard github.com release URLs which have no API rate limit.
+            return match check_for_update_via_web(current_version, kind, active_mixed_port).await {
+                Ok(v) => Ok(v),
+                Err(_) => {
+                    if api_err.contains("403") || api_err.contains("429") {
+                        Err("GitHub временно ограничил запросы. Повторите чуть позже.".to_string())
+                    } else {
+                        Err(api_err)
+                    }
+                }
+            };
+        }
+    };
 
     let release: GitHubReleaseDto = serde_json::from_str(&body)
         .map_err(|e| format!("Некорректный JSON GitHub Release: {e}"))?;
@@ -541,6 +697,37 @@ mod tests {
                 .unwrap()
                 .name,
             "Ambi-1.0.4-android-arm64-v8a.apk"
+        );
+    }
+
+    #[test]
+    fn parses_web_release_fallback_urls_and_expanded_assets() {
+        assert_eq!(
+            extract_release_tag_from_web_url(
+                "https://github.com/Gomegan/Ambi-VPN-Client/releases/tag/v1.0.4"
+            )
+            .as_deref(),
+            Some("v1.0.4")
+        );
+        assert_eq!(
+            extract_release_tag_from_web_url("https://github.com/Gomegan/Ambi-VPN-Client/releases"),
+            None
+        );
+
+        let html = r#"
+          <ul>
+            <li><a href="/Gomegan/Ambi-VPN-Client/releases/download/v1.0.4/Ambi-1.0.4-win64-setup.exe">setup</a></li>
+            <li><a href="/Gomegan/Ambi-VPN-Client/releases/download/v1.0.4/Ambi-1.0.4-win64-portable.zip">portable</a></li>
+            <li><a href="/Gomegan/Ambi-VPN-Client/releases/download/v1.0.4/SHA256SUMS.txt">sums</a></li>
+          </ul>
+        "#;
+        let parsed = parse_expanded_assets_html(html, "v1.0.4");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            select_release_asset(&parsed, ReleaseAssetKind::WindowsPortable)
+                .unwrap()
+                .browser_download_url,
+            "https://github.com/Gomegan/Ambi-VPN-Client/releases/download/v1.0.4/Ambi-1.0.4-win64-portable.zip"
         );
     }
 }
