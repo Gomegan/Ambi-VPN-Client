@@ -106,12 +106,12 @@
 
 Скачайте пакеты со страницы [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.6-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
+1. **`Ambi-1.0.7-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
    - устанавливает службу `AmbiService` (запуск TUN без повторного UAC);
    - хранит данные и подписки в `%LOCALAPPDATA%\Ambi`, регистрирует `incy://` и `ambi://`.
-2. **`Ambi-1.0.6-win64-portable.zip`** — портативная версия для Windows:
+2. **`Ambi-1.0.7-win64-portable.zip`** — портативная версия для Windows:
    - содержит `portable.flag`, хранит `data/`, `rules/` и `runtime/` рядом с `Ambi.exe`.
-3. **`Ambi-1.0.6-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
+3. **`Ambi-1.0.7-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
 
 > **Предупреждение Windows SmartScreen:** бинарные файлы Windows не подписаны коммерческим сертификатом EV Code Signing. При первом запуске выберите **«Подробнее» → «Выполнить в любом случае»** и при желании сверьте SHA-256 с файлом `SHA256SUMS.txt` из релиза.
 
@@ -216,9 +216,9 @@ When **Auto** (`auto-eu`) is active alongside available **`auto-bypass`** nodes 
 
 Download packages from [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.6-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
-2. **`Ambi-1.0.6-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
-3. **`Ambi-1.0.6-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
+1. **`Ambi-1.0.7-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
+2. **`Ambi-1.0.7-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
+3. **`Ambi-1.0.7-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
 
 > **Windows SmartScreen notice:** Windows binaries are not signed with a commercial EV Code Signing certificate. Click **More info → Run anyway** and verify checksums against `SHA256SUMS.txt`.
 
