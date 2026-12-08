@@ -367,7 +367,10 @@ pub fn generate_singbox_config(
 
 #[derive(Clone, Copy)]
 enum ConfigTarget<'a> {
-    Desktop { ui_dir: &'a Path },
+    Desktop {
+        ui_dir: &'a Path,
+        bind_interface: Option<&'a str>,
+    },
     Android,
 }
 
@@ -382,9 +385,37 @@ pub fn generate_singbox_config_with_ui(
     ports: RuntimePorts,
     clash_secret: String,
 ) -> Result<GeneratedSingBox, String> {
+    generate_singbox_config_desktop(
+        project_root,
+        ui_dir,
+        nodes,
+        xray_routes,
+        state,
+        mode,
+        ports,
+        clash_secret,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_singbox_config_desktop(
+    project_root: &Path,
+    ui_dir: &Path,
+    nodes: &[Node],
+    xray_routes: &[XrayBridgeRoute],
+    state: &AppState,
+    mode: AppMode,
+    ports: RuntimePorts,
+    clash_secret: String,
+    bind_interface: Option<&str>,
+) -> Result<GeneratedSingBox, String> {
     generate_singbox_config_inner(
         project_root,
-        ConfigTarget::Desktop { ui_dir },
+        ConfigTarget::Desktop {
+            ui_dir,
+            bind_interface,
+        },
         nodes,
         xray_routes,
         state,
@@ -427,6 +458,13 @@ fn generate_singbox_config_inner(
     ports: RuntimePorts,
     clash_secret: String,
 ) -> Result<GeneratedSingBox, String> {
+    let desktop_bind_iface: Option<&str> = match target {
+        ConfigTarget::Desktop { bind_interface, .. } => {
+            bind_interface.map(str::trim).filter(|s| !s.is_empty())
+        }
+        ConfigTarget::Android => None,
+    };
+
     let test_socks_password = random_hex(12);
     let bridge_map: HashMap<&str, &XrayBridgeRoute> = xray_routes
         .iter()
@@ -463,6 +501,11 @@ fn generate_singbox_config_inner(
         } else if let NodeBackend::SingBox(val) = &node.backend {
             let mut v = val.clone();
             v["tag"] = json!(sb_tag);
+            if let Some(iface) = desktop_bind_iface {
+                if v.get("bind_interface").is_none() && v.get("detour").is_none() {
+                    v["bind_interface"] = json!(iface);
+                }
+            }
             v
         } else {
             continue;
@@ -524,10 +567,22 @@ fn generate_singbox_config_inner(
         "interrupt_exist_connections": true
     }));
 
-    outbounds.push(json!({
-        "type": "direct",
-        "tag": "direct"
-    }));
+    if let Some(iface) = desktop_bind_iface {
+        outbounds.push(json!({
+            "type": "direct",
+            "tag": "direct",
+            "bind_interface": iface
+        }));
+        outbounds.push(json!({
+            "type": "direct",
+            "tag": "direct-local"
+        }));
+    } else {
+        outbounds.push(json!({
+            "type": "direct",
+            "tag": "direct"
+        }));
+    }
 
     // Dedicated socks-test inbound with shared per-run password for isolated node probes
     let mut test_users = Vec::new();
@@ -683,11 +738,22 @@ fn generate_singbox_config_inner(
     }));
 
     let direct_dns_server = match target {
-        ConfigTarget::Desktop { .. } => json!({
-            "type": "udp",
-            "tag": "dns-direct",
-            "server": direct_dns_ip
-        }),
+        ConfigTarget::Desktop { .. } => {
+            let mut srv = json!({
+                "type": "udp",
+                "tag": "dns-direct",
+                "server": direct_dns_ip
+            });
+            if let Some(iface) = desktop_bind_iface {
+                let is_loopback = direct_dns_ip
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+                if !is_loopback {
+                    srv["bind_interface"] = json!(iface);
+                }
+            }
+            srv
+        }
         ConfigTarget::Android => json!({
             "type": "local",
             "tag": "dns-direct"
@@ -723,16 +789,20 @@ fn generate_singbox_config_inner(
     ];
     rules.extend(test_rules);
 
+    rules.push(json!({
+        "ip_is_private": true,
+        "outbound": if desktop_bind_iface.is_some() {
+            "direct-local"
+        } else {
+            "direct"
+        }
+    }));
     if matches!(target, ConfigTarget::Desktop { .. }) {
         rules.push(json!({
             "process_name": ["xray.exe"],
             "outbound": "direct"
         }));
     }
-    rules.push(json!({
-        "ip_is_private": true,
-        "outbound": "direct"
-    }));
     rules.push(json!({
         "protocol": "bittorrent",
         "outbound": "direct"
@@ -896,7 +966,7 @@ fn generate_singbox_config_inner(
     };
 
     let clash_api = match target {
-        ConfigTarget::Desktop { ui_dir } => json!({
+        ConfigTarget::Desktop { ui_dir, .. } => json!({
             "external_controller": format!("127.0.0.1:{}", ports.clash_port),
             "external_ui": path_str(ui_dir),
             "secret": clash_secret
@@ -1253,5 +1323,80 @@ mod tests {
         assert_eq!(ob["type"], "socks");
         assert_eq!(ob["server"], "127.0.0.1");
         assert_eq!(ob["inet4_bind_address"], "127.0.0.1");
+    }
+
+    #[test]
+    fn desktop_tun_binds_physical_nic_safely() {
+        let sb_node = mk_node("n1", "SE-shvetsiya", NodeRole::Eu, false);
+        let mut xr_node = mk_node("n2", "DE-xhttp", NodeRole::Eu, false);
+        xr_node.needs_xray_bridge = true;
+        xr_node.backend = NodeBackend::XrayJson {
+            outbound: json!({
+                "protocol": "vless",
+                "settings": { "vnext": [] }
+            }),
+        };
+        let xray_routes = vec![XrayBridgeRoute {
+            node_id: "n2".to_string(),
+            outbound_tag: "xray-DE-xhttp".to_string(),
+            username: "xuser-0".to_string(),
+            password: "secret".to_string(),
+            port: 20170,
+        }];
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            test_socks_port: 17899,
+            clash_port: 19097,
+            xray_bridge_port: 20170,
+        };
+        let gen = generate_singbox_config_desktop(
+            Path::new(r"C:\Ambi"),
+            Path::new(r"C:\Ambi\ui"),
+            &[sb_node, xr_node],
+            &xray_routes,
+            &AppState::default(),
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+            Some("Ethernet"),
+        )
+        .unwrap();
+
+        let route = &gen.config["route"];
+        assert_eq!(route["auto_detect_interface"], true);
+        assert!(route.get("default_interface").is_none(), "must not set route.default_interface");
+
+        let outbounds = gen.config["outbounds"].as_array().unwrap();
+        let se = outbounds.iter().find(|o| o["tag"] == "SE-shvetsiya").unwrap();
+        assert_eq!(se["bind_interface"], "Ethernet");
+
+        let xr = outbounds.iter().find(|o| o["tag"] == "DE-xhttp").unwrap();
+        assert_eq!(xr["type"], "socks");
+        assert!(xr.get("bind_interface").is_none(), "socks 127.0.0.1 bridge must not bind_interface");
+
+        let direct = outbounds.iter().find(|o| o["tag"] == "direct").unwrap();
+        assert_eq!(direct["bind_interface"], "Ethernet");
+
+        let direct_local = outbounds.iter().find(|o| o["tag"] == "direct-local").unwrap();
+        assert!(direct_local.get("bind_interface").is_none());
+
+        let dns_direct = gen.config["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["tag"] == "dns-direct")
+            .unwrap();
+        assert_eq!(dns_direct["bind_interface"], "Ethernet");
+
+        let rules = route["rules"].as_array().unwrap();
+        let priv_idx = rules
+            .iter()
+            .position(|r| r["ip_is_private"] == true && r["outbound"] == "direct-local")
+            .expect("ip_is_private -> direct-local must exist");
+        let xray_idx = rules
+            .iter()
+            .position(|r| r["process_name"] == json!(["xray.exe"]) && r["outbound"] == "direct")
+            .expect("xray.exe -> direct must exist");
+        assert!(priv_idx < xray_idx, "ip_is_private -> direct-local must precede xray.exe -> direct");
     }
 }

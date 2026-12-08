@@ -40,6 +40,14 @@ pub enum ServiceRequest {
         #[serde(default)]
         data_dir: Option<String>,
     },
+    ResolveConflicts {
+        #[serde(default)]
+        services: Vec<String>,
+        #[serde(default)]
+        processes: Vec<String>,
+        #[serde(default)]
+        stop_foreign_vpn_cores: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +60,8 @@ pub struct ServiceResponse {
     #[serde(default)]
     pub control: Option<ControlInfo>,
     #[serde(default)]
+    pub resolve_result: Option<crate::conflicts::ConflictResolveResult>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -62,6 +72,7 @@ impl ServiceResponse {
             version: None,
             running: false,
             control: None,
+            resolve_result: None,
             error: Some(msg.into()),
         }
     }
@@ -332,6 +343,42 @@ pub fn service_stop_tun(paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
+pub enum ServiceResolveOutcome {
+    Resolved(crate::conflicts::ConflictResolveResult),
+    Unavailable,
+    Unsupported,
+    Failed(String),
+}
+
+pub fn try_service_resolve_conflicts(
+    plan: &crate::conflicts::ConflictResolvePlan,
+) -> ServiceResolveOutcome {
+    let req = ServiceRequest::ResolveConflicts {
+        services: plan.services.clone(),
+        processes: plan.processes.clone(),
+        stop_foreign_vpn_cores: plan.stop_foreign_vpn_cores,
+    };
+    match send_service_request_inner(&req, Duration::from_secs(15)) {
+        Ok(resp) => {
+            if !resp.ok {
+                let err_msg = resp
+                    .error
+                    .unwrap_or_else(|| "AmbiService вернул ошибку при устранении конфликтов".to_string());
+                if err_msg.contains("Некорректный JSON-запрос") || err_msg.contains("unknown variant") {
+                    return ServiceResolveOutcome::Unsupported;
+                }
+                return ServiceResolveOutcome::Failed(err_msg);
+            }
+            match resp.resolve_result {
+                Some(res) => ServiceResolveOutcome::Resolved(res),
+                None => ServiceResolveOutcome::Unsupported,
+            }
+        }
+        Err(PipeCallError::Unavailable) => ServiceResolveOutcome::Unavailable,
+        Err(PipeCallError::Failed(err)) => ServiceResolveOutcome::Failed(err),
+    }
+}
+
 /// Reads a single JSON line from a blocking reader up to `max_bytes` (exposed for pipe handler & tests).
 pub fn read_ipc_line_bounded<R: Read>(reader: &mut R, max_bytes: usize) -> Result<String, String> {
     let mut buf = Vec::with_capacity(512);
@@ -408,6 +455,7 @@ mod tests {
             version: Some("1.0.0".into()),
             running: true,
             control: None,
+            resolve_result: None,
             error: None,
         };
         let resp_raw = serde_json::to_string(&resp).unwrap();
@@ -415,5 +463,15 @@ mod tests {
         assert!(resp_parsed.ok);
         assert!(resp_parsed.running);
         assert_eq!(resp_parsed.version.as_deref(), Some("1.0.0"));
+
+        let res_req = ServiceRequest::ResolveConflicts {
+            services: vec!["WinDivert14".into(), "happd".into()],
+            processes: vec!["winws.exe".into()],
+            stop_foreign_vpn_cores: true,
+        };
+        let res_raw = serde_json::to_string(&res_req).unwrap();
+        assert!(res_raw.contains(r#""cmd":"resolve_conflicts""#));
+        let res_parsed: ServiceRequest = serde_json::from_str(&res_raw).unwrap();
+        assert_eq!(res_parsed, res_req);
     }
 }

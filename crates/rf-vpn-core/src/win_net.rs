@@ -9,8 +9,8 @@ use std::ptr::{null, null_mut};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GetBestRoute2, GAA_FLAG_INCLUDE_GATEWAYS, IP_ADAPTER_ADDRESSES_LH,
-    MIB_IPFORWARD_ROW2,
+    FreeMibTable, GetAdaptersAddresses, GetBestRoute2, GetIpForwardTable2,
+    GAA_FLAG_INCLUDE_GATEWAYS, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
 };
 use windows::Win32::Networking::WinSock::{
     AF_INET, IN_ADDR, SOCKADDR_IN, SOCKADDR_INET,
@@ -93,6 +93,181 @@ pub fn flush_dns_cache() {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveAdapterInfo {
+    pub interface_index: u32,
+    pub alias: String,
+    pub description: String,
+    pub if_type: u32,
+    pub has_default_route: bool,
+}
+
+const VIRTUAL_OR_TUNNEL_TOKENS: &[&str] = &[
+    "rfvpn",
+    "happ",
+    "happ tunnel",
+    "wintun",
+    "wireguard",
+    "sing-tun",
+    "tap-",
+    "tap-windows",
+    "openvpn",
+    "amnezia",
+    "cloudflare",
+    "warp",
+    "tailscale",
+    "zerotier",
+    "outline",
+    "nordlynx",
+    "mullvad",
+    "hiddify",
+    "nekoray",
+    "nekobox",
+    "v2ray",
+    "clash",
+    "proton",
+    "radmin",
+    "hamachi",
+    "loopback",
+    "vethernet",
+    "hyper-v",
+    "vmware",
+    "virtualbox",
+    "vbox",
+    "wsl",
+    "docker",
+    "km-test",
+    "wi-fi direct virtual",
+];
+
+const CONFLICTING_VPN_TOKENS: &[&str] = &[
+    "happ",
+    "happ tunnel",
+    "wintun",
+    "wireguard",
+    "sing-tun",
+    "amnezia",
+    "cloudflare",
+    "warp",
+    "openvpn",
+    "tap-windows",
+    "tap-",
+    "outline",
+    "nordlynx",
+    "mullvad",
+    "tailscale",
+    "hiddify",
+    "nekoray",
+    "nekobox",
+    "clash",
+    "proton",
+];
+
+const BENIGN_VIRTUAL_TOKENS: &[&str] = &[
+    "vethernet",
+    "hyper-v",
+    "vmware",
+    "virtualbox",
+    "vbox",
+    "wsl",
+    "docker",
+    "km-test",
+    "wi-fi direct virtual",
+];
+
+pub fn is_virtual_or_tunnel_adapter(alias: &str, description: &str, if_type: u32) -> bool {
+    if matches!(if_type, 24 | 53 | 131) {
+        return true;
+    }
+    let alias_low = alias.to_lowercase();
+    let desc_low = description.to_lowercase();
+    VIRTUAL_OR_TUNNEL_TOKENS
+        .iter()
+        .any(|tok| alias_low.contains(tok) || desc_low.contains(tok))
+}
+
+pub fn is_conflicting_vpn_adapter(alias: &str, description: &str, if_type: u32) -> bool {
+    let alias_low = alias.trim().to_lowercase();
+    let desc_low = description.trim().to_lowercase();
+    if alias_low == "rfvpn-tun" || if_type == 24 || alias_low.contains("loopback") || desc_low.contains("loopback") {
+        return false;
+    }
+    if BENIGN_VIRTUAL_TOKENS
+        .iter()
+        .any(|tok| alias_low.contains(tok) || desc_low.contains(tok))
+    {
+        return false;
+    }
+    CONFLICTING_VPN_TOKENS
+        .iter()
+        .any(|tok| alias_low.contains(tok) || desc_low.contains(tok))
+}
+
+/// Lists all Up IPv4 network adapters with whether each has an active `0.0.0.0/0` default route.
+pub fn list_up_ipv4_adapters() -> Result<Vec<ActiveAdapterInfo>, String> {
+    unsafe {
+        let mut default_route_ifs = std::collections::HashSet::new();
+        let mut table_ptr: *mut MIB_IPFORWARD_TABLE2 = null_mut();
+        if GetIpForwardTable2(AF_INET, &mut table_ptr).is_ok() && !table_ptr.is_null() {
+            let table = &*table_ptr;
+            let rows = std::slice::from_raw_parts(table.Table.as_ptr(), table.NumEntries as usize);
+            for row in rows {
+                if row.DestinationPrefix.PrefixLength == 0 {
+                    default_route_ifs.insert(row.InterfaceIndex);
+                }
+            }
+            FreeMibTable(table_ptr as *const _);
+        }
+
+        let mut buf_len: u32 = 32 * 1024;
+        let mut buf: Vec<u8> = vec![0; buf_len as usize];
+        let flags = GAA_FLAG_INCLUDE_GATEWAYS;
+        let mut ret = GetAdaptersAddresses(
+            AF_INET.0 as u32,
+            flags,
+            None,
+            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+            &mut buf_len,
+        );
+        if ret == 111 /* ERROR_BUFFER_OVERFLOW */ {
+            buf.resize(buf_len as usize, 0);
+            ret = GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut buf_len,
+            );
+        }
+        if ret != 0 {
+            return Err(format!("GetAdaptersAddresses failed with error {ret}"));
+        }
+
+        let mut out = Vec::new();
+        let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !ptr.is_null() {
+            let ad = &*ptr;
+            let if_idx = ad.Anonymous1.Anonymous.IfIndex;
+            let is_up = ad.OperStatus.0 == 1; // IfOperStatusUp
+            if is_up {
+                let alias = pwstr_to_string(ad.FriendlyName);
+                let desc = pwstr_to_string(ad.Description);
+                let has_default_route =
+                    default_route_ifs.contains(&if_idx) || !ad.FirstGatewayAddress.is_null();
+                out.push(ActiveAdapterInfo {
+                    interface_index: if_idx,
+                    alias,
+                    description: desc,
+                    if_type: ad.IfType,
+                    has_default_route,
+                });
+            }
+            ptr = ad.Next;
+        }
+        Ok(out)
+    }
+}
+
 /// Finds the active default physical network adapter using Win32 IP Helper API
 /// (`GetBestRoute2` + `GetAdaptersAddresses`), completely independent of Windows UI locale/encoding.
 pub fn detect_physical_nic() -> Result<PhysicalNicInfo, String> {
@@ -152,7 +327,7 @@ pub fn detect_physical_nic() -> Result<PhysicalNicInfo, String> {
             return Err(format!("GetAdaptersAddresses failed with error {ret}"));
         }
 
-        let mut candidates: Vec<(bool, u32, PhysicalNicInfo)> = Vec::new();
+        let mut candidates: Vec<(bool, u8, u8, PhysicalNicInfo)> = Vec::new();
         let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !ptr.is_null() {
             let ad = &*ptr;
@@ -161,16 +336,7 @@ pub fn detect_physical_nic() -> Result<PhysicalNicInfo, String> {
             let desc = pwstr_to_string(ad.Description);
             let is_up = ad.OperStatus.0 == 1; // IfOperStatusUp
 
-            let alias_low = alias.to_lowercase();
-            let desc_low = desc.to_lowercase();
-            let is_virtual_tunnel = alias_low.contains("rfvpn")
-                || alias_low.contains("happ")
-                || alias_low.contains("loopback")
-                || desc_low.contains("wintun")
-                || desc_low.contains("happ tunnel")
-                || desc_low.contains("wireguard")
-                || desc_low.contains("tap-")
-                || ad.IfType == 24; // IF_TYPE_SOFTWARE_LOOPBACK
+            let is_virtual_tunnel = is_virtual_or_tunnel_adapter(&alias, &desc, ad.IfType);
 
             if is_up && !is_virtual_tunnel {
                 let has_gateway = !ad.FirstGatewayAddress.is_null();
@@ -188,9 +354,11 @@ pub fn detect_physical_nic() -> Result<PhysicalNicInfo, String> {
                 }
 
                 let is_best = preferred_if_index == Some(if_idx);
+                let media_rank = if ad.IfType == 6 || ad.IfType == 71 { 0u8 } else { 1u8 };
                 candidates.push((
                     is_best,
                     if has_gateway { 0 } else { 1 },
+                    media_rank,
                     PhysicalNicInfo {
                         interface_index: if_idx,
                         alias,
@@ -203,11 +371,11 @@ pub fn detect_physical_nic() -> Result<PhysicalNicInfo, String> {
             ptr = ad.Next;
         }
 
-        candidates.sort_by_key(|(is_best, gw_rank, _)| (!*is_best, *gw_rank));
+        candidates.sort_by_key(|(is_best, gw_rank, media_rank, _)| (!*is_best, *gw_rank, *media_rank));
         candidates
             .into_iter()
             .next()
-            .map(|(_, _, info)| info)
+            .map(|(_, _, _, info)| info)
             .ok_or_else(|| "Не найден активный физический сетевой адаптер".to_string())
     }
 }
@@ -492,5 +660,33 @@ pub fn is_pid_alive(pid: u32) -> bool {
             }
             Err(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_virtual_and_physical_adapters() {
+        assert!(is_virtual_or_tunnel_adapter("rfvpn-tun", "Wintun Userspace Tunnel", 53));
+        assert!(is_virtual_or_tunnel_adapter("Happ Tunnel", "Happ Tunnel", 1));
+        assert!(is_virtual_or_tunnel_adapter("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", 6));
+        assert!(is_virtual_or_tunnel_adapter("VMware Network Adapter VMnet8", "VMware Virtual Ethernet Adapter", 6));
+        assert!(is_virtual_or_tunnel_adapter("Radmin VPN", "Famatech Radmin VPN Ethernet Adapter", 6));
+        assert!(is_virtual_or_tunnel_adapter("CloudflareWARP", "Cloudflare WARP", 53));
+        assert!(!is_virtual_or_tunnel_adapter("Ethernet", "Realtek PCIe GbE Family Controller", 6));
+        assert!(!is_virtual_or_tunnel_adapter("Беспроводная сеть", "Intel(R) Wi-Fi 6 AX200 160MHz", 71));
+    }
+
+    #[test]
+    fn classifies_conflicting_vpn_adapters() {
+        assert!(!is_conflicting_vpn_adapter("rfvpn-tun", "Wintun Userspace Tunnel", 53));
+        assert!(!is_conflicting_vpn_adapter("vEthernet (Default Switch)", "Hyper-V Virtual Ethernet Adapter", 6));
+        assert!(!is_conflicting_vpn_adapter("Loopback Pseudo-Interface 1", "Software Loopback Interface", 24));
+        assert!(is_conflicting_vpn_adapter("Happ Tunnel", "Happ Tunnel", 53));
+        assert!(is_conflicting_vpn_adapter("CloudflareWARP", "Cloudflare WARP", 53));
+        assert!(is_conflicting_vpn_adapter("AmneziaWG", "AmneziaWG Tunnel", 53));
+        assert!(is_conflicting_vpn_adapter("OpenVPN Data Channel Offload", "TAP-Windows Adapter V9", 6));
     }
 }

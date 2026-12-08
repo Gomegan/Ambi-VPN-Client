@@ -2,6 +2,7 @@ use crate::controller::{AppSnapshot, DiagnosticsLogs};
 use iced::widget::image;
 use rf_vpn_core::app_rules::{AppPresetId, RunningProcessInfo};
 use rf_vpn_core::backup::{AmbiBackupV1, BackupImportSummary};
+use rf_vpn_core::conflicts::ConflictReport;
 use rf_vpn_core::models::{AppMode, RoleOverride, RoutePolicy, TrafficScenario, TunStack};
 use std::collections::HashMap;
 
@@ -217,6 +218,12 @@ pub enum Modal {
     ConfirmUninstall {
         has_uninstaller: bool,
     },
+    TunConflictWarning {
+        mode: AppMode,
+        report: ConflictReport,
+        resolving: bool,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +244,10 @@ pub enum Message {
     OpenAppsRules,
     ToggleConnect,
     ConnectWithMode(AppMode),
+    TunPreflightChecked(AppMode, ConflictReport),
+    ResolveConflictsAndConnect,
+    ConnectIgnoringConflicts,
+    ConflictResolveAndConnectFinished(Result<Option<String>, String>),
     Disconnect,
     ReconnectTun,
     SetScenario(TrafficScenario),

@@ -14,13 +14,14 @@ use app_icons::{fetch_app_icons_batch_rgba, AppIconCache};
 use controller::{
     add_app_rule_exe_impl, add_app_rule_folder_impl, add_domain_rule_impl,
     add_subscription_impl, apply_app_preset_impl, apply_backup_impl,
-    auto_refresh_due_subscriptions_impl, build_snapshot, check_live_control, connect_vpn,
-    delete_app_rule_impl, delete_subscription_impl, disconnect_vpn, export_backup_to_file_impl,
-    list_running_processes_async, load_and_validate_backup_file, lock_or_recover,
-    open_data_dir_impl, open_third_party_notices_impl, open_zashboard_impl,
-    read_diagnostics_logs, refresh_all_subscriptions_impl, refresh_clash_resolved_routes,
-    refresh_subscription_impl, remove_domain_rule_impl, reset_all_settings_impl,
-    reset_device_hwid_impl, reset_network_impl, select_ai_node_impl, select_main_node_impl,
+    auto_refresh_due_subscriptions_impl, build_snapshot, check_live_control,
+    check_tun_conflicts_async, connect_vpn, delete_app_rule_impl, delete_subscription_impl,
+    disconnect_vpn, export_backup_to_file_impl, list_running_processes_async,
+    load_and_validate_backup_file, lock_or_recover, open_data_dir_impl,
+    open_third_party_notices_impl, open_zashboard_impl, read_diagnostics_logs,
+    refresh_all_subscriptions_impl, refresh_clash_resolved_routes, refresh_subscription_impl,
+    remove_domain_rule_impl, reset_all_settings_impl, reset_device_hwid_impl, reset_network_impl,
+    resolve_conflicts_and_connect_vpn, select_ai_node_impl, select_main_node_impl,
     set_auto_connect_on_launch_impl, set_auto_update_subscriptions_impl, set_autostart_impl,
     set_device_hwid_impl, set_direct_dns_impl, set_minimize_to_tray_impl, set_mode_impl,
     set_node_role_impl, set_route_policy_impl, set_stack_impl, set_sub_update_interval_hours_impl,
@@ -276,10 +277,17 @@ impl AmbiApp {
         if auto_connect {
             let sh = Arc::clone(&shared);
             let mode = snap.mode;
-            tasks.push(Task::perform(
-                async move { connect_vpn(sh, Some(mode)).await },
-                Message::ActionFinished,
-            ));
+            if mode == rf_vpn_core::models::AppMode::Tun {
+                tasks.push(Task::perform(
+                    async move { check_tun_conflicts_async(sh).await },
+                    move |report| Message::TunPreflightChecked(mode, report),
+                ));
+            } else {
+                tasks.push(Task::perform(
+                    async move { connect_vpn(sh, Some(mode)).await },
+                    Message::ActionFinished,
+                ));
+            }
         }
 
         let modal = if let Some(ref link) = boot_deeplink {
@@ -431,7 +439,15 @@ impl AmbiApp {
                 if key == keyboard::Key::Named(keyboard::key::Named::Escape)
                     && self.modal.is_some()
                 {
-                    self.modal = None;
+                    if !matches!(
+                        self.modal,
+                        Some(Modal::TunConflictWarning {
+                            resolving: true,
+                            ..
+                        })
+                    ) {
+                        self.modal = None;
+                    }
                     return Task::none();
                 }
                 if mods.control() {
@@ -533,10 +549,98 @@ impl AmbiApp {
             Message::ConnectWithMode(mode) => {
                 self.notice = None;
                 let sh = Arc::clone(&self.shared);
+                if mode == rf_vpn_core::models::AppMode::Tun {
+                    Task::perform(
+                        async move { check_tun_conflicts_async(sh).await },
+                        move |report| Message::TunPreflightChecked(mode, report),
+                    )
+                } else {
+                    Task::perform(
+                        async move { connect_vpn(sh, Some(mode)).await },
+                        Message::ActionFinished,
+                    )
+                }
+            }
+
+            Message::TunPreflightChecked(mode, report) => {
+                if report.is_empty() {
+                    let sh = Arc::clone(&self.shared);
+                    Task::perform(
+                        async move { connect_vpn(sh, Some(mode)).await },
+                        Message::ActionFinished,
+                    )
+                } else {
+                    self.modal = Some(Modal::TunConflictWarning {
+                        mode,
+                        report,
+                        resolving: false,
+                        error: None,
+                    });
+                    self.open_or_focus_window()
+                }
+            }
+
+            Message::ResolveConflictsAndConnect => {
+                let Some(Modal::TunConflictWarning {
+                    mode,
+                    ref report,
+                    ref mut resolving,
+                    ref mut error,
+                }) = self.modal
+                else {
+                    return Task::none();
+                };
+                if *resolving {
+                    return Task::none();
+                }
+                *resolving = true;
+                *error = None;
+                let sh = Arc::clone(&self.shared);
+                let report_c = report.clone();
+                Task::perform(
+                    async move { resolve_conflicts_and_connect_vpn(sh, mode, report_c).await },
+                    Message::ConflictResolveAndConnectFinished,
+                )
+            }
+
+            Message::ConnectIgnoringConflicts => {
+                let Some(Modal::TunConflictWarning { mode, resolving, .. }) = self.modal.take()
+                else {
+                    return Task::none();
+                };
+                if resolving {
+                    return Task::none();
+                }
+                let sh = Arc::clone(&self.shared);
                 Task::perform(
                     async move { connect_vpn(sh, Some(mode)).await },
                     Message::ActionFinished,
                 )
+            }
+
+            Message::ConflictResolveAndConnectFinished(res) => {
+                match res {
+                    Ok(warn_opt) => {
+                        self.modal = None;
+                        if let Some(w) = warn_opt {
+                            self.notice = Some((true, w));
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(Modal::TunConflictWarning {
+                            ref mut resolving,
+                            ref mut error,
+                            ..
+                        }) = self.modal
+                        {
+                            *resolving = false;
+                            *error = Some(e);
+                        } else {
+                            self.notice = Some((true, e));
+                        }
+                    }
+                }
+                self.reload_snapshot_task()
             }
 
             Message::Disconnect => {
@@ -549,8 +653,10 @@ impl AmbiApp {
                 self.notice = None;
                 let sh = Arc::clone(&self.shared);
                 Task::perform(
-                    async move { connect_vpn(sh, Some(rf_vpn_core::models::AppMode::Tun)).await },
-                    Message::ActionFinished,
+                    async move { check_tun_conflicts_async(sh).await },
+                    move |report| {
+                        Message::TunPreflightChecked(rf_vpn_core::models::AppMode::Tun, report)
+                    },
                 )
             }
 
@@ -1432,7 +1538,15 @@ impl AmbiApp {
             }
 
             Message::CloseModal => {
-                self.modal = None;
+                if !matches!(
+                    self.modal,
+                    Some(Modal::TunConflictWarning {
+                        resolving: true,
+                        ..
+                    })
+                ) {
+                    self.modal = None;
+                }
                 Task::none()
             }
 

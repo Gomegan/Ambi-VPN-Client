@@ -15,6 +15,7 @@ use rf_vpn_core::backup::{
 use rf_vpn_core::clash_api::{
     apply_selector_plan_via_clash, close_connections_for_domain, get_proxies_state,
 };
+use rf_vpn_core::conflicts::{detect_tun_conflicts, resolve_conflicts_system, ConflictReport};
 use rf_vpn_core::geo_update::{read_geo_rules_updated_at, update_rf_geo_databases};
 use rf_vpn_core::ipc::send_control_request;
 use rf_vpn_core::models::{
@@ -24,10 +25,13 @@ use rf_vpn_core::models::{
 use rf_vpn_core::parser::parse_subscription_text;
 use rf_vpn_core::runner::{
     detect_core_versions, read_active_control, read_active_vpn_control,
-    start_background_from_state, stop_active, zashboard_url, CoreVersions, Paths,
+    start_background_from_state_with_conflict_plan, stop_active, zashboard_url, CoreVersions,
+    Paths,
 };
 use rf_vpn_core::scanner::ScannerManager;
-use rf_vpn_core::service_ipc::is_service_available;
+use rf_vpn_core::service_ipc::{
+    is_service_available, try_service_resolve_conflicts, ServiceResolveOutcome,
+};
 use rf_vpn_core::singbox_gen::{build_selector_plan, random_hex, SelectorPlan};
 use rf_vpn_core::store::{
     add_user_rule_domain, build_node_public_views, load_state, read_user_rule_domains,
@@ -39,7 +43,7 @@ use rf_vpn_core::subscriptions::{
     is_subscription_due_for_auto_update, normalize_ua_profile, resolve_subscription_input,
     SubscriptionFetchOptions,
 };
-use rf_vpn_core::win_net::{detect_physical_nic, open_url_smart};
+use rf_vpn_core::win_net::{clear_system_proxy, detect_physical_nic, is_elevated, open_url_smart};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -411,6 +415,14 @@ fn validate_bypass_plan_available(
 }
 
 pub async fn connect_vpn(shared: Arc<SharedApp>, mode: Option<AppMode>) -> Result<(), String> {
+    connect_vpn_with_conflict_plan(shared, mode, None).await
+}
+
+pub async fn connect_vpn_with_conflict_plan(
+    shared: Arc<SharedApp>,
+    mode: Option<AppMode>,
+    resolve_plan_file: Option<std::path::PathBuf>,
+) -> Result<(), String> {
     if shared
         .busy
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -439,7 +451,13 @@ pub async fn connect_vpn(shared: Arc<SharedApp>, mode: Option<AppMode>) -> Resul
             stop_active(&sh_block.paths)?;
             std::thread::sleep(Duration::from_millis(200));
         }
-        let _ = start_background_from_state(&sh_block.paths, &st, target_mode, true)?;
+        let _ = start_background_from_state_with_conflict_plan(
+            &sh_block.paths,
+            &st,
+            target_mode,
+            true,
+            resolve_plan_file.as_deref(),
+        )?;
         Ok(())
     })
     .await
@@ -449,6 +467,69 @@ pub async fn connect_vpn(shared: Arc<SharedApp>, mode: Option<AppMode>) -> Resul
         refresh_clash_resolved_routes(&shared, &ctrl).await;
     }
     res
+}
+
+pub async fn check_tun_conflicts_async(shared: Arc<SharedApp>) -> ConflictReport {
+    let paths = shared.paths.clone();
+    tokio::task::spawn_blocking(move || detect_tun_conflicts(&paths))
+        .await
+        .unwrap_or_default()
+}
+
+pub async fn resolve_conflicts_and_connect_vpn(
+    shared: Arc<SharedApp>,
+    mode: AppMode,
+    report: ConflictReport,
+) -> Result<Option<String>, String> {
+    let plan = report.to_resolve_plan();
+    let mut warnings: Vec<String> = Vec::new();
+
+    if plan.clear_system_proxy {
+        if let Err(e) = clear_system_proxy() {
+            warnings.push(format!("Не удалось сбросить системный прокси: {e}"));
+        }
+    }
+
+    let mut deferred_plan_file: Option<std::path::PathBuf> = None;
+    let has_system_targets =
+        !plan.services.is_empty() || !plan.processes.is_empty() || plan.stop_foreign_vpn_cores;
+
+    if has_system_targets {
+        let bin_root = shared.paths.bin_root.clone();
+        let runtime_dir = shared.paths.runtime_dir.clone();
+        let plan_c = plan.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            match try_service_resolve_conflicts(&plan_c) {
+                ServiceResolveOutcome::Resolved(res) => Ok((res.warnings, None)),
+                ServiceResolveOutcome::Unavailable | ServiceResolveOutcome::Unsupported => {
+                    let local = resolve_conflicts_system(&plan_c, &bin_root);
+                    if local.needs_elevation && !is_elevated() {
+                        let plan_path = runtime_dir.join("resolve-conflicts.json");
+                        if let Ok(bytes) = serde_json::to_vec(&plan_c) {
+                            if fs::write(&plan_path, bytes).is_ok() {
+                                return Ok((Vec::new(), Some(plan_path)));
+                            }
+                        }
+                    }
+                    Ok((local.warnings, None))
+                }
+                ServiceResolveOutcome::Failed(err) => Err(err),
+            }
+        })
+        .await
+        .map_err(|e| format!("Ошибка потока устранения конфликтов: {e}"))??;
+
+        warnings.extend(outcome.0);
+        deferred_plan_file = outcome.1;
+    }
+
+    connect_vpn_with_conflict_plan(shared, Some(mode), deferred_plan_file).await?;
+
+    if warnings.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(warnings.join("; ")))
+    }
 }
 
 pub async fn disconnect_vpn(shared: Arc<SharedApp>) -> Result<(), String> {

@@ -2,7 +2,7 @@ use crate::ipc::{send_control_request, ControlServer};
 use crate::models::{AppMode, AppState, ControlInfo, RoutePolicy, TunStack};
 use crate::parser::parse_subscription_text;
 use crate::singbox_gen::{
-    generate_singbox_config_with_ui, load_or_create_clash_secret, random_hex, RuntimePorts,
+    generate_singbox_config_desktop, load_or_create_clash_secret, random_hex, RuntimePorts,
     DEFAULT_CLASH_API_PORT, DEFAULT_MIXED_INBOUND_PORT, DEFAULT_TEST_SOCKS_PORT,
 };
 use crate::store::{load_state, resolve_nodes_from_state};
@@ -387,7 +387,22 @@ pub fn generate_for_nodes(
             }
         };
 
-    let sb_gen = generate_singbox_config_with_ui(
+    let physical_nic = if mode == AppMode::Tun {
+        detect_physical_nic().ok()
+    } else {
+        None
+    };
+    if let Some(ref nic) = physical_nic {
+        append_runner_log(
+            paths,
+            &format!(
+                "[INFO] Физический адаптер для исходящего трафика TUN: '{}' [IfIndex={}]",
+                nic.alias, nic.interface_index
+            ),
+        );
+    }
+
+    let sb_gen = generate_singbox_config_desktop(
         &paths.root,
         &paths.ui_dir,
         nodes,
@@ -396,6 +411,7 @@ pub fn generate_for_nodes(
         mode,
         ports,
         clash_secret,
+        physical_nic.as_ref().map(|n| n.alias.as_str()),
     )?;
     let sb_text = serde_json::to_string_pretty(&sb_gen.config)
         .map_err(|e| format!("Ошибка сериализации sing-box.json: {e}"))?;
@@ -593,13 +609,23 @@ pub fn start_background_from_state(
     mode: AppMode,
     apply_system_proxy: bool,
 ) -> Result<ControlInfo, String> {
-    start_background_inner(paths, state, mode, apply_system_proxy, false)
+    start_background_inner(paths, state, mode, apply_system_proxy, false, None)
+}
+
+pub fn start_background_from_state_with_conflict_plan(
+    paths: &Paths,
+    state: &AppState,
+    mode: AppMode,
+    apply_system_proxy: bool,
+    resolve_plan_file: Option<&Path>,
+) -> Result<ControlInfo, String> {
+    start_background_inner(paths, state, mode, apply_system_proxy, false, resolve_plan_file)
 }
 
 /// Launches a temporary non-sysproxy Proxy runner exclusively for node scanning (`scan_only = true`),
 /// so the UI and tray remain in Disconnected state until the user explicitly connects VPN.
 pub fn start_scan_runner_from_state(paths: &Paths, state: &AppState) -> Result<ControlInfo, String> {
-    start_background_inner(paths, state, AppMode::Proxy, false, true)
+    start_background_inner(paths, state, AppMode::Proxy, false, true, None)
 }
 
 fn start_background_inner(
@@ -608,6 +634,7 @@ fn start_background_inner(
     mode: AppMode,
     apply_system_proxy: bool,
     scan_only: bool,
+    resolve_plan_file: Option<&Path>,
 ) -> Result<ControlInfo, String> {
     if let Some(existing) = read_active_control(paths) {
         if existing.scan_only && !scan_only {
@@ -639,10 +666,16 @@ fn start_background_inner(
             TunStack::Gvisor => "gvisor",
             TunStack::Mixed => "mixed",
         };
-        let args = format!(
+        let mut args = format!(
             "--data-dir \"{}\" runner --mode tun --stack {} --dns \"{}\" --skip-gen",
             data_dir_arg, stack_arg, state.direct_dns
         );
+        if let Some(plan_path) = resolve_plan_file {
+            args.push_str(&format!(
+                " --resolve-conflicts-file \"{}\"",
+                plan_path.display()
+            ));
+        }
         launch_elevated(&runner_exe, &args, &paths.root)?;
     } else {
         let mut cmd = Command::new(&runner_exe);
@@ -672,6 +705,9 @@ fn start_background_inner(
         }
         if scan_only {
             cmd.arg("--scan-only");
+        }
+        if let Some(plan_path) = resolve_plan_file {
+            cmd.arg("--resolve-conflicts-file").arg(plan_path);
         }
 
         // CREATE_NO_WINDOW (0x08000000) so background Proxy runner has no console flash
@@ -808,7 +844,7 @@ pub fn start_orchestrated(
     )
 }
 
-fn append_runner_log(paths: &Paths, line: &str) {
+pub fn append_runner_log(paths: &Paths, line: &str) {
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
         .append(true)

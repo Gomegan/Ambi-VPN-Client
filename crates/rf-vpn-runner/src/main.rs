@@ -71,6 +71,8 @@ enum Commands {
         no_sysproxy: bool,
         #[arg(long, default_value_t = false)]
         scan_only: bool,
+        #[arg(long)]
+        resolve_conflicts_file: Option<PathBuf>,
     },
     /// Запустить 2-фазный сканер скорости / анти-ТСПУ / ИИ из консоли
     Scan,
@@ -139,8 +141,31 @@ fn main() {
             skip_gen,
             no_sysproxy,
             scan_only,
+            resolve_conflicts_file,
         } => {
             detach_console();
+            if let Some(plan_path) = resolve_conflicts_file.as_deref() {
+                if let Ok(raw_plan) = std::fs::read_to_string(plan_path) {
+                    let _ = std::fs::remove_file(plan_path);
+                    if let Ok(plan) =
+                        serde_json::from_str::<rf_vpn_core::conflicts::ConflictResolvePlan>(
+                            raw_plan.trim_start_matches('\u{feff}'),
+                        )
+                    {
+                        let res = rf_vpn_core::conflicts::resolve_conflicts_system(
+                            &plan,
+                            &paths.bin_root,
+                        );
+                        rf_vpn_core::runner::append_runner_log(
+                            &paths,
+                            &format!(
+                                "[INFO] Устранение конфликтов перед TUN: службы={:?}, процессы={:?}, warnings={:?}",
+                                res.stopped_services, res.stopped_processes, res.warnings
+                            ),
+                        );
+                    }
+                }
+            }
             run_runner_loop(
                 &paths,
                 input.as_deref(),

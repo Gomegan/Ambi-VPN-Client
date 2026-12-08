@@ -17,7 +17,8 @@ use iced::widget::{
     text, text_input, toggler,
 };
 use iced::{color, Alignment, Element, Length, Theme};
-use rf_vpn_core::models::{NodeRole, RoleOverride, TrafficScenario};
+use rf_vpn_core::conflicts::ConflictReport;
+use rf_vpn_core::models::{AppMode, NodeRole, RoleOverride, TrafficScenario};
 
 fn modal_shell<'a>(
     title: &'a str,
@@ -782,6 +783,96 @@ fn view_confirm_uninstall_modal<'a>(has_uninstaller: bool) -> Element<'a, Messag
     modal_shell("Удалить Ambi?", 460.0, body.into())
 }
 
+fn view_tun_conflict_warning_modal<'a>(
+    _mode: AppMode,
+    report: &'a ConflictReport,
+    resolving: bool,
+    error: Option<&'a str>,
+) -> Element<'a, Message, Theme> {
+    let mut list_col = column![].spacing(8);
+    for item in &report.items {
+        let card = container(
+            column![
+                row![
+                    badge(item.kind.label_ru().to_string(), BadgeTone::Warn),
+                    text(&item.title)
+                        .size(13.5)
+                        .font(font_semibold())
+                        .color(TEXT_PRIMARY),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text(&item.detail).size(12).color(TEXT_SECONDARY),
+            ]
+            .spacing(5),
+        )
+        .width(Length::Fill)
+        .padding([10, 12])
+        .style(crate::theme::card_style);
+        list_col = list_col.push(card);
+    }
+
+    let list_scroll = scrollable(list_col)
+        .height(Length::Shrink)
+        .style(scrollable_style)
+        .direction(compact_scrollbar());
+
+    let mut body = column![
+        text("Перед запуском TUN найдены активные службы или программы, которые могут перехватывать трафик и мешать подключению:")
+            .size(13.5)
+            .color(TEXT_SECONDARY),
+        container(list_scroll).max_height(240.0),
+    ]
+    .spacing(12);
+
+    if let Some(err) = error {
+        body = body.push(
+            container(
+                text(err)
+                    .size(12.5)
+                    .color(crate::theme::DANGER_TEXT),
+            )
+            .width(Length::Fill)
+            .padding([8, 10])
+            .style(banner_error_style),
+        );
+    }
+
+    let mut cancel_btn = button(text("Отмена").size(13.5).font(font_semibold()))
+        .padding([8, 14])
+        .style(secondary_button_style);
+    if !resolving {
+        cancel_btn = cancel_btn.on_press(Message::CloseModal);
+    }
+
+    let mut ignore_btn = button(text("Подключить всё равно").size(13.5).font(font_semibold()))
+        .padding([8, 14])
+        .style(secondary_button_style);
+    if !resolving {
+        ignore_btn = ignore_btn.on_press(Message::ConnectIgnoringConflicts);
+    }
+
+    let mut btns = row![space::horizontal(), cancel_btn, ignore_btn].spacing(8);
+
+    if report.has_any_action() {
+        let resolve_label = if resolving {
+            "Отключение…"
+        } else {
+            "Отключить и подключить"
+        };
+        let mut resolve_btn = button(text(resolve_label).size(13.5).font(font_semibold()))
+            .padding([8, 16])
+            .style(accent_button_style);
+        if !resolving {
+            resolve_btn = resolve_btn.on_press(Message::ResolveConflictsAndConnect);
+        }
+        btns = btns.push(resolve_btn);
+    }
+
+    body = body.push(btns);
+    modal_shell("Обнаружены конфликты перед запуском TUN", 540.0, body.into())
+}
+
 pub fn view_modal<'a>(ctx: &UiViewCtx<'a>) -> Option<Element<'a, Message, Theme>> {
     match ctx.modal? {
         Modal::Picker { target, search } => Some(view_picker_modal(ctx, *target, search)),
@@ -803,5 +894,16 @@ pub fn view_modal<'a>(ctx: &UiViewCtx<'a>) -> Option<Element<'a, Message, Theme>
         Modal::ConfirmUninstall { has_uninstaller } => {
             Some(view_confirm_uninstall_modal(*has_uninstaller))
         }
+        Modal::TunConflictWarning {
+            mode,
+            report,
+            resolving,
+            error,
+        } => Some(view_tun_conflict_warning_modal(
+            *mode,
+            report,
+            *resolving,
+            error.as_deref(),
+        )),
     }
 }

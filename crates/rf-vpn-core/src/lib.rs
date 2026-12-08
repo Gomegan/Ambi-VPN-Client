@@ -2,6 +2,8 @@
 pub mod app_rules;
 pub mod backup;
 pub mod clash_api;
+#[cfg(windows)]
+pub mod conflicts;
 pub mod geo_update;
 #[cfg(windows)]
 pub mod ipc;

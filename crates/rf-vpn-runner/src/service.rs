@@ -200,6 +200,7 @@ fn handle_service_request(rt: &ServiceRuntime, req: ServiceRequest) -> ServiceRe
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 running,
                 control: None,
+                resolve_result: None,
                 error: None,
             }
         }
@@ -212,6 +213,7 @@ fn handle_service_request(rt: &ServiceRuntime, req: ServiceRequest) -> ServiceRe
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 running: ctrl.is_some(),
                 control: ctrl,
+                resolve_result: None,
                 error: None,
             }
         }
@@ -271,6 +273,7 @@ fn handle_service_request(rt: &ServiceRuntime, req: ServiceRequest) -> ServiceRe
                         version: Some(env!("CARGO_PKG_VERSION").to_string()),
                         running: true,
                         control: Some(control),
+                        resolve_result: None,
                         error: None,
                     }
                 }
@@ -312,6 +315,28 @@ fn handle_service_request(rt: &ServiceRuntime, req: ServiceRequest) -> ServiceRe
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
                 running: false,
                 control: None,
+                resolve_result: None,
+                error: None,
+            }
+        }
+        ServiceRequest::ResolveConflicts {
+            services,
+            processes,
+            stop_foreign_vpn_cores,
+        } => {
+            let plan = rf_vpn_core::conflicts::ConflictResolvePlan {
+                services,
+                processes,
+                stop_foreign_vpn_cores,
+                clear_system_proxy: false,
+            };
+            let res = rf_vpn_core::conflicts::resolve_conflicts_system(&plan, &rt.service_bin_root);
+            ServiceResponse {
+                ok: true,
+                version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                running: rt.active.lock().unwrap_or_else(|p| p.into_inner()).is_some(),
+                control: None,
+                resolve_result: Some(res),
                 error: None,
             }
         }
