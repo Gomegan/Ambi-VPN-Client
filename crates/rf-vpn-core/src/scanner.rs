@@ -482,40 +482,9 @@ impl ScannerManager {
         }
 
         // Never run 8 MB Phase 2 on ping-only or reserve-only scans!
-        if matches!(
-            kind,
-            ScanJobKind::ReservePhase1Only | ScanJobKind::PrimaryPhase1Only
-        ) {
-            return Ok(false);
-        }
-
-        let top_nodes: Vec<Node> = {
+        let top_nodes = {
             let st = self.snapshot.lock().unwrap();
-            let mut candidates: Vec<(&Node, u64)> = scannable_nodes
-                .iter()
-                .filter_map(|n| {
-                    if matches!(kind, ScanJobKind::PrimaryFull) && n.is_reserve {
-                        return None;
-                    }
-                    let m = st.results.get(&n.tag)?;
-                    if m.anti_tspu_ok == Some(true) {
-                        Some((n, m.ttfb_ms.unwrap_or(9999)))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            candidates.sort_by_key(|(_, t)| *t);
-            let limit = if matches!(kind, ScanJobKind::SingleSpeed { .. }) {
-                1
-            } else {
-                PHASE2_TOP_N
-            };
-            candidates
-                .into_iter()
-                .take(limit)
-                .map(|(n, _)| n.clone())
-                .collect()
+            select_phase2_candidates(&scannable_nodes, &st.results, kind)
         };
 
         if top_nodes.is_empty() {
@@ -595,6 +564,65 @@ impl Default for ScannerManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn select_phase2_candidates(
+    scannable_nodes: &[Node],
+    results: &HashMap<String, NodeScanMetrics>,
+    kind: &ScanJobKind,
+) -> Vec<Node> {
+    if matches!(
+        kind,
+        ScanJobKind::ReservePhase1Only | ScanJobKind::PrimaryPhase1Only
+    ) {
+        return Vec::new();
+    }
+
+    if let ScanJobKind::SingleSpeed { node_tag } = kind {
+        return scannable_nodes
+            .iter()
+            .filter(|n| {
+                n.tag == *node_tag
+                    && results.get(&n.tag).and_then(|m| m.anti_tspu_ok) == Some(true)
+            })
+            .take(1)
+            .cloned()
+            .collect();
+    }
+
+    let working: Vec<(&Node, u64)> = scannable_nodes
+        .iter()
+        .filter_map(|n| {
+            if matches!(kind, ScanJobKind::PrimaryFull) && n.is_reserve {
+                return None;
+            }
+            let m = results.get(&n.tag)?;
+            if m.anti_tspu_ok == Some(true) {
+                Some((n, m.ttfb_ms.unwrap_or(9999)))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // Never run 8 MB speed test on white-list/BS bypass relays when ordinary nodes are working.
+    // Only fall back to speed-testing bypass nodes if all ordinary nodes failed or none exist.
+    let has_working_regular = working.iter().any(|(n, _)| n.role != NodeRole::Bypass);
+    let mut candidates: Vec<(&Node, u64)> = if has_working_regular {
+        working
+            .into_iter()
+            .filter(|(n, _)| n.role != NodeRole::Bypass)
+            .collect()
+    } else {
+        working
+    };
+
+    candidates.sort_by_key(|(_, t)| *t);
+    candidates
+        .into_iter()
+        .take(PHASE2_TOP_N)
+        .map(|(n, _)| n.clone())
+        .collect()
 }
 
 fn select_nodes_for_job(nodes: &[Node], kind: &ScanJobKind) -> Result<Vec<Node>, String> {
@@ -1174,5 +1202,79 @@ mod tests {
         let reserve = select_nodes_for_job(&nodes, &ScanJobKind::ReservePhase1Only).unwrap();
         assert_eq!(reserve.len(), 1);
         assert_eq!(reserve[0].tag, "WL-Reserve");
+    }
+
+    #[test]
+    fn phase2_skips_bypass_nodes_when_regular_nodes_are_working() {
+        let mk_node = |tag: &str, role: NodeRole| Node {
+            id: tag.into(),
+            key: tag.into(),
+            tag: tag.into(),
+            name: tag.into(),
+            display_name: tag.into(),
+            country_code: "XX".into(),
+            country_name_ru: "Тест".into(),
+            subscription_id: "sub".into(),
+            subscription_name: "sub".into(),
+            is_reserve: false,
+            server: "example.invalid".into(),
+            port: 443,
+            auto_role: role,
+            role,
+            protocol: "vless".into(),
+            needs_xray_bridge: false,
+            backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
+        };
+        let mk_metric = |tag: &str, ok: bool, ping_ms: u64| NodeScanMetrics {
+            tag: tag.into(),
+            key: tag.into(),
+            name: tag.into(),
+            status_text: if ok { "OK".into() } else { "ERR".into() },
+            ttfb_ms: Some(ping_ms),
+            probe_bytes: if ok { PROBE_BYTES_TARGET } else { 0 },
+            anti_tspu_ok: Some(ok),
+            exit_ip: None,
+            country: None,
+            gemini_status: None,
+            openai_status: None,
+            phase2_mbps: None,
+        };
+
+        let nodes = vec![
+            mk_node("LTE-1", NodeRole::Bypass),
+            mk_node("LTE-2", NodeRole::Bypass),
+            mk_node("DE-1", NodeRole::Eu),
+            mk_node("SE-1", NodeRole::Eu),
+        ];
+
+        // Regular nodes are available -> NEVER test Bypass in Phase 2 even when Bypass ping is lower
+        let mut results = HashMap::new();
+        results.insert("LTE-1".into(), mk_metric("LTE-1", true, 50));
+        results.insert("LTE-2".into(), mk_metric("LTE-2", true, 60));
+        results.insert("DE-1".into(), mk_metric("DE-1", true, 140));
+        results.insert("SE-1".into(), mk_metric("SE-1", true, 160));
+
+        let picked = select_phase2_candidates(&nodes, &results, &ScanJobKind::PrimaryFull);
+        let tags: Vec<&str> = picked.iter().map(|n| n.tag.as_str()).collect();
+        assert_eq!(tags, vec!["DE-1", "SE-1"]);
+
+        // Ordinary nodes failed -> fall back cleanly to speed-testing working Bypass nodes
+        results.insert("DE-1".into(), mk_metric("DE-1", false, 999));
+        results.insert("SE-1".into(), mk_metric("SE-1", false, 999));
+        let fallback = select_phase2_candidates(&nodes, &results, &ScanJobKind::PrimaryFull);
+        let fallback_tags: Vec<&str> = fallback.iter().map(|n| n.tag.as_str()).collect();
+        assert_eq!(fallback_tags, vec!["LTE-1", "LTE-2"]);
+
+        // SingleSpeed on a specific Bypass node still works even when ordinary nodes are working
+        results.insert("DE-1".into(), mk_metric("DE-1", true, 140));
+        let single = select_phase2_candidates(
+            &nodes,
+            &results,
+            &ScanJobKind::SingleSpeed {
+                node_tag: "LTE-1".into(),
+            },
+        );
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].tag, "LTE-1");
     }
 }
