@@ -1,6 +1,9 @@
 package com.ambi.vpn.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,6 +12,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,15 +22,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -37,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -51,9 +53,13 @@ import com.ambi.vpn.core.SubscriptionPublicView
 import com.ambi.vpn.core.TrafficScenarios
 import com.ambi.vpn.ui.modals.ambiFieldColors
 import com.ambi.vpn.ui.theme.AmbiBadge
+import com.ambi.vpn.ui.theme.AmbiButton
+import com.ambi.vpn.ui.theme.AmbiButtonKind
 import com.ambi.vpn.ui.theme.AmbiCard
 import com.ambi.vpn.ui.theme.AmbiColors
+import com.ambi.vpn.ui.theme.AmbiDimens
 import com.ambi.vpn.ui.theme.AmbiFilterPill
+import com.ambi.vpn.ui.theme.AmbiSquareIconButton
 import com.ambi.vpn.ui.theme.BadgeTone
 import com.ambi.vpn.ui.theme.CountryCodeFlag
 import com.ambi.vpn.ui.theme.formatBytes
@@ -63,6 +69,7 @@ import com.ambi.vpn.ui.theme.isGeminiOk
 import com.ambi.vpn.ui.theme.nodeScanMetrics
 import com.ambi.vpn.ui.theme.pluralNodesRu
 import com.ambi.vpn.ui.theme.roleLabelRu
+import java.util.Locale
 
 private enum class ServerFilter(val label: String) {
     ALL("Все"),
@@ -83,6 +90,7 @@ private enum class ServerSort(val label: String) {
 fun ServersScreen(
     snapshot: AppSnapshot?,
     onOpenAddSubscription: () -> Unit,
+    onOpenManualSubscription: () -> Unit = onOpenAddSubscription,
     onOpenEditSubscription: (SubscriptionPublicView) -> Unit,
     onRefreshSubscription: (String) -> Unit,
     onRefreshAllSubscriptions: () -> Unit,
@@ -96,6 +104,7 @@ fun ServersScreen(
     var search by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(ServerFilter.ALL) }
     var sort by remember { mutableStateOf(ServerSort.DEFAULT) }
+    var sortMenuExpanded by remember { mutableStateOf(false) }
     var subsExpanded by remember { mutableStateOf(false) }
 
     if (snapshot == null) {
@@ -147,13 +156,14 @@ fun ServersScreen(
         item {
             Text(
                 text = "Серверы и подписки",
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = (-0.15).sp,
                 color = AmbiColors.TextPrimary,
             )
         }
 
-        // Top action grid (2 balanced rows — zero horizontal scrolling or clipped labels)
+        // Top action grid matching Windows toolbar buttons
         item {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -163,95 +173,79 @@ fun ServersScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Button(
+                    AmbiButton(
+                        text = "+ Подписка",
                         onClick = onOpenAddSubscription,
-                        shape = RoundedCornerShape(9.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                        kind = AmbiButtonKind.PRIMARY,
                         modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Подписка", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                    }
-
-                    OutlinedButton(
+                    )
+                    AmbiButton(
+                        text = "Обновить все",
                         onClick = onRefreshAllSubscriptions,
-                        shape = RoundedCornerShape(9.dp),
-                        border = BorderStroke(1.dp, AmbiColors.BorderStrong),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                        kind = AmbiButtonKind.SECONDARY,
                         modifier = Modifier.weight(1f),
-                    ) {
-                        Text("Обновить все", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                    }
+                    )
                 }
 
                 if (scan.running) {
-                    Button(
+                    AmbiButton(
+                        text = "Остановить тест",
                         onClick = onStopScan,
-                        shape = RoundedCornerShape(9.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.Danger),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
+                        kind = AmbiButtonKind.DANGER,
                         modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("Остановить проверку", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                    }
+                    )
                 } else {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        OutlinedButton(
+                        AmbiButton(
+                            text = "Пинг",
                             onClick = { onStartScan("ping", null) },
-                            shape = RoundedCornerShape(9.dp),
-                            border = BorderStroke(1.dp, AmbiColors.BorderStrong),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                            kind = AmbiButtonKind.SECONDARY,
                             modifier = Modifier.weight(1f),
-                        ) {
-                            Text("Пинг", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                        }
-                        OutlinedButton(
+                        )
+                        AmbiButton(
+                            text = "Пинг и скорость",
                             onClick = { onStartScan("full", null) },
-                            shape = RoundedCornerShape(9.dp),
-                            border = BorderStroke(1.dp, AmbiColors.BorderStrong),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
+                            kind = AmbiButtonKind.SECONDARY,
                             modifier = Modifier.weight(1f),
-                        ) {
-                            Text("Пинг и скорость", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                        }
+                        )
                     }
                 }
             }
         }
 
-        // Scan progress card
+        // Scan progress card matching Windows .progress-box
         if (scan.running) {
             item {
                 val progress = if (scan.total > 0) (scan.completed.toFloat() / scan.total).coerceIn(0f, 1f) else 0f
                 AmbiCard {
                     Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = "${scan.message.ifBlank { "Проверка серверов…" }} (${scan.completed}/${scan.total})",
+                                text = scan.message.ifBlank { "Проверка серверов…" },
                                 fontSize = 12.5.sp,
                                 color = AmbiColors.TextPrimary,
                                 modifier = Modifier.weight(1f),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "${(progress * 100).toInt()}%",
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
+                                text = "${scan.completed}/${scan.total}",
+                                style = TextStyle(
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.SansSerif,
+                                    fontFeatureSettings = "tnum, zero 0",
+                                ),
                                 color = AmbiColors.TextSecondary,
                             )
                         }
@@ -259,9 +253,9 @@ fun ServersScreen(
                             progress = { progress },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(4.dp)),
-                            color = AmbiColors.AccentPrimary,
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(3.dp)),
+                            color = AmbiColors.AccentConnect,
                             trackColor = AmbiColors.BgElevated,
                         )
                     }
@@ -269,35 +263,30 @@ fun ServersScreen(
             }
         }
 
-        // Collapsible Subscriptions header
+        // Collapsible Subscriptions header matching Windows .collapsible-header
         item {
             AmbiCard(onClick = { subsExpanded = !subsExpanded }) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        painter = painterResource(
-                            if (subsExpanded) R.drawable.ic_chevron_up else R.drawable.ic_chevron_down,
-                        ),
-                        contentDescription = null,
-                        tint = AmbiColors.TextSecondary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(8.dp))
                     Text(
                         text = "Подписки (${snapshot.subscriptions.size})",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        style = TextStyle(
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.SansSerif,
+                            fontFeatureSettings = "tnum, zero 0",
+                        ),
                         color = AmbiColors.TextPrimary,
                         modifier = Modifier.weight(1f),
                     )
                     Text(
                         text = if (subsExpanded) "Свернуть" else "Показать",
                         fontSize = 12.sp,
-                        color = AmbiColors.TextMuted,
+                        color = AmbiColors.TextSecondary,
                     )
                 }
             }
@@ -325,18 +314,32 @@ fun ServersScreen(
                     )
                 }
             }
+            item {
+                AmbiButton(
+                    text = "Добавить подписку вручную…",
+                    onClick = onOpenManualSubscription,
+                    kind = AmbiButtonKind.SECONDARY,
+                    compact = true,
+                )
+            }
         }
 
-        // Search + Filter + Sort bar
+        // Search + Filter + Dark Sort dropdown matching Windows .toolbar-sub
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = search,
                     onValueChange = { search = it },
                     placeholder = { Text("Поиск сервера или страны…", fontSize = 13.sp) },
+                    textStyle = TextStyle(
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.SansSerif,
+                        fontFeatureSettings = "tnum, zero 0",
+                        color = AmbiColors.TextPrimary,
+                    ),
                     singleLine = true,
                     colors = ambiFieldColors(),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusControl),
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -359,17 +362,60 @@ fun ServersScreen(
                             onClick = { onStartScan("reserve", null) },
                         )
                     }
-                    AmbiFilterPill(
-                        text = sort.label,
-                        selected = sort != ServerSort.DEFAULT,
-                        onClick = {
-                            sort = when (sort) {
-                                ServerSort.DEFAULT -> ServerSort.PING
-                                ServerSort.PING -> ServerSort.SPEED
-                                ServerSort.SPEED -> ServerSort.DEFAULT
+                    Box {
+                        val shape = RoundedCornerShape(AmbiDimens.RadiusControl)
+                        Surface(
+                            modifier = Modifier
+                                .clip(shape)
+                                .clickable { sortMenuExpanded = true },
+                            shape = shape,
+                            color = AmbiColors.BgSurfaceMuted,
+                            border = BorderStroke(1.dp, AmbiColors.BorderSubtle),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Text(
+                                    text = sort.label,
+                                    fontSize = 12.5.sp,
+                                    color = AmbiColors.TextPrimary,
+                                    maxLines = 1,
+                                )
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_chevron_down),
+                                    contentDescription = null,
+                                    tint = AmbiColors.TextSecondary,
+                                    modifier = Modifier.size(12.dp),
+                                )
                             }
-                        },
-                    )
+                        }
+                        DropdownMenu(
+                            expanded = sortMenuExpanded,
+                            onDismissRequest = { sortMenuExpanded = false },
+                            shape = RoundedCornerShape(AmbiDimens.RadiusControl),
+                            containerColor = AmbiColors.BgDialog,
+                            border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                        ) {
+                            for (option in ServerSort.entries) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (option == sort) "✓ ${option.label}" else option.label,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (option == sort) FontWeight.Medium else FontWeight.Normal,
+                                            color = if (option == sort) AmbiColors.TextPrimary else AmbiColors.TextSecondary,
+                                        )
+                                    },
+                                    onClick = {
+                                        sort = option
+                                        sortMenuExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -430,12 +476,13 @@ private fun SubscriptionCard(
 ) {
     AmbiCard {
         Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = sub.name,
@@ -448,32 +495,41 @@ private fun SubscriptionCard(
                 )
                 if (sub.priority == SubscriptionPriorities.RESERVE) {
                     AmbiBadge(text = "Резерв", tone = BadgeTone.WARN)
-                    Spacer(Modifier.width(6.dp))
                 }
                 if (sub.hasUrl) {
-                    IconButton(onClick = onRefresh, modifier = Modifier.size(32.dp)) {
+                    AmbiSquareIconButton(
+                        onClick = onRefresh,
+                        contentDescription = "Обновить",
+                    ) {
                         Icon(
                             painter = painterResource(R.drawable.ic_refresh),
                             contentDescription = "Обновить",
                             tint = AmbiColors.TextSecondary,
-                            modifier = Modifier.size(17.dp),
+                            modifier = Modifier.size(14.dp),
                         )
                     }
                 }
-                IconButton(onClick = onEdit, modifier = Modifier.size(32.dp)) {
+                AmbiSquareIconButton(
+                    onClick = onEdit,
+                    contentDescription = "Настроить",
+                ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_gear_sm),
                         contentDescription = "Настроить",
                         tint = AmbiColors.TextSecondary,
-                        modifier = Modifier.size(17.dp),
+                        modifier = Modifier.size(14.dp),
                     )
                 }
-                IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
+                AmbiSquareIconButton(
+                    onClick = onDelete,
+                    contentDescription = "Удалить",
+                    isDanger = true,
+                ) {
                     Icon(
-                        painter = painterResource(R.drawable.ic_trash),
+                        painter = painterResource(R.drawable.ic_close_sm),
                         contentDescription = "Удалить",
                         tint = AmbiColors.DangerText,
-                        modifier = Modifier.size(17.dp),
+                        modifier = Modifier.size(13.dp),
                     )
                 }
             }
@@ -481,7 +537,11 @@ private fun SubscriptionCard(
             val updatedSuffix = sub.updatedAt?.let { " · обновлена ${formatDateShort(it)}" }.orEmpty()
             Text(
                 text = "${pluralNodesRu(sub.nodeCount)}$updatedSuffix",
-                fontSize = 12.sp,
+                style = TextStyle(
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.SansSerif,
+                    fontFeatureSettings = "tnum, zero 0",
+                ),
                 color = AmbiColors.TextSecondary,
             )
 
@@ -496,9 +556,25 @@ private fun SubscriptionCard(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(leftTxt, fontSize = 12.sp, color = AmbiColors.TextSecondary)
+                    Text(
+                        text = leftTxt,
+                        style = TextStyle(
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.SansSerif,
+                            fontFeatureSettings = "tnum, zero 0",
+                        ),
+                        color = AmbiColors.TextSecondary,
+                    )
                     q.expireAt?.let { exp ->
-                        Text("До ${formatDateShort(exp)}", fontSize = 12.sp, color = AmbiColors.TextSecondary)
+                        Text(
+                            text = "До ${formatDateShort(exp)}",
+                            style = TextStyle(
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.SansSerif,
+                                fontFeatureSettings = "tnum, zero 0",
+                            ),
+                            color = AmbiColors.TextSecondary,
+                        )
                     }
                 }
                 if (q.totalBytes > 0L) {
@@ -516,11 +592,20 @@ private fun SubscriptionCard(
             }
 
             if (!sub.lastError.isNullOrBlank()) {
-                Text(
-                    text = sub.lastError,
-                    fontSize = 12.sp,
-                    color = AmbiColors.DangerText,
-                )
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(6.dp),
+                    color = AmbiColors.DangerBg,
+                    border = BorderStroke(1.dp, AmbiColors.DangerBorder),
+                ) {
+                    Text(
+                        text = sub.lastError,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        color = AmbiColors.DangerText,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                    )
+                }
             }
         }
     }
@@ -543,7 +628,11 @@ private fun ServerCard(
     val metrics = nodeScanMetrics(snapshot, node)
     val gemini = geminiBadgeLabel(metrics)
 
-    AmbiCard(selected = activeBorder, onClick = onClick) {
+    AmbiCard(
+        modifier = Modifier.defaultMinSize(minHeight = 90.dp),
+        selected = activeBorder,
+        onClick = onClick,
+    ) {
         Column(
             modifier = Modifier.padding(horizontal = 13.dp, vertical = 11.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -551,16 +640,17 @@ private fun ServerCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 CountryCodeFlag(
                     countryCode = node.countryCode,
                     isAi = (node.role == NodeRoles.AI_US),
+                    size = 20.dp,
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = node.displayName,
-                        fontSize = 14.sp,
+                        fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = AmbiColors.TextPrimary,
                         maxLines = 1,
@@ -575,33 +665,35 @@ private fun ServerCard(
                     )
                 }
 
-                IconButton(
+                AmbiSquareIconButton(
                     onClick = onTestSpeed,
+                    contentDescription = "Замерить пинг и скорость",
                     enabled = !scanning,
-                    modifier = Modifier.size(34.dp),
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_speedometer),
-                        contentDescription = "Тест скорости",
+                        contentDescription = "Замерить скорость",
                         tint = if (scanning) AmbiColors.TextMuted else AmbiColors.TextSecondary,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(14.dp),
                     )
                 }
-                IconButton(
+                AmbiSquareIconButton(
                     onClick = onConfigureRole,
-                    modifier = Modifier.size(34.dp),
+                    contentDescription = "Настроить роль узла",
                 ) {
                     Icon(
                         painter = painterResource(R.drawable.ic_gear_sm),
                         contentDescription = "Роль узла",
                         tint = AmbiColors.TextSecondary,
-                        modifier = Modifier.size(17.dp),
+                        modifier = Modifier.size(14.dp),
                     )
                 }
             }
 
             FlowRow(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 22.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
@@ -609,9 +701,12 @@ private fun ServerCard(
                     metrics?.ttfbMs != null -> {
                         Text(
                             text = "${metrics.ttfbMs} мс",
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
+                            style = TextStyle(
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.SansSerif,
+                                fontWeight = FontWeight.Medium,
+                                fontFeatureSettings = "tnum, zero 0",
+                            ),
                             color = AmbiColors.OkText,
                         )
                     }
@@ -624,8 +719,11 @@ private fun ServerCard(
                     else -> {
                         Text(
                             text = "— мс",
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
+                            style = TextStyle(
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.SansSerif,
+                                fontFeatureSettings = "tnum, zero 0",
+                            ),
                             color = AmbiColors.TextMuted,
                         )
                     }
@@ -633,10 +731,13 @@ private fun ServerCard(
 
                 metrics?.phase2Mbps?.let { mbps ->
                     Text(
-                        text = "· ${String.format("%.1f", mbps)} Мбит/с",
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
+                        text = "· ${String.format(Locale.US, "%.1f", mbps)} Мбит/с",
+                        style = TextStyle(
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.SansSerif,
+                            fontWeight = FontWeight.Medium,
+                            fontFeatureSettings = "tnum, zero 0",
+                        ),
                         color = AmbiColors.SpeedBlue,
                     )
                 }

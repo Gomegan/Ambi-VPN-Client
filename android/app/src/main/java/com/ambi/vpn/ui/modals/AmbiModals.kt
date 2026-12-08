@@ -27,14 +27,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -55,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -74,9 +74,13 @@ import com.ambi.vpn.core.SubscriptionPriorities
 import com.ambi.vpn.core.SubscriptionPublicView
 import com.ambi.vpn.core.TrafficScenarios
 import com.ambi.vpn.ui.theme.AmbiBadge
+import com.ambi.vpn.ui.theme.AmbiButton
+import com.ambi.vpn.ui.theme.AmbiButtonKind
 import com.ambi.vpn.ui.theme.AmbiColors
+import com.ambi.vpn.ui.theme.AmbiDimens
 import com.ambi.vpn.ui.theme.AmbiFilterPill
 import com.ambi.vpn.ui.theme.AmbiSegmentedControl
+import com.ambi.vpn.ui.theme.AmbiSquareIconButton
 import com.ambi.vpn.ui.theme.BadgeTone
 import com.ambi.vpn.ui.theme.CountryCodeFlag
 import com.ambi.vpn.ui.theme.geminiBadgeLabel
@@ -102,38 +106,43 @@ private fun AmbiDialogContainer(
             modifier = Modifier
                 .fillMaxWidth()
                 .imePadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            shape = RoundedCornerShape(14.dp),
-            color = Color(0xFF1C1C21),
-            border = BorderStroke(1.dp, Color(0xFF2C2C35)),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            shape = RoundedCornerShape(AmbiDimens.RadiusDialog),
+            color = AmbiColors.BgDialog,
+            border = BorderStroke(1.dp, AmbiColors.BorderStrong),
         ) {
-            Column(
-                modifier = Modifier.padding(15.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = title,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.SemiBold,
                         color = AmbiColors.TextPrimary,
                         modifier = Modifier.weight(1f),
                     )
-                    IconButton(
+                    AmbiSquareIconButton(
                         onClick = onDismiss,
-                        modifier = Modifier.size(32.dp),
+                        contentDescription = "Закрыть",
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Close,
+                            painter = painterResource(R.drawable.ic_close_sm),
                             contentDescription = "Закрыть",
                             tint = AmbiColors.TextSecondary,
+                            modifier = Modifier.size(13.dp),
                         )
                     }
                 }
-                content()
+                HorizontalDivider(thickness = 1.dp, color = AmbiColors.BorderSubtle)
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    content = content,
+                )
             }
         }
     }
@@ -144,7 +153,7 @@ internal fun ambiFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = AmbiColors.BgSurfaceMuted,
     unfocusedContainerColor = AmbiColors.BgSurfaceMuted,
     focusedBorderColor = AmbiColors.BorderAccent,
-    unfocusedBorderColor = AmbiColors.BorderStrong,
+    unfocusedBorderColor = AmbiColors.BorderSubtle,
     focusedTextColor = AmbiColors.TextPrimary,
     unfocusedTextColor = AmbiColors.TextPrimary,
     cursorColor = AmbiColors.TextPrimary,
@@ -229,9 +238,15 @@ fun ServerPickerDialog(
             value = search,
             onValueChange = { search = it },
             placeholder = { Text("Поиск по названию или стране…", fontSize = 13.sp) },
+            textStyle = TextStyle(
+                fontSize = 13.sp,
+                fontFamily = FontFamily.SansSerif,
+                fontFeatureSettings = "tnum, zero 0",
+                color = AmbiColors.TextPrimary,
+            ),
             singleLine = true,
             colors = ambiFieldColors(),
-            shape = RoundedCornerShape(10.dp),
+            shape = RoundedCornerShape(AmbiDimens.RadiusControl),
             modifier = Modifier.fillMaxWidth(),
         )
 
@@ -250,13 +265,14 @@ fun ServerPickerDialog(
         ) {
             item {
                 val isAuto = currentSelection == null
+                val rowShape = RoundedCornerShape(AmbiDimens.RadiusControl)
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (isAuto) Color(0xFF1C2330) else AmbiColors.BgSurface,
+                    shape = rowShape,
+                    color = if (isAuto) AmbiColors.BgElevated else AmbiColors.BgSurface,
                     border = BorderStroke(1.dp, if (isAuto) AmbiColors.BorderAccent else AmbiColors.BorderSubtle),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(rowShape)
                         .clickable { onSelect(null) },
                 ) {
                     Row(
@@ -264,20 +280,11 @@ fun ServerPickerDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        if (isAi) {
-                            CountryCodeFlag(countryCode = "", isAi = true)
-                        } else {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_globe_route),
-                                contentDescription = null,
-                                tint = AmbiColors.TextSecondary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
+                        CountryCodeFlag(countryCode = "", isAi = isAi, size = 18.dp)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "Автовыбор (лучший пинг)",
-                                fontSize = 14.sp,
+                                fontSize = 13.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = AmbiColors.TextPrimary,
                             )
@@ -303,13 +310,14 @@ fun ServerPickerDialog(
                 val selected = currentSelection == node.tag
                 val metrics = nodeScanMetrics(snapshot, node)
                 val gemini = geminiBadgeLabel(metrics)
+                val rowShape = RoundedCornerShape(AmbiDimens.RadiusControl)
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (selected) Color(0xFF1C2330) else AmbiColors.BgSurface,
+                    shape = rowShape,
+                    color = if (selected) AmbiColors.BgElevated else AmbiColors.BgSurface,
                     border = BorderStroke(1.dp, if (selected) AmbiColors.BorderAccent else AmbiColors.BorderSubtle),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(rowShape)
                         .clickable { onSelect(node.tag) },
                 ) {
                     Row(
@@ -317,11 +325,11 @@ fun ServerPickerDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        CountryCodeFlag(countryCode = node.countryCode, isAi = isAi)
+                        CountryCodeFlag(countryCode = node.countryCode, isAi = isAi, size = 18.dp)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = node.displayName,
-                                fontSize = 14.sp,
+                                fontSize = 13.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = AmbiColors.TextPrimary,
                                 maxLines = 1,
@@ -342,9 +350,12 @@ fun ServerPickerDialog(
                             metrics?.ttfbMs?.let { ms ->
                                 Text(
                                     text = "$ms мс",
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.SemiBold,
+                                    style = TextStyle(
+                                        fontSize = 12.sp,
+                                        fontFamily = FontFamily.SansSerif,
+                                        fontWeight = FontWeight.Medium,
+                                        fontFeatureSettings = "tnum, zero 0",
+                                    ),
                                     color = AmbiColors.OkText,
                                 )
                             }
@@ -447,9 +458,15 @@ fun SubscriptionFormDialog(
                 onValueChange = { name = it },
                 label = { Text("Название (необязательно)", fontSize = 12.sp) },
                 placeholder = { Text("Из подписки", fontSize = 13.sp) },
+                textStyle = TextStyle(
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.SansSerif,
+                    fontFeatureSettings = "tnum, zero 0",
+                    color = AmbiColors.TextPrimary,
+                ),
                 singleLine = true,
                 colors = ambiFieldColors(),
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(AmbiDimens.RadiusControl),
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -464,12 +481,19 @@ fun SubscriptionFormDialog(
                             fontSize = 12.sp,
                         )
                     },
+                    textStyle = TextStyle(
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.SansSerif,
+                        fontFeatureSettings = "tnum, zero 0",
+                        color = AmbiColors.TextPrimary,
+                    ),
                     maxLines = if (sourceType == "raw") 4 else 2,
                     colors = ambiFieldColors(),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusControl),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedButton(
+                AmbiButton(
+                    text = "Вставить из буфера обмена",
                     onClick = {
                         val cm = context.getSystemService(ClipboardManager::class.java)
                         val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
@@ -477,12 +501,8 @@ fun SubscriptionFormDialog(
                             urlOrRaw = clip.trim()
                         }
                     },
-                    shape = RoundedCornerShape(9.dp),
-                    border = BorderStroke(1.dp, AmbiColors.BorderStrong),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextPrimary),
-                ) {
-                    Text("Вставить из буфера обмена", fontSize = 12.5.sp)
-                }
+                    compact = true,
+                )
             }
 
             Text("Приоритет подписки", fontSize = 12.5.sp, color = AmbiColors.TextSecondary)
@@ -518,9 +538,15 @@ fun SubscriptionFormDialog(
                             value = customUa,
                             onValueChange = { customUa = it },
                             label = { Text("Свой User-Agent", fontSize = 12.sp) },
+                            textStyle = TextStyle(
+                                fontSize = 13.sp,
+                                fontFamily = FontFamily.SansSerif,
+                                fontFeatureSettings = "tnum, zero 0",
+                                color = AmbiColors.TextPrimary,
+                            ),
                             singleLine = true,
                             colors = ambiFieldColors(),
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(AmbiDimens.RadiusControl),
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -529,7 +555,7 @@ fun SubscriptionFormDialog(
 
             if (!errorMessage.isNullOrBlank()) {
                 Surface(
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusControl),
                     color = AmbiColors.DangerBg,
                     border = BorderStroke(1.dp, AmbiColors.DangerBorder),
                     modifier = Modifier.fillMaxWidth(),
@@ -547,15 +573,11 @@ fun SubscriptionFormDialog(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
             ) {
-                OutlinedButton(
+                AmbiButton(
+                    text = "Отмена",
                     onClick = onDismiss,
                     enabled = !isSaving,
-                    shape = RoundedCornerShape(9.dp),
-                    border = BorderStroke(1.dp, AmbiColors.BorderStrong),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextSecondary),
-                ) {
-                    Text("Отмена")
-                }
+                )
                 Spacer(Modifier.width(8.dp))
                 Button(
                     onClick = {
@@ -571,7 +593,8 @@ fun SubscriptionFormDialog(
                         }
                     },
                     enabled = !isSaving,
-                    shape = RoundedCornerShape(9.dp),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusControl),
+                    border = BorderStroke(1.dp, AmbiColors.BorderPrimaryBtn),
                     colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary),
                 ) {
                     if (isSaving) {
@@ -582,7 +605,7 @@ fun SubscriptionFormDialog(
                         )
                         Spacer(Modifier.width(8.dp))
                     }
-                    Text(if (isEdit) "Сохранить" else "Добавить")
+                    Text(if (isEdit) "Сохранить" else "Добавить", fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 }
             }
         }
@@ -624,13 +647,14 @@ fun NodeRoleDialog(
             for ((pair, desc) in ROLE_OVERRIDE_OPTIONS) {
                 val (roleValue, roleTitle) = pair
                 val selected = node.overrideRole == roleValue
+                val itemShape = RoundedCornerShape(AmbiDimens.RadiusControl)
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (selected) Color(0xFF1C2330) else AmbiColors.BgSurface,
+                    shape = itemShape,
+                    color = if (selected) AmbiColors.BgElevated else AmbiColors.BgSurface,
                     border = BorderStroke(1.dp, if (selected) AmbiColors.BorderAccent else AmbiColors.BorderSubtle),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(itemShape)
                         .clickable { onSelectRole(roleValue) },
                 ) {
                     Row(
@@ -687,9 +711,15 @@ fun InstalledAppsPickerDialog(
             value = search,
             onValueChange = { search = it },
             placeholder = { Text("Поиск приложения или пакета…", fontSize = 13.sp) },
+            textStyle = TextStyle(
+                fontSize = 13.sp,
+                fontFamily = FontFamily.SansSerif,
+                fontFeatureSettings = "tnum, zero 0",
+                color = AmbiColors.TextPrimary,
+            ),
             singleLine = true,
             colors = ambiFieldColors(),
-            shape = RoundedCornerShape(10.dp),
+            shape = RoundedCornerShape(AmbiDimens.RadiusControl),
             modifier = Modifier.fillMaxWidth(),
         )
 
@@ -703,14 +733,11 @@ fun InstalledAppsPickerDialog(
                 selected = showSystem,
                 onClick = { showSystem = !showSystem },
             )
-            OutlinedButton(
+            AmbiButton(
+                text = "Очистить",
                 onClick = { selected = emptySet() },
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, AmbiColors.BorderStrong),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextSecondary),
-            ) {
-                Text("Очистить", fontSize = 12.sp)
-            }
+                compact = true,
+            )
         }
 
         if (isLoading) {
@@ -765,22 +792,16 @@ fun InstalledAppsPickerDialog(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
         ) {
-            OutlinedButton(
+            AmbiButton(
+                text = "Отмена",
                 onClick = onDismiss,
-                shape = RoundedCornerShape(9.dp),
-                border = BorderStroke(1.dp, AmbiColors.BorderStrong),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextSecondary),
-            ) {
-                Text("Отмена")
-            }
+            )
             Spacer(Modifier.width(8.dp))
-            Button(
+            AmbiButton(
+                text = "Готово (${selected.size})",
                 onClick = { onSave(selected) },
-                shape = RoundedCornerShape(9.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary),
-            ) {
-                Text("Готово (${selected.size})")
-            }
+                kind = AmbiButtonKind.PRIMARY,
+            )
         }
     }
 }
@@ -802,8 +823,8 @@ private fun AppPickerRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(9.dp))
-            .background(if (checked) Color(0xFF1C2330) else Color.Transparent)
+            .clip(RoundedCornerShape(AmbiDimens.RadiusControl))
+            .background(if (checked) AmbiColors.BgElevated else Color.Transparent)
             .clickable(onClick = onToggle)
             .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -814,14 +835,14 @@ private fun AppPickerRow(
             Image(
                 bitmap = bmp,
                 contentDescription = null,
-                modifier = Modifier.size(30.dp),
+                modifier = Modifier.size(24.dp),
             )
         } else {
             Icon(
                 painter = painterResource(R.drawable.ic_app_default),
                 contentDescription = null,
-                tint = AmbiColors.TextMuted,
-                modifier = Modifier.size(28.dp),
+                tint = AmbiColors.TextSecondary,
+                modifier = Modifier.size(22.dp),
             )
         }
         Column(modifier = Modifier.weight(1f)) {
@@ -835,9 +856,12 @@ private fun AppPickerRow(
             )
             Text(
                 text = app.packageName,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                color = AmbiColors.TextMuted,
+                style = TextStyle(
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.SansSerif,
+                    fontFeatureSettings = "tnum, zero 0",
+                ),
+                color = AmbiColors.TextSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -869,7 +893,7 @@ fun ExportBackupDialog(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
+                .clip(RoundedCornerShape(AmbiDimens.RadiusControl))
                 .clickable { includeSubs = !includeSubs }
                 .padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -893,22 +917,16 @@ fun ExportBackupDialog(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
         ) {
-            OutlinedButton(
+            AmbiButton(
+                text = "Отмена",
                 onClick = onDismiss,
-                shape = RoundedCornerShape(9.dp),
-                border = BorderStroke(1.dp, AmbiColors.BorderStrong),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextSecondary),
-            ) {
-                Text("Отмена")
-            }
+            )
             Spacer(Modifier.width(8.dp))
-            Button(
+            AmbiButton(
+                text = "Сохранить файл…",
                 onClick = { onConfirmExport(includeSubs) },
-                shape = RoundedCornerShape(9.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary),
-            ) {
-                Text("Сохранить файл…")
-            }
+                kind = AmbiButtonKind.PRIMARY,
+            )
         }
     }
 }
@@ -928,24 +946,16 @@ fun ConfirmActionDialog(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
         ) {
-            OutlinedButton(
+            AmbiButton(
+                text = "Отмена",
                 onClick = onDismiss,
-                shape = RoundedCornerShape(9.dp),
-                border = BorderStroke(1.dp, AmbiColors.BorderStrong),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextSecondary),
-            ) {
-                Text("Отмена")
-            }
+            )
             Spacer(Modifier.width(8.dp))
-            Button(
+            AmbiButton(
+                text = confirmLabel,
                 onClick = onConfirm,
-                shape = RoundedCornerShape(9.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isDanger) AmbiColors.Danger else AmbiColors.AccentPrimary,
-                ),
-            ) {
-                Text(confirmLabel)
-            }
+                kind = if (isDanger) AmbiButtonKind.DANGER else AmbiButtonKind.PRIMARY,
+            )
         }
     }
 }

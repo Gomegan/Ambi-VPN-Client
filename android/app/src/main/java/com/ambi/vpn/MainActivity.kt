@@ -13,26 +13,38 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Snackbar
-import androidx.compose.material3.SnackbarDuration
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -42,14 +54,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -76,6 +92,7 @@ import com.ambi.vpn.ui.screens.ConnectScreen
 import com.ambi.vpn.ui.screens.ServersScreen
 import com.ambi.vpn.ui.screens.SettingsScreen
 import com.ambi.vpn.ui.theme.AmbiColors
+import com.ambi.vpn.ui.theme.AmbiDimens
 import com.ambi.vpn.ui.theme.AmbiTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -160,7 +177,6 @@ private fun AmbiAppShell(
     val autoConnectOnLaunch by repository.autoConnectOnLaunch.collectAsState()
 
     val scope = rememberCoroutineScope()
-    val snackbarHostState = remember { SnackbarHostState() }
 
     var activeTab by remember { mutableStateOf(MainTab.CONNECT) }
     var activeModal by remember { mutableStateOf<ActiveModal?>(null) }
@@ -179,17 +195,26 @@ private fun AmbiAppShell(
     var updateChecking by remember { mutableStateOf(false) }
     var updateInstalling by remember { mutableStateOf(false) }
     var updateBannerDismissed by remember { mutableStateOf(false) }
+    var toastMessage by remember { mutableStateOf<String?>(null) }
+    var toastIsError by remember { mutableStateOf(false) }
     var toastTimerJob by remember { mutableStateOf<Job?>(null) }
 
-    fun showToast(msg: String) {
+    fun showToast(msg: String, isError: Boolean? = null) {
+        val inferredError = isError ?: run {
+            val low = msg.lowercase()
+            low.startsWith("не удалось") ||
+                low.startsWith("ошибка") ||
+                low.contains("некоррект") ||
+                low.contains("http 4") ||
+                low.contains("http 5") ||
+                low.contains("failed")
+        }
         toastTimerJob?.cancel()
-        scope.launch {
-            snackbarHostState.currentSnackbarData?.dismiss()
-            toastTimerJob = launch {
-                delay(5_000L)
-                snackbarHostState.currentSnackbarData?.dismiss()
-            }
-            snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Indefinite)
+        toastMessage = msg
+        toastIsError = inferredError
+        toastTimerJob = scope.launch {
+            delay(5_000L)
+            toastMessage = null
         }
     }
 
@@ -449,26 +474,14 @@ private fun AmbiAppShell(
             .background(AmbiColors.BgApp)
             .systemBarsPadding(),
         containerColor = AmbiColors.BgApp,
-        snackbarHost = {
-            SnackbarHost(hostState = snackbarHostState) { data ->
-                Snackbar(
-                    snackbarData = data,
-                    modifier = Modifier
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                        .border(1.dp, Color(0xFF343846), RoundedCornerShape(10.dp)),
-                    shape = RoundedCornerShape(10.dp),
-                    containerColor = Color(0xFF22242C),
-                    contentColor = AmbiColors.TextPrimary,
-                    actionColor = AmbiColors.SpeedBlue,
-                )
-            }
-        },
+        snackbarHost = { },
         bottomBar = {
             Column {
-                HorizontalDivider(color = AmbiColors.BorderSubtle)
+                HorizontalDivider(thickness = 1.dp, color = AmbiColors.BorderSubtle)
                 NavigationBar(
                     containerColor = AmbiColors.BgNav,
                     contentColor = AmbiColors.TextPrimary,
+                    tonalElevation = 0.dp,
                 ) {
                     for (tab in MainTab.entries) {
                         val selected = activeTab == tab
@@ -479,14 +492,14 @@ private fun AmbiAppShell(
                                 Icon(
                                     painter = painterResource(tab.iconRes),
                                     contentDescription = tab.title,
-                                    modifier = Modifier.size(21.dp),
+                                    modifier = Modifier.size(20.dp),
                                 )
                             },
                             label = {
                                 Text(
                                     text = tab.title,
                                     fontSize = 11.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -494,8 +507,8 @@ private fun AmbiAppShell(
                             colors = NavigationBarItemDefaults.colors(
                                 selectedIconColor = AmbiColors.TextPrimary,
                                 selectedTextColor = AmbiColors.TextPrimary,
-                                unselectedIconColor = AmbiColors.TextMuted,
-                                unselectedTextColor = AmbiColors.TextMuted,
+                                unselectedIconColor = AmbiColors.TextSecondary,
+                                unselectedTextColor = AmbiColors.TextSecondary,
                                 indicatorColor = AmbiColors.BgElevated,
                             ),
                         )
@@ -512,41 +525,41 @@ private fun AmbiAppShell(
             Column(modifier = Modifier.fillMaxSize()) {
                 val upd = availableUpdate
                 if (upd != null && !updateBannerDismissed) {
-                    androidx.compose.material3.Surface(
+                    Surface(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 6.dp),
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(AmbiDimens.RadiusCard),
                         color = AmbiColors.BgSurface,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, AmbiColors.BorderAccent),
+                        border = BorderStroke(1.dp, AmbiColors.BorderAccent),
                     ) {
-                        androidx.compose.foundation.layout.Row(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
                                 text = "Доступно обновление v${upd.latestVersion}",
                                 fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                fontWeight = FontWeight.Medium,
                                 color = AmbiColors.TextPrimary,
                                 modifier = Modifier.weight(1f),
                             )
-                            androidx.compose.material3.Button(
+                            Button(
                                 onClick = { installAvailableUpdate() },
                                 enabled = !updateInstalling,
-                                shape = RoundedCornerShape(8.dp),
-                                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                                shape = RoundedCornerShape(AmbiDimens.RadiusControl),
+                                colors = ButtonDefaults.buttonColors(
                                     containerColor = AmbiColors.AccentPrimary,
                                 ),
-                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                             ) {
                                 Text(
                                     text = if (updateInstalling) "Загрузка…" else "Обновить",
                                     fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                    fontWeight = FontWeight.Medium,
                                 )
                             }
                         }
@@ -593,6 +606,10 @@ private fun AmbiAppShell(
                     snapshot = snapshot,
                     onOpenAddSubscription = {
                         openAddSubscriptionFromClipboard()
+                    },
+                    onOpenManualSubscription = {
+                        subError = null
+                        activeModal = ActiveModal.SubscriptionForm(editSub = null)
                     },
                     onOpenEditSubscription = { sub ->
                         subError = null
@@ -760,6 +777,49 @@ private fun AmbiAppShell(
                     onToastMessage = { msg -> showToast(msg) },
                 )
             }
+                }
+            }
+            AnimatedVisibility(
+                visible = toastMessage != null,
+                enter = fadeIn(tween(150)) + slideInVertically(tween(150)) { -it / 2 },
+                exit = fadeOut(tween(150)) + slideOutVertically(tween(150)) { -it / 2 },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp, start = 16.dp, end = 16.dp)
+                    .zIndex(20f),
+            ) {
+                val msg = toastMessage ?: ""
+                Surface(
+                    modifier = Modifier
+                        .widthIn(max = 380.dp)
+                        .clickable {
+                            toastTimerJob?.cancel()
+                            toastMessage = null
+                        },
+                    shape = RoundedCornerShape(AmbiDimens.RadiusToast),
+                    color = AmbiColors.BgToast,
+                    border = BorderStroke(
+                        1.dp,
+                        if (toastIsError) AmbiColors.ToastErrorBorder else AmbiColors.BorderToast,
+                    ),
+                    shadowElevation = 8.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        AmbiToastIcon(isError = toastIsError)
+                        Text(
+                            text = msg,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            lineHeight = 17.sp,
+                            color = AmbiColors.TextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -955,5 +1015,42 @@ private fun AmbiAppShell(
         }
 
         null -> Unit
+    }
+}
+
+@Composable
+private fun AmbiToastIcon(isError: Boolean) {
+    Canvas(modifier = Modifier.size(18.dp)) {
+        val w = size.width
+        val h = size.height
+        drawCircle(color = if (isError) AmbiColors.ToastErrIcon else AmbiColors.ToastInfoIcon)
+        val stroke = w * 0.115f
+        if (isError) {
+            drawLine(
+                color = Color.White,
+                start = Offset(w * 0.5f, h * 0.27f),
+                end = Offset(w * 0.5f, h * 0.57f),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round,
+            )
+            drawCircle(
+                color = Color.White,
+                radius = w * 0.068f,
+                center = Offset(w * 0.5f, h * 0.72f),
+            )
+        } else {
+            drawCircle(
+                color = Color.White,
+                radius = w * 0.068f,
+                center = Offset(w * 0.5f, h * 0.28f),
+            )
+            drawLine(
+                color = Color.White,
+                start = Offset(w * 0.5f, h * 0.44f),
+                end = Offset(w * 0.5f, h * 0.72f),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round,
+            )
+        }
     }
 }

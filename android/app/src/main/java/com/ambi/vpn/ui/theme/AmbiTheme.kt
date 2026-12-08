@@ -8,6 +8,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ambi.vpn.core.AppSnapshot
 import com.ambi.vpn.core.NodePublicView
@@ -18,35 +19,66 @@ import java.util.Date
 import java.util.Locale
 
 object AmbiColors {
-    val BgApp = Color(0xFF121214)
-    val BgNav = Color(0xFF161619)
-    val BgSurface = Color(0xFF19191D)
-    val BgSurfaceMuted = Color(0xFF141417)
-    val BgElevated = Color(0xFF202026)
-    val BgHover = Color(0xFF24242B)
-    val BorderSubtle = Color(0xFF222229)
-    val BorderStrong = Color(0xFF2B2B34)
-    val BorderAccent = Color(0xFF355A7E)
+    val BgApp = Color(0xFF0D0D0F)
+    val BgNav = Color(0xFF111114)
+    val BgSurface = Color(0xFF151519)
+    val BgSurfaceMuted = Color(0xFF121216)
+    val BgElevated = Color(0xFF1C1C22)
+    val BgHover = Color(0xFF23232B)
+    val BgDialog = Color(0xFF18181D)
+    val BgToast = Color(0xFF1D1E24)
 
-    val TextPrimary = Color(0xFFE6E8EC)
-    val TextSecondary = Color(0xFFA8ADB8)
-    val TextMuted = Color(0xFF8E94A1)
+    val BorderSubtle = Color(0xFF202028)
+    val BorderStrong = Color(0xFF2D2D38)
+    val BorderToast = Color(0xFF2E303B)
+    val BorderAccent = Color(0xFF3B6FA8)
+    val BorderPrimaryBtn = Color(0xFF487CAB)
+    val BorderConnectBtn = Color(0xFF348A62)
+    val BorderDangerBtn = Color(0xFFB34A4A)
 
-    val AccentPrimary = Color(0xFF376894)
-    val AccentConnect = Color(0xFF2C7A56)
-    val AccentSwitchOn = Color(0xFF347C5B)
+    val TextPrimary = Color(0xFFF0F2F6)
+    val TextSecondary = Color(0xFF9BA1AE)
+    val TextMuted = Color(0xFF6C7280)
 
-    val OkText = Color(0xFFA7D7BC)
-    val OkBg = Color(0x1A4ADE80)
-    val AmberText = Color(0xFFD6A442)
-    val AmberBg = Color(0x1FD6A442)
-    val AmberBorder = Color(0xFF4E3C1F)
-    val Danger = Color(0xFF9C3838)
-    val DangerText = Color(0xFFEBA4A4)
-    val DangerBg = Color(0x2E9C3838)
-    val DangerBorder = Color(0xFF5C2E2E)
-    val SpeedBlue = Color(0xFF9CC8F5)
+    val AccentPrimary = Color(0xFF3B6FA8)
+    val AccentConnect = Color(0xFF238056)
+    val AccentSwitchOn = Color(0xFF238056)
+    val SwitchOffTrack = Color(0xFF2B2B34)
+
+    val OkText = Color(0xFF9DD4B5)
+    val OkBg = Color(0x26238056)
+    val OkBorder = Color(0x59238056)
+
+    val AmberText = Color(0xFFE0B458)
+    val AmberBg = Color(0x24D9A848)
+    val AmberBorder = Color(0x59D9A848)
+
+    val Danger = Color(0xFF9E3B3B)
+    val DangerText = Color(0xFFEEA8A8)
+    val DangerBg = Color(0x299E3B3B)
+    val DangerBorder = Color(0x73B24646)
+    val ToastErrorBorder = Color(0x8CB24646)
+
+    val ToastInfoIcon = Color(0xFF2F8BF0)
+    val ToastErrIcon = Color(0xFFD94B4B)
+    val SpeedBlue = Color(0xFF8ABAF0)
 }
+
+object AmbiDimens {
+    val RadiusCard = 8.dp
+    val RadiusControl = 7.dp
+    val RadiusBadge = 5.dp
+    val RadiusDialog = 10.dp
+    val RadiusToast = 10.dp
+    val RadiusSegmentedTrack = 8.dp
+    val RadiusSegmentedItem = 6.dp
+    val SquareBtnSize = 30.dp
+}
+
+fun TextStyle.ambiNum(): TextStyle = copy(
+    fontFamily = FontFamily.SansSerif,
+    fontFeatureSettings = "tnum, zero 0",
+)
 
 private val AmbiDarkScheme = darkColorScheme(
     primary = AmbiColors.AccentPrimary,
@@ -59,7 +91,7 @@ private val AmbiDarkScheme = darkColorScheme(
     onSurface = AmbiColors.TextPrimary,
     surfaceVariant = AmbiColors.BgElevated,
     onSurfaceVariant = AmbiColors.TextSecondary,
-    inverseSurface = Color(0xFF22242C),
+    inverseSurface = AmbiColors.BgToast,
     inverseOnSurface = AmbiColors.TextPrimary,
     inversePrimary = AmbiColors.SpeedBlue,
     outline = AmbiColors.BorderStrong,
@@ -70,38 +102,54 @@ private val AmbiDarkScheme = darkColorScheme(
 private val AmbiTypography = Typography(
     headlineSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Bold,
+        fontWeight = FontWeight.SemiBold,
         fontSize = 21.sp,
+        lineHeight = 26.sp,
+        letterSpacing = (-0.2).sp,
+        fontFeatureSettings = "tnum, zero 0",
     ),
     titleLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Bold,
-        fontSize = 19.sp,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 18.sp,
+        lineHeight = 24.sp,
+        letterSpacing = (-0.15).sp,
+        fontFeatureSettings = "tnum, zero 0",
     ),
     titleMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 15.sp,
+        fontSize = 14.5.sp,
+        lineHeight = 20.sp,
+        fontFeatureSettings = "tnum, zero 0",
     ),
     titleSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
+        fontSize = 13.5.sp,
+        lineHeight = 19.sp,
+        fontFeatureSettings = "tnum, zero 0",
     ),
     bodyMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
         fontSize = 13.5.sp,
+        lineHeight = 19.sp,
+        fontFeatureSettings = "tnum, zero 0",
     ),
     bodySmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
+        lineHeight = 17.sp,
+        fontFeatureSettings = "tnum, zero 0",
     ),
     labelMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.SemiBold,
+        fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
+        lineHeight = 16.sp,
+        fontFeatureSettings = "tnum, zero 0",
     ),
 )
 

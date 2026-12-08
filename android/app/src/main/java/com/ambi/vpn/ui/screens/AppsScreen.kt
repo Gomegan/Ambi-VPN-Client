@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,15 +20,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -42,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,10 +50,16 @@ import com.ambi.vpn.core.AppSnapshot
 import com.ambi.vpn.core.InstalledAppInfo
 import com.ambi.vpn.core.RoutePolicies
 import com.ambi.vpn.ui.modals.ambiFieldColors
+import com.ambi.vpn.ui.theme.AmbiButton
+import com.ambi.vpn.ui.theme.AmbiButtonKind
 import com.ambi.vpn.ui.theme.AmbiCard
 import com.ambi.vpn.ui.theme.AmbiColors
+import com.ambi.vpn.ui.theme.AmbiDimens
 import com.ambi.vpn.ui.theme.AmbiFilterPill
+import com.ambi.vpn.ui.theme.AmbiPanelDivider
+import com.ambi.vpn.ui.theme.AmbiPanelList
 import com.ambi.vpn.ui.theme.AmbiSegmentedControl
+import com.ambi.vpn.ui.theme.AmbiSquareIconButton
 
 private enum class AppsSubTab {
     APPS,
@@ -171,6 +173,10 @@ fun AppsScreen(
     } else {
         snapshot.androidExcludedPackages.size
     }
+    val totalDomains = snapshot.domainRules.us.size +
+        snapshot.domainRules.eu.size +
+        snapshot.domainRules.direct.size +
+        snapshot.domainRules.block.size
 
     Column(
         modifier = Modifier
@@ -180,15 +186,16 @@ fun AppsScreen(
     ) {
         Text(
             text = "Приложения и сайты",
-            fontSize = 19.sp,
-            fontWeight = FontWeight.Bold,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.15).sp,
             color = AmbiColors.TextPrimary,
         )
 
         AmbiSegmentedControl(
             items = listOf(
                 AppsSubTab.APPS to "Приложения ($activeCount)",
-                AppsSubTab.DOMAINS to "Сайты и домены",
+                AppsSubTab.DOMAINS to "Сайты и домены ($totalDomains)",
             ),
             selected = subTab,
             onSelect = { subTab = it },
@@ -279,24 +286,26 @@ private fun AppsSubTabContent(
 
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
+                AmbiButton(
+                    text = if (isVariantA) "Выбрать приложения…" else "Выбрать исключения…",
                     onClick = onOpenAppsPicker,
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary),
+                    kind = AmbiButtonKind.PRIMARY,
                     modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = if (isVariantA) "Выбрать приложения для VPN…" else "Выбрать исключения из VPN…",
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        text = "Наборы:",
+                        fontSize = 12.sp,
+                        color = AmbiColors.TextMuted,
+                        maxLines = 1,
                     )
-                }
-
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
                     AmbiFilterPill(
                         text = "+ ИИ-сервисы",
                         selected = false,
@@ -324,7 +333,7 @@ private fun AppsSubTabContent(
         if (appRulesDirty) {
             item {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusCard),
                     color = AmbiColors.AmberBg,
                     border = BorderStroke(1.dp, AmbiColors.AmberBorder),
                     modifier = Modifier.fillMaxWidth(),
@@ -340,13 +349,11 @@ private fun AppsSubTabContent(
                             modifier = Modifier.weight(1f),
                         )
                         Spacer(Modifier.width(8.dp))
-                        Button(
+                        AmbiButton(
+                            text = "Переподключить",
                             onClick = onReconnect,
-                            shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.BgElevated),
-                        ) {
-                            Text("Переподключить", fontSize = 12.sp, color = AmbiColors.TextPrimary)
-                        }
+                            compact = true,
+                        )
                     }
                 }
             }
@@ -368,21 +375,26 @@ private fun AppsSubTabContent(
                 }
             }
         } else {
-            items(currentPackages, key = { "pkg_$it" }) { pkg ->
-                val info = appsByPkg[pkg]
-                SelectedPackageRow(
-                    packageName = pkg,
-                    label = info?.label,
-                    isVariantA = isVariantA,
-                    onRemove = {
-                        val updated = currentPackages.filterNot { it == pkg }
-                        if (isVariantA) {
-                            onUpdatePackages(updated, snapshot.androidExcludedPackages)
-                        } else {
-                            onUpdatePackages(snapshot.androidSelectedPackages, updated)
-                        }
-                    },
-                )
+            item {
+                AmbiPanelList {
+                    currentPackages.forEachIndexed { index, pkg ->
+                        if (index > 0) AmbiPanelDivider()
+                        val info = appsByPkg[pkg]
+                        SelectedPackageRow(
+                            packageName = pkg,
+                            label = info?.label,
+                            isVariantA = isVariantA,
+                            onRemove = {
+                                val updated = currentPackages.filterNot { it == pkg }
+                                if (isVariantA) {
+                                    onUpdatePackages(updated, snapshot.androidExcludedPackages)
+                                } else {
+                                    onUpdatePackages(snapshot.androidSelectedPackages, updated)
+                                }
+                            },
+                        )
+                    }
+                }
             }
         }
     }
@@ -421,56 +433,61 @@ private fun SelectedPackageRow(
         }
     }
 
-    AmbiCard {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            val bmp = icon
-            if (bmp != null) {
-                Image(bitmap = bmp, contentDescription = null, modifier = Modifier.size(30.dp))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        val bmp = icon
+        if (bmp != null) {
+            Image(bitmap = bmp, contentDescription = null, modifier = Modifier.size(24.dp))
+        } else {
+            Icon(
+                painter = painterResource(R.drawable.ic_app_default),
+                contentDescription = null,
+                tint = AmbiColors.TextSecondary,
+                modifier = Modifier.size(22.dp),
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = resolvedLabel,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = AmbiColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val subtitle = if (isVariantA && packageName == AmbiRepository.GOOGLE_GEMINI_STUB_PKG) {
+                "$packageName · через приложение Google"
             } else {
-                Icon(
-                    painter = painterResource(R.drawable.ic_app_default),
-                    contentDescription = null,
-                    tint = AmbiColors.TextMuted,
-                    modifier = Modifier.size(28.dp),
-                )
+                packageName
             }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = resolvedLabel,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = AmbiColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val subtitle = if (isVariantA && packageName == AmbiRepository.GOOGLE_GEMINI_STUB_PKG) {
-                    "$packageName · через приложение Google"
-                } else {
-                    packageName
-                }
-                Text(
-                    text = subtitle,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = AmbiColors.TextMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            IconButton(onClick = onRemove, modifier = Modifier.size(32.dp)) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "Удалить",
-                    tint = AmbiColors.DangerText,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
+            Text(
+                text = subtitle,
+                style = TextStyle(
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.SansSerif,
+                    fontFeatureSettings = "tnum, zero 0",
+                ),
+                color = AmbiColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        AmbiSquareIconButton(
+            onClick = onRemove,
+            contentDescription = "Удалить",
+            isDanger = true,
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_close_sm),
+                contentDescription = "Удалить",
+                tint = AmbiColors.DangerText,
+                modifier = Modifier.size(13.dp),
+            )
         }
     }
 }
@@ -494,6 +511,13 @@ private fun DomainsSubTabContent(
         DomainCategory.BLOCK -> snapshot.domainRules.block
     }
 
+    fun categoryCount(cat: DomainCategory): Int = when (cat) {
+        DomainCategory.US -> snapshot.domainRules.us.size
+        DomainCategory.EU -> snapshot.domainRules.eu.size
+        DomainCategory.DIRECT -> snapshot.domainRules.direct.size
+        DomainCategory.BLOCK -> snapshot.domainRules.block.size
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 16.dp),
@@ -507,7 +531,7 @@ private fun DomainsSubTabContent(
             ) {
                 for (c in DomainCategory.entries) {
                     AmbiFilterPill(
-                        text = c.label,
+                        text = "${c.label} (${categoryCount(c)})",
                         selected = c == category,
                         onClick = { onCategoryChange(c) },
                     )
@@ -525,19 +549,22 @@ private fun DomainsSubTabContent(
                     value = domainInput,
                     onValueChange = onDomainInputChange,
                     placeholder = { Text("Например, chatgpt.com", fontSize = 13.sp) },
+                    textStyle = TextStyle(
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.SansSerif,
+                        fontFeatureSettings = "tnum, zero 0",
+                        color = AmbiColors.TextPrimary,
+                    ),
                     singleLine = true,
                     colors = ambiFieldColors(),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusControl),
                     modifier = Modifier.weight(1f),
                 )
-                Button(
+                AmbiButton(
+                    text = "Добавить",
                     onClick = onAddDomain,
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
-                ) {
-                    Text("Добавить", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                }
+                    kind = AmbiButtonKind.PRIMARY,
+                )
             }
         }
 
@@ -549,18 +576,18 @@ private fun DomainsSubTabContent(
             ) {
                 Text(
                     text = "Правил в списке: ${domains.size}",
-                    fontSize = 12.5.sp,
+                    style = TextStyle(
+                        fontSize = 12.5.sp,
+                        fontFamily = FontFamily.SansSerif,
+                        fontFeatureSettings = "tnum, zero 0",
+                    ),
                     color = AmbiColors.TextSecondary,
                 )
-                OutlinedButton(
+                AmbiButton(
+                    text = "Сбросить домены",
                     onClick = onRequestReset,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, AmbiColors.BorderStrong),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AmbiColors.TextSecondary),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text("Сбросить домены", fontSize = 12.sp)
-                }
+                    compact = true,
+                )
             }
         }
 
@@ -576,27 +603,33 @@ private fun DomainsSubTabContent(
                 }
             }
         } else {
-            items(domains, key = { "${category.apiName}_$it" }) { domain ->
-                AmbiCard {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = domain,
-                            fontSize = 13.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = AmbiColors.TextPrimary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        IconButton(onClick = { onRemoveDomain(domain) }, modifier = Modifier.size(30.dp)) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Удалить",
-                                tint = AmbiColors.DangerText,
-                                modifier = Modifier.size(17.dp),
+            item {
+                AmbiPanelList {
+                    domains.forEachIndexed { index, domain ->
+                        if (index > 0) AmbiPanelDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = domain,
+                                style = TextStyle(
+                                    fontSize = 13.sp,
+                                    fontFamily = FontFamily.SansSerif,
+                                    fontFeatureSettings = "tnum, zero 0",
+                                ),
+                                color = AmbiColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            AmbiButton(
+                                text = "Удалить",
+                                onClick = { onRemoveDomain(domain) },
+                                compact = true,
                             )
                         }
                     }
