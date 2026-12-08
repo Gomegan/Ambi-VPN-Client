@@ -454,7 +454,7 @@ pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictRepor
                 push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
                 acc.processes.insert(exe_low);
             }
-            "happ.exe" | "happd.exe" => {
+            "happ.exe" => {
                 let acc = ensure_family(
                     &mut families,
                     FamilyKey::Happ,
@@ -467,6 +467,15 @@ pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictRepor
                 acc.services.insert("HappService".to_string());
                 acc.services.insert("Happ".to_string());
                 acc.stop_foreign_vpn_cores = true;
+            }
+            "happd.exe" => {
+                if let Some(acc) = families.get_mut(&FamilyKey::Happ) {
+                    push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
+                    acc.processes.insert(exe_low);
+                    acc.services.insert("happd".to_string());
+                    acc.services.insert("HappService".to_string());
+                    acc.services.insert("Happ".to_string());
+                }
             }
             "hiddify.exe" | "hiddifycli.exe" => {
                 let acc = ensure_family(
@@ -502,7 +511,7 @@ pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictRepor
                 acc.processes.insert(exe_low);
                 acc.stop_foreign_vpn_cores = true;
             }
-            "amneziavpn.exe" | "amneziavpn-service.exe" | "amneziawg.exe" => {
+            "amneziavpn.exe" | "amneziawg.exe" => {
                 let acc = ensure_family(
                     &mut families,
                     FamilyKey::Amnezia,
@@ -515,7 +524,15 @@ pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictRepor
                 acc.services.insert("AmneziaWG".to_string());
                 acc.stop_foreign_vpn_cores = true;
             }
-            "warp-svc.exe" | "cloudflare warp.exe" => {
+            "amneziavpn-service.exe" => {
+                if let Some(acc) = families.get_mut(&FamilyKey::Amnezia) {
+                    push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
+                    acc.processes.insert(exe_low);
+                    acc.services.insert("AmneziaVPN-service".to_string());
+                    acc.services.insert("AmneziaWG".to_string());
+                }
+            }
+            "cloudflare warp.exe" => {
                 let acc = ensure_family(
                     &mut families,
                     FamilyKey::CloudflareWarp,
@@ -525,6 +542,13 @@ pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictRepor
                 push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
                 acc.processes.insert(exe_low);
                 acc.services.insert("CloudflareWARP".to_string());
+            }
+            "warp-svc.exe" => {
+                if let Some(acc) = families.get_mut(&FamilyKey::CloudflareWarp) {
+                    push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
+                    acc.processes.insert(exe_low);
+                    acc.services.insert("CloudflareWARP".to_string());
+                }
             }
             "clash-verge.exe" | "verge-mihomo.exe" | "flclash.exe" | "flclashcore.exe" => {
                 let acc = ensure_family(
@@ -599,64 +623,40 @@ pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictRepor
             || canon.eq_ignore_ascii_case("HappService")
             || canon.eq_ignore_ascii_case("Happ")
         {
-            let acc = ensure_family(
-                &mut families,
-                FamilyKey::Happ,
-                ConflictKind::VpnProcess,
-                "Обнаружен другой VPN: Happ",
-            );
-            push_unique_detail(&mut acc.details, format!("служба {canon}"));
-            acc.services.insert(canon.to_string());
-            acc.stop_foreign_vpn_cores = true;
+            if let Some(acc) = families.get_mut(&FamilyKey::Happ) {
+                push_unique_detail(&mut acc.details, format!("служба {canon}"));
+                acc.services.insert(canon.to_string());
+                acc.stop_foreign_vpn_cores = true;
+            }
         } else if canon.eq_ignore_ascii_case("CloudflareWARP") {
-            let acc = ensure_family(
-                &mut families,
-                FamilyKey::CloudflareWarp,
-                ConflictKind::VpnProcess,
-                "Обнаружен другой VPN: Cloudflare WARP",
-            );
-            push_unique_detail(&mut acc.details, format!("служба {canon}"));
-            acc.services.insert(canon.to_string());
+            if let Some(acc) = families.get_mut(&FamilyKey::CloudflareWarp) {
+                push_unique_detail(&mut acc.details, format!("служба {canon}"));
+                acc.services.insert(canon.to_string());
+            }
         } else if canon.eq_ignore_ascii_case("AmneziaVPN-service")
             || canon.eq_ignore_ascii_case("AmneziaWG")
         {
-            let acc = ensure_family(
-                &mut families,
-                FamilyKey::Amnezia,
-                ConflictKind::VpnProcess,
-                "Обнаружен другой VPN: AmneziaVPN",
-            );
-            push_unique_detail(&mut acc.details, format!("служба {canon}"));
-            acc.services.insert(canon.to_string());
+            if let Some(acc) = families.get_mut(&FamilyKey::Amnezia) {
+                push_unique_detail(&mut acc.details, format!("служба {canon}"));
+                acc.services.insert(canon.to_string());
+            }
         } else if canon.eq_ignore_ascii_case("HiddifyService") {
-            let acc = ensure_family(
-                &mut families,
-                FamilyKey::Hiddify,
-                ConflictKind::VpnProcess,
-                "Обнаружен другой VPN: Hiddify",
-            );
-            push_unique_detail(&mut acc.details, format!("служба {canon}"));
-            acc.services.insert(canon.to_string());
+            if let Some(acc) = families.get_mut(&FamilyKey::Hiddify) {
+                push_unique_detail(&mut acc.details, format!("служба {canon}"));
+                acc.services.insert(canon.to_string());
+            }
         } else if canon.eq_ignore_ascii_case("WireGuardManager") {
-            let acc = ensure_family(
-                &mut families,
-                FamilyKey::WireGuard,
-                ConflictKind::VpnProcess,
-                "Обнаружен другой VPN: WireGuard",
-            );
-            push_unique_detail(&mut acc.details, format!("служба {canon}"));
-            acc.services.insert(canon.to_string());
+            if let Some(acc) = families.get_mut(&FamilyKey::WireGuard) {
+                push_unique_detail(&mut acc.details, format!("служба {canon}"));
+                acc.services.insert(canon.to_string());
+            }
         } else if canon.eq_ignore_ascii_case("OpenVPNService")
             || canon.eq_ignore_ascii_case("OpenVPNServiceInteractive")
         {
-            let acc = ensure_family(
-                &mut families,
-                FamilyKey::OpenVpn,
-                ConflictKind::VpnProcess,
-                "Обнаружен другой VPN: OpenVPN",
-            );
-            push_unique_detail(&mut acc.details, format!("служба {canon}"));
-            acc.services.insert(canon.to_string());
+            if let Some(acc) = families.get_mut(&FamilyKey::OpenVpn) {
+                push_unique_detail(&mut acc.details, format!("служба {canon}"));
+                acc.services.insert(canon.to_string());
+            }
         }
     }
 
@@ -1166,6 +1166,89 @@ mod tests {
         assert!(plan.services.contains(&"WinDivert14".to_string()));
         assert!(plan.stop_foreign_vpn_cores);
         assert!(plan.clear_system_proxy);
+    }
+
+    #[test]
+    fn idle_vpn_helper_services_do_not_trigger_false_positive_conflicts() {
+        let snap = SystemConflictSnapshot {
+            adapters: vec![],
+            processes: vec![
+                RunningProcessSnapshot {
+                    pid: 200,
+                    exe_name: "happd.exe".to_string(),
+                    exe_path: Some(r"C:\Program Files\Happ\happd.exe".to_string()),
+                },
+                RunningProcessSnapshot {
+                    pid: 201,
+                    exe_name: "warp-svc.exe".to_string(),
+                    exe_path: None,
+                },
+            ],
+            running_services: vec![
+                "HappService".to_string(),
+                "happd".to_string(),
+                "CloudflareWARP".to_string(),
+                "AmneziaVPN-service".to_string(),
+            ],
+            system_proxy_enabled: false,
+            system_proxy_server: String::new(),
+            ambi_own_proxy_server: None,
+            ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
+        };
+
+        let report = analyze_tun_conflicts(&snap);
+        assert!(
+            report.is_empty(),
+            "idle background VPN services should not trigger conflicts: {:?}",
+            report.items
+        );
+    }
+
+    #[test]
+    fn active_happ_tunnel_attaches_happ_service_and_daemon() {
+        let snap = SystemConflictSnapshot {
+            adapters: vec![ActiveAdapterInfo {
+                interface_index: 21,
+                alias: "Happ Tunnel".to_string(),
+                description: "Happ Tunnel".to_string(),
+                if_type: 53,
+                has_default_route: true,
+            }],
+            processes: vec![RunningProcessSnapshot {
+                pid: 200,
+                exe_name: "happd.exe".to_string(),
+                exe_path: Some(r"C:\Program Files\Happ\happd.exe".to_string()),
+            }],
+            running_services: vec!["HappService".to_string()],
+            system_proxy_enabled: false,
+            system_proxy_server: String::new(),
+            ambi_own_proxy_server: None,
+            ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
+        };
+
+        let report = analyze_tun_conflicts(&snap);
+        assert_eq!(report.items.len(), 1);
+        let plan = report.to_resolve_plan();
+        assert!(plan.services.contains(&"HappService".to_string()));
+        assert!(plan.processes.contains(&"happd.exe".to_string()));
+    }
+
+    #[test]
+    fn windivert_service_still_triggers_antidpi_conflict_without_adapter() {
+        let snap = SystemConflictSnapshot {
+            adapters: vec![],
+            processes: vec![],
+            running_services: vec!["WinDivert14".to_string()],
+            system_proxy_enabled: false,
+            system_proxy_server: String::new(),
+            ambi_own_proxy_server: None,
+            ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
+        };
+
+        let report = analyze_tun_conflicts(&snap);
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].kind, ConflictKind::AntiDpi);
+        assert!(report.to_resolve_plan().services.contains(&"WinDivert14".to_string()));
     }
 
     #[test]

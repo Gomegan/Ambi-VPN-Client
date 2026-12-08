@@ -3,9 +3,8 @@ use crate::icons::{
 };
 use crate::state::{format_speed, Message, Tab};
 use crate::theme::{
-    card_style, font_bold, font_medium, font_mono, font_semibold, nav_button_style,
-    sidebar_style, subtle_rule_style, ACCENT_CONNECT, AMBER_TEXT, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    font_bold, font_medium, font_mono, font_semibold, nav_button_style, sidebar_style,
+    subtle_rule_style, ACCENT_CONNECT, AMBER_TEXT, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::views::UiViewCtx;
 use iced::widget::{button, column, container, row, rule, space, svg, text};
@@ -130,29 +129,31 @@ pub fn view_sidebar<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
         "↓ 0 Б/с   ↑ 0 Б/с".to_string()
     };
 
-    let status_card = container(
-        column![
-            row![
-                status_dot,
-                text(&ctx.snap.status_text)
-                    .size(13)
-                    .font(font_semibold())
-                    .color(TEXT_PRIMARY),
+    let status_footer = column![
+        rule::horizontal(1).style(subtle_rule_style),
+        container(
+            column![
+                row![
+                    status_dot,
+                    text(&ctx.snap.status_text)
+                        .size(13)
+                        .font(font_semibold())
+                        .color(TEXT_PRIMARY),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text(mode_sub).size(12).color(TEXT_SECONDARY),
+                text(speed_line).size(12).font(font_mono()).color(TEXT_MUTED),
             ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            text(mode_sub).size(12).color(TEXT_SECONDARY),
-            rule::horizontal(1).style(subtle_rule_style),
-            text(speed_line).size(12).font(font_mono()).color(TEXT_MUTED),
-        ]
-        .spacing(7),
-    )
-    .width(Length::Fill)
-    .padding(12)
-    .style(card_style);
+            .spacing(5),
+        )
+        .width(Length::Fill)
+        .padding([10, 6]),
+    ]
+    .spacing(2);
 
     container(
-        column![brand, nav, space::vertical(), status_card]
+        column![brand, nav, space::vertical(), status_footer]
             .spacing(16)
             .height(Length::Fill),
     )

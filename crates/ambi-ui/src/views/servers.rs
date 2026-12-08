@@ -1,4 +1,4 @@
-use crate::controller::SubscriptionPublicView;
+﻿use crate::controller::SubscriptionPublicView;
 use crate::flags::flag_svg;
 use crate::icons::{chevron_down_svg, chevron_right_svg, gear_sm_svg, refresh_svg, speedometer_svg, trash_svg};
 use crate::state::{
@@ -80,7 +80,7 @@ fn sub_card<'a>(sub: &'a SubscriptionPublicView) -> Element<'a, Message, Theme> 
     };
 
     let mut header_row = row![text(&sub.name)
-        .size(14.5)
+        .size(14)
         .font(font_semibold())
         .color(TEXT_PRIMARY)
         .width(Length::Fill)]
@@ -93,7 +93,7 @@ fn sub_card<'a>(sub: &'a SubscriptionPublicView) -> Element<'a, Message, Theme> 
 
     let mut col = column![
         header_row,
-        text(subtitle).size(12.5).color(TEXT_SECONDARY),
+        text(subtitle).size(12).color(TEXT_SECONDARY),
     ]
     .spacing(6);
 
@@ -107,11 +107,11 @@ fn sub_card<'a>(sub: &'a SubscriptionPublicView) -> Element<'a, Message, Theme> 
         } else {
             "Безлимит по трафику".to_string()
         };
-        let mut quota_row = row![text(left_txt).size(12.5).color(TEXT_SECONDARY)].align_y(Alignment::Center);
+        let mut quota_row = row![text(left_txt).size(12).color(TEXT_SECONDARY)].align_y(Alignment::Center);
         if let Some(exp) = q.expire_at {
             quota_row = quota_row
                 .push(space::horizontal())
-                .push(text(format!("До {}", format_expire_short(exp))).size(12.5).color(TEXT_SECONDARY));
+                .push(text(format!("До {}", format_expire_short(exp))).size(12).color(TEXT_SECONDARY));
         }
         col = col.push(quota_row);
         if q.total_bytes > 0 {
@@ -232,7 +232,7 @@ fn server_card<'a>(
                     node.subscription_name,
                     node.protocol.to_ascii_uppercase()
                 ))
-                .size(12.5)
+                .size(12)
                 .color(TEXT_SECONDARY),
             ]
             .spacing(2)
@@ -340,7 +340,7 @@ pub fn view_servers<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                             .color(TEXT_PRIMARY),
                         space::horizontal(),
                         text(format!("{}%", pct.round() as u32))
-                            .size(12.5)
+                            .size(12)
                             .color(TEXT_SECONDARY),
                     ],
                     progress_bar(0.0..=100.0, pct)
@@ -376,7 +376,7 @@ pub fn view_servers<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
             } else {
                 "Показать"
             })
-            .size(12.5)
+            .size(12)
             .color(TEXT_MUTED),
         ]
         .spacing(8)
@@ -416,28 +416,28 @@ pub fn view_servers<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
     let search = text_input("Поиск сервера или страны…", ctx.server_search)
         .on_input(Message::ServerSearchChanged)
         .padding([8, 11])
-        .size(13.5)
+        .size(13)
         .width(Length::Fill)
         .style(input_style);
 
     let filters = row![
-        button(text("Все").size(12.5).font(font_semibold()).wrapping(text::Wrapping::None))
+        button(text("Все").size(12).font(font_semibold()).wrapping(text::Wrapping::None))
             .padding([6, 10])
             .style(pill_button_style(ctx.server_filter == ServerFilter::All))
             .on_press(Message::SetServerFilter(ServerFilter::All)),
-        button(text("Основные").size(12.5).font(font_semibold()).wrapping(text::Wrapping::None))
+        button(text("Основные").size(12).font(font_semibold()).wrapping(text::Wrapping::None))
             .padding([6, 10])
             .style(pill_button_style(ctx.server_filter == ServerFilter::Primary))
             .on_press(Message::SetServerFilter(ServerFilter::Primary)),
-        button(text("Резерв").size(12.5).font(font_semibold()).wrapping(text::Wrapping::None))
+        button(text("Резерв").size(12).font(font_semibold()).wrapping(text::Wrapping::None))
             .padding([6, 10])
             .style(pill_button_style(ctx.server_filter == ServerFilter::Reserve))
             .on_press(Message::SetServerFilter(ServerFilter::Reserve)),
-        button(text("ИИ").size(12.5).font(font_semibold()).wrapping(text::Wrapping::None))
+        button(text("ИИ").size(12).font(font_semibold()).wrapping(text::Wrapping::None))
             .padding([6, 10])
             .style(pill_button_style(ctx.server_filter == ServerFilter::Ai))
             .on_press(Message::SetServerFilter(ServerFilter::Ai)),
-        button(text("Обход").size(12.5).font(font_semibold()).wrapping(text::Wrapping::None))
+        button(text("Обход").size(12).font(font_semibold()).wrapping(text::Wrapping::None))
             .padding([6, 10])
             .style(pill_button_style(ctx.server_filter == ServerFilter::Bypass))
             .on_press(Message::SetServerFilter(ServerFilter::Bypass)),
@@ -456,7 +456,7 @@ pub fn view_servers<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
     };
     let sort_btn = button(
         text(sort_label)
-            .size(12.5)
+            .size(12)
             .font(font_semibold())
             .wrapping(text::Wrapping::None),
     )
@@ -469,7 +469,7 @@ pub fn view_servers<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
         filter_bar = filter_bar.push(
             button(
                 text("Тест резерва")
-                    .size(12.5)
+                    .size(12)
                     .font(font_semibold())
                     .wrapping(text::Wrapping::None),
             )
@@ -550,7 +550,7 @@ pub fn view_servers<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
     let grid_col = if filtered.is_empty() {
         column![container(
             text("Ничего не найдено")
-                .size(13.5)
+                .size(13)
                 .color(TEXT_SECONDARY)
         )
         .padding(18)]

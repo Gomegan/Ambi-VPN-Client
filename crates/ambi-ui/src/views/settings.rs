@@ -24,7 +24,7 @@ fn toggle_row<'a>(
     row![
         column![
             text(title).size(14).font(font_semibold()).color(TEXT_PRIMARY),
-            text(subtitle).size(12.5).color(TEXT_SECONDARY),
+            text(subtitle).size(12).color(TEXT_SECONDARY),
         ]
         .spacing(2)
         .width(Length::Fill),
@@ -95,7 +95,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                 column![
                     text("Прямой РФ DNS").size(14).color(TEXT_PRIMARY),
                     text("DNS для российских сайтов и исключений")
-                        .size(12.5)
+                        .size(12)
                         .color(TEXT_SECONDARY),
                 ]
                 .spacing(2)
@@ -119,7 +119,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                 column![
                     text("Device HWID (для подписок)").size(14).color(TEXT_PRIMARY),
                     text("Идентификатор устройства для привязки подписки")
-                        .size(12.5)
+                        .size(12)
                         .color(TEXT_SECONDARY),
                 ]
                 .spacing(2)
@@ -129,8 +129,8 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                     .on_submit(Message::ApplyHwid)
                     .font(font_mono())
                     .padding([7, 10])
-                    .size(12.5)
-                    .width(250)
+                    .size(12)
+                    .width(230)
                     .style(input_style),
                 button(text("Сохранить").size(13).font(font_semibold()))
                     .padding([7, 11])
@@ -159,7 +159,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                 column![
                     column![
                         text("Локальные прокси-порты").size(14).color(TEXT_PRIMARY),
-                        text(proxy_sub).size(12.5).color(TEXT_SECONDARY),
+                        text(proxy_sub).size(12).color(TEXT_SECONDARY),
                     ]
                     .spacing(2),
                     row![
@@ -171,7 +171,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                             .size(13)
                             .font(font_mono())
                             .color(TEXT_PRIMARY),
-                        button(text("Копировать").size(12.5).font(font_semibold()))
+                        button(text("Копировать").size(12).font(font_semibold()))
                             .padding([5, 10])
                             .style(secondary_button_style)
                             .on_press(Message::CopyText(
@@ -190,7 +190,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                             .size(13)
                             .font(font_mono())
                             .color(TEXT_PRIMARY),
-                        button(text("Копировать").size(12.5).font(font_semibold()))
+                        button(text("Копировать").size(12).font(font_semibold()))
                             .padding([5, 10])
                             .style(secondary_button_style)
                             .on_press(Message::CopyText(
@@ -245,14 +245,14 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
             ),
             row![
                 text("Интервал по умолчанию")
-                    .size(13.5)
+                    .size(13)
                     .color(TEXT_SECONDARY)
                     .width(Length::Fill),
                 container(
                     row![
                         button(
                             text("6 ч")
-                                .size(12.5)
+                                .size(12)
                                 .font(font_semibold())
                                 .wrapping(text::Wrapping::None)
                         )
@@ -261,7 +261,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                         .on_press(Message::SetSubUpdateInterval(6)),
                         button(
                             text("12 ч")
-                                .size(12.5)
+                                .size(12)
                                 .font(font_semibold())
                                 .wrapping(text::Wrapping::None)
                         )
@@ -270,7 +270,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                         .on_press(Message::SetSubUpdateInterval(12)),
                         button(
                             text("24 ч")
-                                .size(12.5)
+                                .size(12)
                                 .font(font_semibold())
                                 .wrapping(text::Wrapping::None)
                         )
@@ -279,7 +279,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                         .on_press(Message::SetSubUpdateInterval(24)),
                         button(
                             text("72 ч")
-                                .size(12.5)
+                                .size(12)
                                 .font(font_semibold())
                                 .wrapping(text::Wrapping::None)
                         )
@@ -330,7 +330,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
             row![
                 column![
                     text("Базы РФ (.srs)").size(14).color(TEXT_PRIMARY),
-                    text(geo_date_label).size(12.5).color(TEXT_SECONDARY),
+                    text(geo_date_label).size(12).color(TEXT_SECONDARY),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
@@ -343,7 +343,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                 column![
                     text("Резервная копия настроек").size(14).color(TEXT_PRIMARY),
                     text("Программы, домены, роли серверов и параметры")
-                        .size(12.5)
+                        .size(12)
                         .color(TEXT_SECONDARY),
                 ]
                 .spacing(2)
@@ -374,7 +374,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                 column![
                     text("Сброс настроек").size(14).color(TEXT_PRIMARY),
                     text("Вернуть параметры, списки программ и доменов к исходным")
-                        .size(12.5)
+                        .size(12)
                         .color(TEXT_SECONDARY),
                 ]
                 .spacing(2)
@@ -400,7 +400,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                     } else {
                         "Отключить автозапуск и открыть папку программы"
                     })
-                    .size(12.5)
+                    .size(12)
                     .color(TEXT_SECONDARY),
                 ]
                 .spacing(2)
@@ -434,7 +434,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
             .width(16)
             .height(16),
             text("Диагностика и логи")
-                .size(14.5)
+                .size(14)
                 .font(font_semibold())
                 .color(TEXT_PRIMARY),
             space::horizontal(),
@@ -443,7 +443,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
             } else {
                 "Открыть"
             })
-            .size(12.5)
+            .size(12)
             .color(TEXT_MUTED),
         ]
         .spacing(8)
@@ -492,7 +492,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                     .size(13)
                     .color(TEXT_SECONDARY),
                 text(format!("Папка данных: {}", ctx.snap.data_root))
-                    .size(12.5)
+                    .size(12)
                     .color(TEXT_MUTED),
                 text(format!(
                     "PID ядра: {pid_str} · Права админа: {} · Xray-мост: {} · Порты: {ports_str}",
@@ -507,7 +507,7 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                         "не требуется"
                     }
                 ))
-                .size(12.5)
+                .size(12)
                 .color(TEXT_SECONDARY),
                 row![
                     button(text("Открыть папку данных").size(13).font(font_semibold()))
@@ -529,24 +529,24 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                 ]
                 .spacing(6),
                 row![
-                    button(text("runner.log").size(12.5).font(font_semibold()))
+                    button(text("runner.log").size(12).font(font_semibold()))
                         .padding([5, 10])
                         .style(pill_button_style(ctx.log_kind == LogKind::Runner))
                         .on_press(Message::SelectLogKind(LogKind::Runner)),
-                    button(text("sing-box.log").size(12.5).font(font_semibold()))
+                    button(text("sing-box.log").size(12).font(font_semibold()))
                         .padding([5, 10])
                         .style(pill_button_style(ctx.log_kind == LogKind::SingBox))
                         .on_press(Message::SelectLogKind(LogKind::SingBox)),
-                    button(text("xray.log").size(12.5).font(font_semibold()))
+                    button(text("xray.log").size(12).font(font_semibold()))
                         .padding([5, 10])
                         .style(pill_button_style(ctx.log_kind == LogKind::Xray))
                         .on_press(Message::SelectLogKind(LogKind::Xray)),
-                    button(text("tray.log").size(12.5).font(font_semibold()))
+                    button(text("tray.log").size(12).font(font_semibold()))
                         .padding([5, 10])
                         .style(pill_button_style(ctx.log_kind == LogKind::Tray))
                         .on_press(Message::SelectLogKind(LogKind::Tray)),
                     space::horizontal(),
-                    button(text("Обновить логи").size(12.5).font(font_semibold()))
+                    button(text("Обновить логи").size(12).font(font_semibold()))
                         .padding([5, 11])
                         .style(secondary_button_style)
                         .on_press(Message::LoadDiagnosticsLogs),
@@ -622,45 +622,60 @@ pub fn view_settings<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
     };
 
     let about_card = container(
-        row![
-            svg(mascot_svg(MascotState::Normal)).width(38).height(26),
-            column![
-                text(format!("Ambi v{APP_VERSION} · {pkg_label}"))
-                    .size(14)
-                    .font(font_semibold())
-                    .color(TEXT_PRIMARY),
-                text(format!(
-                    "sing-box {} · Xray {} · TUN: {tun_mode_label}",
-                    ctx.snap.singbox_version, ctx.snap.xray_version
-                ))
-                .size(12)
-                .font(font_mono())
-                .color(TEXT_SECONDARY),
+        column![
+            row![
+                svg(mascot_svg(MascotState::Normal)).width(34).height(24),
+                column![
+                    text(format!("Ambi v{APP_VERSION} · {pkg_label}"))
+                        .size(14)
+                        .font(font_semibold())
+                        .color(TEXT_PRIMARY),
+                    text(format!(
+                        "sing-box {} · Xray {} · TUN: {tun_mode_label}",
+                        ctx.snap.singbox_version, ctx.snap.xray_version
+                    ))
+                    .size(12)
+                    .font(font_mono())
+                    .color(TEXT_SECONDARY),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
             ]
-            .spacing(3),
-            space::horizontal(),
-            update_btn,
-            button(
-                text("Лицензии")
-                    .size(13)
-                    .font(font_semibold())
-                    .wrapping(text::Wrapping::None)
-            )
-            .padding([7, 12])
-            .style(secondary_button_style)
-            .on_press(Message::OpenThirdPartyNotices),
-            button(
-                text("Выйти из Ambi")
-                    .size(13)
-                    .font(font_semibold())
-                    .wrapping(text::Wrapping::None)
-            )
-            .padding([7, 12])
-            .style(secondary_button_style)
-            .on_press(Message::ForceExit),
+            .spacing(12)
+            .align_y(Alignment::Center),
+            rule::horizontal(1).style(subtle_rule_style),
+            row![
+                update_btn,
+                space::horizontal(),
+                button(
+                    container(
+                        text("Лицензии")
+                            .size(13)
+                            .font(font_semibold())
+                            .wrapping(text::Wrapping::None)
+                    )
+                    .center_x(Length::Shrink)
+                )
+                .padding([7, 14])
+                .style(secondary_button_style)
+                .on_press(Message::OpenThirdPartyNotices),
+                button(
+                    container(
+                        text("Выйти из Ambi")
+                            .size(13)
+                            .font(font_semibold())
+                            .wrapping(text::Wrapping::None)
+                    )
+                    .center_x(Length::Shrink)
+                )
+                .padding([7, 14])
+                .style(secondary_button_style)
+                .on_press(Message::ForceExit),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+        .spacing(12),
     )
     .width(Length::Fill)
     .padding(14)

@@ -237,6 +237,11 @@ pub enum Message {
     KeyPressed(iced::keyboard::Key, iced::keyboard::Modifiers),
 
     MonitorTick,
+    LightTickFinished {
+        still_connected: bool,
+        eu_now: Option<String>,
+        ai_now: Option<String>,
+    },
     SnapshotLoaded(Box<AppSnapshot>),
     ActionFinished(Result<(), String>),
     IconsLoaded(HashMap<String, Option<Vec<u8>>>),

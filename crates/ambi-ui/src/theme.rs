@@ -4,38 +4,39 @@ use iced::theme::Palette;
 use iced::widget::{button, container, pick_list, progress_bar, rule, scrollable, text_input, toggler};
 use iced::{color, Background, Border, Color, Font, Shadow, Theme};
 
-pub const BG_APP: Color = color!(0x121214);
-pub const BG_SIDEBAR: Color = color!(0x161619);
-pub const BG_SURFACE: Color = color!(0x19191d);
-pub const BG_SURFACE_MUTED: Color = color!(0x141417);
-pub const BG_SURFACE_ELEVATED: Color = color!(0x202026);
+pub const BG_APP: Color = color!(0x0d0d0f);
+pub const BG_SIDEBAR: Color = color!(0x111114);
+pub const BG_SURFACE: Color = color!(0x151519);
+pub const BG_SURFACE_MUTED: Color = color!(0x121215);
+pub const BG_SURFACE_ELEVATED: Color = color!(0x1d1d22);
 pub const BG_HOVER: Color = color!(0x24242b);
-pub const BORDER_SUBTLE: Color = color!(0x222229);
-pub const BORDER_STRONG: Color = color!(0x2b2b34);
-pub const BORDER_ACCENT: Color = color!(0x355a7e);
+pub const BORDER_SUBTLE: Color = color!(0x1f1f26);
+pub const BORDER_STRONG: Color = color!(0x2d2d37);
+pub const BORDER_ACCENT: Color = color!(0x386694);
 
-pub const TEXT_PRIMARY: Color = color!(0xe6e8ec);
-pub const TEXT_SECONDARY: Color = color!(0xa8adb8);
-pub const TEXT_MUTED: Color = color!(0x8e94a1);
+pub const TEXT_PRIMARY: Color = color!(0xf2f4f8);
+pub const TEXT_SECONDARY: Color = color!(0xa1a7b3);
+pub const TEXT_MUTED: Color = color!(0x6e7482);
 
-pub const ACCENT_PRIMARY: Color = color!(0x376894);
-pub const ACCENT_PRIMARY_HOVER: Color = color!(0x4278a8);
-pub const ACCENT_CONNECT: Color = color!(0x2c7a56);
-pub const ACCENT_CONNECT_HOVER: Color = color!(0x348a62);
-pub const ACCENT_SWITCH_ON: Color = color!(0x347c5b);
+pub const ACCENT_PRIMARY: Color = color!(0x3b6fa8);
+pub const ACCENT_PRIMARY_HOVER: Color = color!(0x477fbc);
+pub const ACCENT_CONNECT: Color = color!(0x238056);
+pub const ACCENT_CONNECT_HOVER: Color = color!(0x299162);
+pub const ACCENT_SWITCH_ON: Color = color!(0x2a855c);
 
-pub const OK_TEXT: Color = color!(0xa7d7bc);
-pub const OK_BG: Color = Color::from_rgba(0.29, 0.87, 0.50, 0.10);
-pub const AMBER_TEXT: Color = color!(0xd6a442);
-pub const AMBER_BG: Color = Color::from_rgba(0.84, 0.64, 0.26, 0.12);
-pub const DANGER: Color = color!(0x9c3838);
-pub const DANGER_HOVER: Color = color!(0xaf4242);
-pub const DANGER_TEXT: Color = color!(0xeba4a4);
-pub const DANGER_BG: Color = Color::from_rgba(0.61, 0.22, 0.22, 0.18);
+pub const OK_TEXT: Color = color!(0x9dd4b5);
+pub const OK_BG: Color = Color::from_rgba(0.24, 0.80, 0.48, 0.10);
+pub const AMBER_TEXT: Color = color!(0xd9a848);
+pub const AMBER_BG: Color = Color::from_rgba(0.85, 0.66, 0.28, 0.12);
+pub const DANGER: Color = color!(0x9e3b3b);
+pub const DANGER_HOVER: Color = color!(0xb24646);
+pub const DANGER_TEXT: Color = color!(0xeea8a8);
+pub const DANGER_BG: Color = Color::from_rgba(0.62, 0.23, 0.23, 0.16);
 
+#[allow(dead_code)]
 pub fn font_regular() -> Font {
     Font {
-        family: Family::Name("Open Sans"),
+        family: Family::Name("Inter"),
         weight: Weight::Normal,
         ..Font::DEFAULT
     }
@@ -43,7 +44,7 @@ pub fn font_regular() -> Font {
 
 pub fn font_medium() -> Font {
     Font {
-        family: Family::Name("Open Sans"),
+        family: Family::Name("Inter"),
         weight: Weight::Medium,
         ..Font::DEFAULT
     }
@@ -51,7 +52,7 @@ pub fn font_medium() -> Font {
 
 pub fn font_semibold() -> Font {
     Font {
-        family: Family::Name("Open Sans"),
+        family: Family::Name("Inter"),
         weight: Weight::Semibold,
         ..Font::DEFAULT
     }
@@ -59,7 +60,7 @@ pub fn font_semibold() -> Font {
 
 pub fn font_bold() -> Font {
     Font {
-        family: Family::Name("Open Sans"),
+        family: Family::Name("Inter"),
         weight: Weight::Bold,
         ..Font::DEFAULT
     }
@@ -118,7 +119,7 @@ pub fn card_style(_: &Theme) -> container::Style {
         border: Border {
             color: BORDER_SUBTLE,
             width: 1.0,
-            radius: Radius::new(10.0),
+            radius: Radius::new(8.0),
         },
         text_color: Some(TEXT_PRIMARY),
         ..Default::default()
@@ -131,21 +132,9 @@ pub fn muted_card_style(_: &Theme) -> container::Style {
         border: Border {
             color: BORDER_SUBTLE,
             width: 1.0,
-            radius: Radius::new(10.0),
+            radius: Radius::new(8.0),
         },
         text_color: Some(TEXT_PRIMARY),
-        ..Default::default()
-    }
-}
-
-pub fn icon_circle_style(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(BG_SURFACE_ELEVATED)),
-        border: Border {
-            color: BORDER_SUBTLE,
-            width: 1.0,
-            radius: Radius::new(18.0),
-        },
         ..Default::default()
     }
 }
@@ -249,13 +238,9 @@ pub fn nav_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> butt
             background: bg,
             text_color: if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
             border: Border {
-                color: if active {
-                    BORDER_SUBTLE
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: 1.0,
-                radius: Radius::new(8.0),
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::new(7.0),
             },
             shadow: Shadow::default(),
             snap: true,
@@ -284,7 +269,7 @@ pub fn card_button_style(selected: bool) -> impl Fn(&Theme, button::Status) -> b
                     BORDER_SUBTLE
                 },
                 width: 1.0,
-                radius: Radius::new(10.0),
+                radius: Radius::new(8.0),
             },
             shadow: Shadow::default(),
             snap: true,
@@ -362,9 +347,9 @@ pub fn secondary_button_style(_: &Theme, status: button::Status) -> button::Styl
             TEXT_PRIMARY
         },
         border: Border {
-            color: BORDER_STRONG,
+            color: BORDER_SUBTLE,
             width: 1.0,
-            radius: Radius::new(8.0),
+            radius: Radius::new(7.0),
         },
         shadow: Shadow::default(),
         snap: true,
@@ -467,12 +452,8 @@ pub fn segmented_item_style(active: bool) -> impl Fn(&Theme, button::Status) -> 
             background: bg,
             text_color: if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
             border: Border {
-                color: if active {
-                    BORDER_SUBTLE
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: if active { 1.0 } else { 0.0 },
+                color: Color::TRANSPARENT,
+                width: 0.0,
                 radius: Radius::new(6.0),
             },
             shadow: Shadow::default(),
@@ -487,7 +468,7 @@ pub fn segmented_bg_style(_: &Theme) -> container::Style {
         border: Border {
             color: BORDER_SUBTLE,
             width: 1.0,
-            radius: Radius::new(9.0),
+            radius: Radius::new(8.0),
         },
         ..Default::default()
     }

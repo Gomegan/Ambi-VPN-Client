@@ -1,13 +1,13 @@
-use crate::flags::flag_svg;
+﻿use crate::flags::flag_svg;
 use crate::icons::{app_default_svg, globe_route_svg};
 use crate::state::{
     Message, Modal, NodeRoleFormState, PickerTarget, RunningProcessesState, SubPriorityChoice,
     SubSourceType, SubscriptionFormState, UaProfileChoice,
 };
 use crate::theme::{
-    accent_button_style, banner_error_style, card_button_style, compact_scrollbar,
-    danger_button_style, font_bold, font_mono_semibold, font_semibold, ghost_button_style,
-    icon_circle_style, input_style, modal_box_style, modal_scrim_style, pick_list_style,
+    accent_button_style, badge_neutral_style, banner_error_style, card_button_style,
+    compact_scrollbar, danger_button_style, font_bold, font_mono_semibold, font_semibold,
+    ghost_button_style, input_style, modal_box_style, modal_scrim_style, pick_list_style,
     pill_button_style, scrollable_style, secondary_button_style, toggler_style, OK_TEXT,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
@@ -29,7 +29,7 @@ fn modal_shell<'a>(
         column![
             row![
                 text(title)
-                    .size(17.5)
+                    .size(18)
                     .font(font_bold())
                     .color(TEXT_PRIMARY)
                     .width(Length::Fill),
@@ -97,7 +97,7 @@ fn view_picker_modal<'a>(
     let search_input = text_input("Поиск по названию или стране…", search)
         .on_input(Message::PickerSearchChanged)
         .padding([8, 12])
-        .size(13.5)
+        .size(13)
         .style(input_style);
 
     let auto_msg = if is_ai {
@@ -108,15 +108,12 @@ fn view_picker_modal<'a>(
     let auto_lead: Element<'a, Message, Theme> = if is_ai {
         container(
             text("AI")
-                .size(10.5)
+                .size(11)
                 .font(font_bold())
-                .color(color!(0xe6e8ec)),
+                .color(TEXT_PRIMARY),
         )
-        .width(22)
-        .height(22)
-        .center_x(22)
-        .center_y(22)
-        .style(icon_circle_style)
+        .padding([3, 6])
+        .style(badge_neutral_style)
         .into()
     } else {
         svg(globe_route_svg()).width(18).height(18).into()
@@ -139,7 +136,7 @@ fn view_picker_modal<'a>(
                     .font(font_semibold())
                     .color(TEXT_PRIMARY),
                 text(auto_subtitle)
-                    .size(12.5)
+                    .size(12)
                     .color(TEXT_SECONDARY),
             ]
             .spacing(2)
@@ -327,7 +324,7 @@ fn view_subscription_modal<'a>(form: &'a SubscriptionFormState) -> Element<'a, M
             text_input("Из подписки", &form.name)
                 .on_input(Message::SubFormNameChanged)
                 .padding([8, 11])
-                .size(13.5)
+                .size(13)
                 .style(input_style),
         )
         .push(text(url_label).size(13).color(TEXT_SECONDARY))
@@ -343,7 +340,7 @@ fn view_subscription_modal<'a>(form: &'a SubscriptionFormState) -> Element<'a, M
                 )
                 .on_input(Message::SubFormUrlChanged)
                 .padding([8, 11])
-                .size(13.5)
+                .size(13)
                 .width(Length::Fill)
                 .style(input_style),
                 button(text("Вставить").size(13).font(font_semibold()))
@@ -404,7 +401,7 @@ fn view_subscription_modal<'a>(form: &'a SubscriptionFormState) -> Element<'a, M
             text_input("Свой User-Agent", &form.custom_ua)
                 .on_input(Message::SubFormCustomUaChanged)
                 .padding([8, 11])
-                .size(13.5)
+                .size(13)
                 .style(input_style),
         );
     }
@@ -425,7 +422,7 @@ fn view_subscription_modal<'a>(form: &'a SubscriptionFormState) -> Element<'a, M
     } else {
         "Добавить"
     };
-    let mut save_btn = button(text(save_label).size(13.5).font(font_semibold()))
+    let mut save_btn = button(text(save_label).size(13).font(font_semibold()))
         .padding([8, 16])
         .style(accent_button_style);
     if !form.saving {
@@ -435,7 +432,7 @@ fn view_subscription_modal<'a>(form: &'a SubscriptionFormState) -> Element<'a, M
     body = body.push(
         row![
             space::horizontal(),
-            button(text("Отмена").size(13.5))
+            button(text("Отмена").size(13))
                 .padding([8, 14])
                 .style(secondary_button_style)
                 .on_press(Message::CloseModal),
@@ -455,7 +452,7 @@ fn view_running_processes_modal<'a>(
         text_input("Фильтр по названию или .exe…", &state.search)
             .on_input(Message::RunningProcSearchChanged)
             .padding([8, 11])
-            .size(13.5)
+            .size(13)
             .width(Length::Fill)
             .style(input_style),
         toggler(state.show_system)
@@ -469,7 +466,7 @@ fn view_running_processes_modal<'a>(
     .align_y(Alignment::Center);
 
     let list_el: Element<'a, Message, Theme> = if state.loading {
-        container(text("Загрузка процессов…").size(13.5).color(TEXT_SECONDARY))
+        container(text("Загрузка процессов…").size(13).color(TEXT_SECONDARY))
             .padding(16)
             .into()
     } else if let Some(ref err) = state.error {
@@ -522,7 +519,7 @@ fn view_running_processes_modal<'a>(
                             icon_el,
                             column![
                                 text(&p.display_name)
-                                    .size(13.5)
+                                    .size(13)
                                     .font(font_semibold())
                                     .color(TEXT_PRIMARY),
                                 text(sub_label).size(12).color(TEXT_MUTED),
@@ -530,7 +527,7 @@ fn view_running_processes_modal<'a>(
                             .spacing(1)
                             .width(Length::Fill),
                             text("Добавить")
-                                .size(12.5)
+                                .size(12)
                                 .font(font_semibold())
                                 .color(crate::theme::OK_TEXT),
                         ]
@@ -585,7 +582,7 @@ fn view_node_role_modal<'a>(form: &'a NodeRoleFormState) -> Element<'a, Message,
         col = col.push(
             button(
                 row![
-                    text(label).size(13.5).color(TEXT_PRIMARY).width(Length::Fill),
+                    text(label).size(13).color(TEXT_PRIMARY).width(Length::Fill),
                     if active {
                         badge("Активно".to_string(), BadgeTone::Ok)
                     } else {
@@ -613,11 +610,11 @@ fn view_confirm_delete_sub_modal<'a>(id: &'a str, name: &'a str) -> Element<'a, 
         .color(TEXT_PRIMARY),
         row![
             space::horizontal(),
-            button(text("Отмена").size(13.5).font(font_semibold()))
+            button(text("Отмена").size(13).font(font_semibold()))
                 .padding([8, 14])
                 .style(secondary_button_style)
                 .on_press(Message::CloseModal),
-            button(text("Удалить").size(13.5).font(font_semibold()))
+            button(text("Удалить").size(13).font(font_semibold()))
                 .padding([8, 16])
                 .style(danger_button_style)
                 .on_press(Message::DeleteSubscription(id.to_string())),
@@ -632,7 +629,7 @@ fn view_confirm_delete_sub_modal<'a>(id: &'a str, name: &'a str) -> Element<'a, 
 fn view_export_backup_modal<'a>(include_subscriptions: bool) -> Element<'a, Message, Theme> {
     let body = column![
         text("В файл попадут настройки, списки программ, домены и роли серверов.")
-            .size(13.5)
+            .size(13)
             .color(TEXT_SECONDARY),
         row![
             column![
@@ -641,7 +638,7 @@ fn view_export_backup_modal<'a>(include_subscriptions: bool) -> Element<'a, Mess
                     .font(font_semibold())
                     .color(TEXT_PRIMARY),
                 text("По умолчанию отключено для безопасности приватных ключей")
-                    .size(12.5)
+                    .size(12)
                     .color(TEXT_MUTED),
             ]
             .spacing(2)
@@ -655,11 +652,11 @@ fn view_export_backup_modal<'a>(include_subscriptions: bool) -> Element<'a, Mess
         .align_y(Alignment::Center),
         row![
             space::horizontal(),
-            button(text("Отмена").size(13.5).font(font_semibold()))
+            button(text("Отмена").size(13).font(font_semibold()))
                 .padding([8, 14])
                 .style(secondary_button_style)
                 .on_press(Message::CloseModal),
-            button(text("Сохранить файл…").size(13.5).font(font_semibold()))
+            button(text("Сохранить файл…").size(13).font(font_semibold()))
                 .padding([8, 16])
                 .style(accent_button_style)
                 .on_press(Message::ConfirmExportBackup),
@@ -685,7 +682,7 @@ fn view_confirm_import_backup_modal<'a>(
     };
     let body = column![
         text(format!("Файл: {file_name}"))
-            .size(13.5)
+            .size(13)
             .font(font_semibold())
             .color(TEXT_PRIMARY),
         text(format!(
@@ -694,14 +691,14 @@ fn view_confirm_import_backup_modal<'a>(
         ))
         .size(13)
         .color(TEXT_SECONDARY),
-        text(subs_note).size(12.5).color(TEXT_MUTED),
+        text(subs_note).size(12).color(TEXT_MUTED),
         row![
             space::horizontal(),
-            button(text("Отмена").size(13.5).font(font_semibold()))
+            button(text("Отмена").size(13).font(font_semibold()))
                 .padding([8, 14])
                 .style(secondary_button_style)
                 .on_press(Message::CloseModal),
-            button(text("Импортировать").size(13.5).font(font_semibold()))
+            button(text("Импортировать").size(13).font(font_semibold()))
                 .padding([8, 16])
                 .style(accent_button_style)
                 .on_press(Message::ConfirmImportBackup),
@@ -718,7 +715,7 @@ fn view_confirm_reset_settings_modal<'a>(
 ) -> Element<'a, Message, Theme> {
     let body = column![
         text("Все настройки, списки программ и пользовательские домены вернутся к исходным.")
-            .size(13.5)
+            .size(13)
             .color(TEXT_SECONDARY),
         row![
             column![
@@ -727,7 +724,7 @@ fn view_confirm_reset_settings_modal<'a>(
                     .font(font_semibold())
                     .color(TEXT_PRIMARY),
                 text("По умолчанию ваши подписки сохранятся")
-                    .size(12.5)
+                    .size(12)
                     .color(TEXT_MUTED),
             ]
             .spacing(2)
@@ -741,11 +738,11 @@ fn view_confirm_reset_settings_modal<'a>(
         .align_y(Alignment::Center),
         row![
             space::horizontal(),
-            button(text("Отмена").size(13.5).font(font_semibold()))
+            button(text("Отмена").size(13).font(font_semibold()))
                 .padding([8, 14])
                 .style(secondary_button_style)
                 .on_press(Message::CloseModal),
-            button(text("Сбросить").size(13.5).font(font_semibold()))
+            button(text("Сбросить").size(13).font(font_semibold()))
                 .padding([8, 16])
                 .style(danger_button_style)
                 .on_press(Message::ConfirmResetSettings),
@@ -764,14 +761,14 @@ fn view_confirm_uninstall_modal<'a>(has_uninstaller: bool) -> Element<'a, Messag
         "VPN и автозапуск будут отключены, после чего откроется папка портативной версии — её можно просто удалить."
     };
     let body = column![
-        text(desc).size(13.5).color(TEXT_SECONDARY),
+        text(desc).size(13).color(TEXT_SECONDARY),
         row![
             space::horizontal(),
-            button(text("Отмена").size(13.5).font(font_semibold()))
+            button(text("Отмена").size(13).font(font_semibold()))
                 .padding([8, 14])
                 .style(secondary_button_style)
                 .on_press(Message::CloseModal),
-            button(text("Удалить Ambi").size(13.5).font(font_semibold()))
+            button(text("Удалить Ambi").size(13).font(font_semibold()))
                 .padding([8, 16])
                 .style(danger_button_style)
                 .on_press(Message::ConfirmUninstall),
@@ -796,7 +793,7 @@ fn view_tun_conflict_warning_modal<'a>(
                 row![
                     badge(item.kind.label_ru().to_string(), BadgeTone::Warn),
                     text(&item.title)
-                        .size(13.5)
+                        .size(13)
                         .font(font_semibold())
                         .color(TEXT_PRIMARY),
                 ]
@@ -819,7 +816,7 @@ fn view_tun_conflict_warning_modal<'a>(
 
     let mut body = column![
         text("Перед запуском TUN найдены активные службы или программы, которые могут перехватывать трафик и мешать подключению:")
-            .size(13.5)
+            .size(13)
             .color(TEXT_SECONDARY),
         container(list_scroll).max_height(240.0),
     ]
@@ -829,7 +826,7 @@ fn view_tun_conflict_warning_modal<'a>(
         body = body.push(
             container(
                 text(err)
-                    .size(12.5)
+                    .size(12)
                     .color(crate::theme::DANGER_TEXT),
             )
             .width(Length::Fill)
@@ -838,14 +835,14 @@ fn view_tun_conflict_warning_modal<'a>(
         );
     }
 
-    let mut cancel_btn = button(text("Отмена").size(13.5).font(font_semibold()))
+    let mut cancel_btn = button(text("Отмена").size(13).font(font_semibold()))
         .padding([8, 14])
         .style(secondary_button_style);
     if !resolving {
         cancel_btn = cancel_btn.on_press(Message::CloseModal);
     }
 
-    let mut ignore_btn = button(text("Подключить всё равно").size(13.5).font(font_semibold()))
+    let mut ignore_btn = button(text("Подключить всё равно").size(13).font(font_semibold()))
         .padding([8, 14])
         .style(secondary_button_style);
     if !resolving {
@@ -860,7 +857,7 @@ fn view_tun_conflict_warning_modal<'a>(
         } else {
             "Отключить и подключить"
         };
-        let mut resolve_btn = button(text(resolve_label).size(13.5).font(font_semibold()))
+        let mut resolve_btn = button(text(resolve_label).size(13).font(font_semibold()))
             .padding([8, 16])
             .style(accent_button_style);
         if !resolving {

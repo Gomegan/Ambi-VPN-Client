@@ -1,4 +1,4 @@
-use crate::icons::{app_default_svg, folder_svg};
+﻿use crate::icons::{app_default_svg, folder_svg};
 use crate::state::{AppsSubTab, DomainCategory, Message};
 use crate::theme::{
     accent_button_style, banner_warn_style, card_style, font_bold, font_semibold,
@@ -38,7 +38,7 @@ fn view_apps_list<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
             button(
                 container(
                     text(format!("Только выбранные ({})", ctx.snap.variant_a_count))
-                        .size(13.5)
+                        .size(13)
                         .font(font_semibold())
                 )
                 .center_x(Length::Fill)
@@ -53,7 +53,7 @@ fn view_apps_list<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                         "Все, кроме исключений ({})",
                         ctx.snap.variant_b_count
                     ))
-                    .size(13.5)
+                    .size(13)
                     .font(font_semibold())
                 )
                 .center_x(Length::Fill)
@@ -87,20 +87,20 @@ fn view_apps_list<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
         .spacing(8)
         .align_y(Alignment::Center),
         row![
-            text("Наборы:").size(12.5).color(TEXT_MUTED),
-            button(text("+ Браузеры").size(12.5))
+            text("Наборы:").size(12).color(TEXT_MUTED),
+            button(text("+ Браузеры").size(12))
                 .padding([5, 10])
                 .style(secondary_button_style)
                 .on_press(Message::ApplyAppPreset(AppPresetId::Browsers)),
-            button(text("+ Мессенджеры").size(12.5))
+            button(text("+ Мессенджеры").size(12))
                 .padding([5, 10])
                 .style(secondary_button_style)
                 .on_press(Message::ApplyAppPreset(AppPresetId::Messengers)),
-            button(text("+ Терминалы").size(12.5))
+            button(text("+ Терминалы").size(12))
                 .padding([5, 10])
                 .style(secondary_button_style)
                 .on_press(Message::ApplyAppPreset(AppPresetId::Terminals)),
-            button(text("+ Игры").size(12.5))
+            button(text("+ Игры").size(12))
                 .padding([5, 10])
                 .style(secondary_button_style)
                 .on_press(Message::ApplyAppPreset(AppPresetId::Games)),
@@ -119,7 +119,7 @@ fn view_apps_list<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
     let rows_col = if list.is_empty() {
         column![container(
             text("Список пуст. Добавьте программы или выберите набор выше.")
-                .size(13.5)
+                .size(13)
                 .color(TEXT_SECONDARY)
         )
         .padding(16)
@@ -153,7 +153,7 @@ fn view_apps_list<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
                                 .size(14)
                                 .font(font_semibold())
                                 .color(TEXT_PRIMARY),
-                            text(sub_kind).size(12.5).color(TEXT_MUTED),
+                            text(sub_kind).size(12).color(TEXT_MUTED),
                         ]
                         .spacing(1)
                         .width(Length::Fill),
@@ -245,10 +245,10 @@ fn view_sites<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
         .on_input(Message::DomainInputChanged)
         .on_submit(Message::AddDomainRule)
         .padding([8, 12])
-        .size(13.5)
+        .size(13)
         .width(Length::Fill)
         .style(input_style),
-        button(text("Добавить").size(13.5).font(font_semibold()))
+        button(text("Добавить").size(13).font(font_semibold()))
             .padding([8, 16])
             .style(accent_button_style)
             .on_press(Message::AddDomainRule),
@@ -266,7 +266,7 @@ fn view_sites<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
     let list_col = if list.is_empty() {
         column![container(
             text("Доменов нет")
-                .size(13.5)
+                .size(13)
                 .color(TEXT_SECONDARY)
         )
         .padding(16)
@@ -281,8 +281,8 @@ fn view_sites<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
             inner = inner.push(
                 container(
                     row![
-                        text(d).size(13.5).color(TEXT_PRIMARY).width(Length::Fill),
-                        button(text("Удалить").size(12.5).color(DANGER_TEXT))
+                        text(d).size(13).color(TEXT_PRIMARY).width(Length::Fill),
+                        button(text("Удалить").size(12).color(DANGER_TEXT))
                             .padding([4, 10])
                             .style(ghost_button_style)
                             .on_press(Message::RemoveDomainRule(d.clone())),

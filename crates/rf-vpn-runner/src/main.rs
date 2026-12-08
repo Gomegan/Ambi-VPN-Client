@@ -82,6 +82,11 @@ enum Commands {
     Status,
     /// Запуск в режиме системной службы Windows (AmbiService)
     Service,
+    /// Устранить конфликтующие службы/процессы с повышением прав перед запуском TUN
+    ResolveConflicts {
+        #[arg(long)]
+        plan_file: PathBuf,
+    },
     /// Запустить аварийный сброс сети reset-network.ps1 (с запросом UAC)
     Reset,
 }
@@ -216,6 +221,30 @@ fn main() {
             Ok(())
         }
         Commands::Service => Ok(()),
+        Commands::ResolveConflicts { plan_file } => {
+            detach_console();
+            if let Ok(raw_plan) = std::fs::read_to_string(&plan_file) {
+                let _ = std::fs::remove_file(&plan_file);
+                if let Ok(plan) =
+                    serde_json::from_str::<rf_vpn_core::conflicts::ConflictResolvePlan>(
+                        raw_plan.trim_start_matches('\u{feff}'),
+                    )
+                {
+                    let res = rf_vpn_core::conflicts::resolve_conflicts_system(
+                        &plan,
+                        &paths.bin_root,
+                    );
+                    rf_vpn_core::runner::append_runner_log(
+                        &paths,
+                        &format!(
+                            "[INFO] Устранение конфликтов перед TUN: службы={:?}, процессы={:?}, warnings={:?}",
+                            res.stopped_services, res.stopped_processes, res.warnings
+                        ),
+                    );
+                }
+            }
+            Ok(())
+        }
         Commands::Reset => {
             let bin_script = paths.bin_root.join("reset-network.ps1");
             let script = if bin_script.is_file() {

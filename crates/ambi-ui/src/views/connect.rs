@@ -2,14 +2,14 @@ use crate::flags::flag_svg;
 use crate::icons::{chevron_right_svg, globe_route_svg, mascot_svg, MascotState};
 use crate::state::{Message, PickerTarget};
 use crate::theme::{
-    banner_error_style, banner_warn_style, card_button_style, card_style, danger_button_style,
-    font_bold, font_mono_semibold, font_semibold, icon_circle_style, page_scrollbar,
+    badge_neutral_style, banner_error_style, banner_warn_style, card_button_style, card_style,
+    danger_button_style, font_bold, font_mono_semibold, font_semibold, page_scrollbar,
     primary_connect_button_style, secondary_button_style, segmented_bg_style, segmented_item_style,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::views::{badge, gemini_badge_label, is_gemini_ok, node_scan, BadgeTone, UiViewCtx};
 use iced::widget::{button, column, container, row, scrollable, space, svg, text};
-use iced::{color, Alignment, Element, Length, Theme};
+use iced::{Alignment, Element, Length, Theme};
 use rf_vpn_core::models::{AppMode, NodePublicView, NodeRole, RoutePolicy, TrafficScenario};
 
 enum RouteMeta {
@@ -40,25 +40,6 @@ fn ping_meta(snap: &crate::controller::AppSnapshot, node: &NodePublicView, is_ai
     }
 }
 
-fn lead_icon<'a>(is_ai: bool) -> Element<'a, Message, Theme> {
-    let inner: Element<'a, Message, Theme> = if is_ai {
-        text("AI")
-            .size(13.5)
-            .font(font_bold())
-            .color(color!(0xe6e8ec))
-            .into()
-    } else {
-        svg(globe_route_svg()).width(18).height(18).into()
-    };
-    container(inner)
-        .width(34)
-        .height(34)
-        .center_x(34)
-        .center_y(34)
-        .style(icon_circle_style)
-        .into()
-}
-
 fn build_route_card<'a>(
     title: &'a str,
     selected_name: String,
@@ -67,28 +48,24 @@ fn build_route_card<'a>(
     meta: Option<RouteMeta>,
     target: PickerTarget,
 ) -> Element<'a, Message, Theme> {
-    let lead = lead_icon(is_ai);
     let flag_widget: Element<'a, Message, Theme> = if let Some(ref cc) = country_code {
-        svg(flag_svg(cc, is_ai)).width(18).height(18).into()
+        svg(flag_svg(cc, is_ai)).width(20).height(20).into()
     } else if is_ai {
         container(
             text("AI")
-                .size(9.5)
+                .size(11)
                 .font(font_bold())
-                .color(color!(0xe6e8ec)),
+                .color(TEXT_PRIMARY),
         )
-        .width(18)
-        .height(18)
-        .center_x(18)
-        .center_y(18)
-        .style(icon_circle_style)
+        .padding([3, 6])
+        .style(badge_neutral_style)
         .into()
     } else {
-        svg(globe_route_svg()).width(16).height(16).into()
+        svg(globe_route_svg()).width(18).height(18).into()
     };
 
     let mut content_col = column![
-        text(title).size(12.5).color(TEXT_SECONDARY),
+        text(title).size(12).color(TEXT_SECONDARY),
         row![
             flag_widget,
             text(selected_name)
@@ -96,10 +73,10 @@ fn build_route_card<'a>(
                 .font(font_semibold())
                 .color(TEXT_PRIMARY),
         ]
-        .spacing(7)
+        .spacing(8)
         .align_y(Alignment::Center),
     ]
-    .spacing(4)
+    .spacing(5)
     .width(Length::Fill);
 
     if let Some(m) = meta {
@@ -121,13 +98,13 @@ fn build_route_card<'a>(
         }
     }
 
-    let inner = row![lead, content_col, svg(chevron_right_svg()).width(16).height(16)]
-        .spacing(12)
+    let inner = row![content_col, svg(chevron_right_svg()).width(16).height(16)]
+        .spacing(10)
         .align_y(Alignment::Center);
 
     button(inner)
         .width(Length::FillPortion(1))
-        .padding([13, 14])
+        .padding([13, 15])
         .style(card_button_style(false))
         .on_press(Message::OpenPicker(target))
         .into()
@@ -182,13 +159,13 @@ pub fn view_connect<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
     let scen = ctx.snap.active_scenario;
     let scen_switch = container(
         row![
-            button(container(text("Обычный").size(13.5).font(font_semibold())).center_x(Length::Fill))
+            button(container(text("Обычный").size(13).font(font_semibold())).center_x(Length::Fill))
                 .width(Length::FillPortion(1))
                 .padding([7, 12])
                 .style(segmented_item_style(scen == TrafficScenario::Normal))
                 .on_press(Message::SetScenario(TrafficScenario::Normal)),
             button(
-                container(text("Обход блокировок").size(13.5).font(font_semibold()))
+                container(text("Обход блокировок").size(13).font(font_semibold()))
                     .center_x(Length::Fill)
             )
             .width(Length::FillPortion(1))
@@ -206,7 +183,7 @@ pub fn view_connect<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
         column![
             mascot,
             text(&ctx.snap.status_text)
-                .size(21)
+                .size(22)
                 .font(font_bold())
                 .color(TEXT_PRIMARY),
             text(mode_label).size(13).color(TEXT_SECONDARY),
@@ -218,8 +195,7 @@ pub fn view_connect<'a>(ctx: &UiViewCtx<'a>) -> Element<'a, Message, Theme> {
         .width(Length::Fill),
     )
     .width(Length::Fill)
-    .padding([24, 20])
-    .style(card_style);
+    .padding([24, 12]);
 
     // Resolve Main node summary
     let main_sel_tag = if scen == TrafficScenario::Bypass {

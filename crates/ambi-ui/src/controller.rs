@@ -499,16 +499,43 @@ pub async fn resolve_conflicts_and_connect_vpn(
         !plan.services.is_empty() || !plan.processes.is_empty() || plan.stop_foreign_vpn_cores;
 
     if has_system_targets {
-        let bin_root = shared.paths.bin_root.clone();
-        let runtime_dir = shared.paths.runtime_dir.clone();
+        let paths_c = shared.paths.clone();
         let plan_c = plan.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, Option<std::path::PathBuf>), String> {
             match try_service_resolve_conflicts(&plan_c) {
                 ServiceResolveOutcome::Resolved(res) => Ok((res.warnings, None)),
-                ServiceResolveOutcome::Unavailable | ServiceResolveOutcome::Unsupported => {
-                    let local = resolve_conflicts_system(&plan_c, &bin_root);
+                ServiceResolveOutcome::Unsupported => {
+                    let local = resolve_conflicts_system(&plan_c, &paths_c.bin_root);
                     if local.needs_elevation && !is_elevated() {
-                        let plan_path = runtime_dir.join("resolve-conflicts.json");
+                        let plan_path = paths_c.runtime_dir.join("resolve-conflicts.json");
+                        if let Ok(bytes) = serde_json::to_vec(&plan_c) {
+                            if fs::write(&plan_path, bytes).is_ok() {
+                                if let Ok(runner_exe) = rf_vpn_core::runner::resolve_runner_exe(&paths_c) {
+                                    let args = format!(
+                                        "--data-dir \"{}\" resolve-conflicts --plan-file \"{}\"",
+                                        paths_c.root.display(),
+                                        plan_path.display()
+                                    );
+                                    rf_vpn_core::win_net::launch_elevated(
+                                        &runner_exe,
+                                        &args,
+                                        &paths_c.root,
+                                    )?;
+                                    let deadline = Instant::now() + Duration::from_secs(8);
+                                    while plan_path.exists() && Instant::now() < deadline {
+                                        std::thread::sleep(Duration::from_millis(120));
+                                    }
+                                    return Ok((Vec::new(), None));
+                                }
+                            }
+                        }
+                    }
+                    Ok((local.warnings, None))
+                }
+                ServiceResolveOutcome::Unavailable => {
+                    let local = resolve_conflicts_system(&plan_c, &paths_c.bin_root);
+                    if local.needs_elevation && !is_elevated() {
+                        let plan_path = paths_c.runtime_dir.join("resolve-conflicts.json");
                         if let Ok(bytes) = serde_json::to_vec(&plan_c) {
                             if fs::write(&plan_path, bytes).is_ok() {
                                 return Ok((Vec::new(), Some(plan_path)));

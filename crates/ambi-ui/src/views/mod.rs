@@ -78,7 +78,7 @@ pub fn badge<'a>(label: String, tone: BadgeTone) -> Element<'a, Message, Theme> 
     };
     container(
         text(label)
-            .size(11.5)
+            .size(11)
             .font(font_semibold())
             .wrapping(text::Wrapping::None),
     )

@@ -557,10 +557,15 @@ pub fn read_active_control(paths: &Paths) -> Option<ControlInfo> {
     let raw = fs::read_to_string(&paths.control_file).ok()?;
     let info: ControlInfo = serde_json::from_str(&raw).ok()?;
     if is_pid_alive(info.pid) {
-        Some(info)
-    } else {
-        None
+        return Some(info);
     }
+    if info.managed_by_service {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], info.port));
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
+            return Some(info);
+        }
+    }
+    None
 }
 
 pub fn read_active_vpn_control(paths: &Paths) -> Option<ControlInfo> {
@@ -647,7 +652,7 @@ fn start_background_inner(
         }
     }
 
-    if !scan_only && mode == AppMode::Tun {
+    if !scan_only && mode == AppMode::Tun && resolve_plan_file.is_none() {
         match crate::service_ipc::try_service_start_tun(paths, state) {
             crate::service_ipc::ServiceStartOutcome::Started(ctrl) => return Ok(ctrl),
             crate::service_ipc::ServiceStartOutcome::Failed(err) => return Err(err),

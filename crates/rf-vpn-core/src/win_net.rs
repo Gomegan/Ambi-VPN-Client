@@ -650,15 +650,24 @@ impl Drop for JobGuard {
 }
 
 pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     unsafe {
-        match OpenProcess(windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+        match OpenProcess(
+            windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        ) {
             Ok(h) => {
                 let mut exit_code = 0u32;
                 let ok = windows::Win32::System::Threading::GetExitCodeProcess(h, &mut exit_code).is_ok();
                 let _ = CloseHandle(h);
                 ok && exit_code == 259 // STILL_ACTIVE
             }
-            Err(_) => false,
+            // AmbiService / SYSTEM processes return ERROR_ACCESS_DENIED (5) to unelevated callers,
+            // whereas nonexistent PIDs return ERROR_INVALID_PARAMETER (87).
+            Err(e) => e.code() == windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult(),
         }
     }
 }

@@ -56,14 +56,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use theme::{ambi_theme, app_bg_style, font_regular, font_semibold, TEXT_PRIMARY};
+use theme::{ambi_theme, app_bg_style, font_medium, font_semibold, TEXT_PRIMARY};
 use views::UiViewCtx;
 use win32_tray::{spawn_win32_tray, TrayCommand};
 
-const OPEN_SANS_REGULAR: &[u8] = include_bytes!("../assets/fonts/OpenSans-Regular.ttf");
-const OPEN_SANS_MEDIUM: &[u8] = include_bytes!("../assets/fonts/OpenSans-Medium.ttf");
-const OPEN_SANS_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/OpenSans-SemiBold.ttf");
-const OPEN_SANS_BOLD: &[u8] = include_bytes!("../assets/fonts/OpenSans-Bold.ttf");
+const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const INTER_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+const INTER_BOLD: &[u8] = include_bytes!("../assets/fonts/Inter-Bold.ttf");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BootModal {
@@ -179,6 +179,24 @@ async fn refresh_and_build_snapshot(shared: Arc<SharedApp>) -> AppSnapshot {
         .unwrap_or_else(|_| unreachable!())
 }
 
+async fn refresh_light_tick(shared: Arc<SharedApp>) -> (bool, Option<String>, Option<String>) {
+    let paths = shared.paths.clone();
+    let ctrl_opt = tokio::task::spawn_blocking(move || check_live_control(&paths))
+        .await
+        .ok()
+        .flatten();
+    if let Some(ctrl) = ctrl_opt {
+        refresh_clash_resolved_routes(&shared, &ctrl).await;
+        ensure_traffic_watcher(&shared, &ctrl);
+        let resolved = lock_or_recover(&shared.resolved_routes).clone();
+        (true, resolved.eu_now, resolved.ai_now)
+    } else {
+        stop_traffic_watcher(&shared);
+        *lock_or_recover(&shared.resolved_routes) = ResolvedRoutesCache::default();
+        (false, None, None)
+    }
+}
+
 async fn build_snapshot_async(shared: Arc<SharedApp>) -> AppSnapshot {
     tokio::task::spawn_blocking(move || build_snapshot(&shared))
         .await
@@ -220,6 +238,7 @@ struct AmbiApp {
     icon_handles: HashMap<String, image::Handle>,
     diagnostics_logs: DiagnosticsLogs,
     last_state_mtime: Option<std::time::SystemTime>,
+    monitor_tick_count: u64,
     available_update: Option<rf_vpn_core::updater::UpdateInfo>,
     update_checking: bool,
     update_installing: bool,
@@ -364,6 +383,7 @@ impl AmbiApp {
             icon_handles: HashMap::new(),
             diagnostics_logs,
             last_state_mtime,
+            monitor_tick_count: 0,
             available_update: None,
             update_checking: false,
             update_installing: false,
@@ -535,10 +555,53 @@ impl AmbiApp {
                         return Task::none();
                     }
                     self.last_state_mtime = cur_mtime;
-                } else {
-                    self.last_state_mtime = read_file_mtime(&self.shared.paths.state_file);
+                    return self.reload_snapshot_task();
                 }
+
+                let cur_mtime = read_file_mtime(&self.shared.paths.state_file);
+                if self.snap.connected
+                    && !self.snap.scan.running
+                    && !self.snap.busy
+                    && !self.snap.geo_updating
+                    && cur_mtime == self.last_state_mtime
+                {
+                    let (up, down) = *lock_or_recover(&self.shared.traffic_stats);
+                    self.snap.up_bps = up;
+                    self.snap.down_bps = down;
+                    self.monitor_tick_count = self.monitor_tick_count.wrapping_add(1);
+                    if self.monitor_tick_count.is_multiple_of(4) {
+                        let sh = Arc::clone(&self.shared);
+                        return Task::perform(
+                            async move { refresh_light_tick(sh).await },
+                            |(still_connected, eu_now, ai_now)| Message::LightTickFinished {
+                                still_connected,
+                                eu_now,
+                                ai_now,
+                            },
+                        );
+                    }
+                    return Task::none();
+                }
+
+                self.last_state_mtime = cur_mtime;
                 self.reload_snapshot_task()
+            }
+
+            Message::LightTickFinished {
+                still_connected,
+                eu_now,
+                ai_now,
+            } => {
+                if still_connected {
+                    self.snap.resolved_eu_now = eu_now;
+                    self.snap.resolved_ai_now = ai_now;
+                    let (up, down) = *lock_or_recover(&self.shared.traffic_stats);
+                    self.snap.up_bps = up;
+                    self.snap.down_bps = down;
+                    Task::none()
+                } else {
+                    self.reload_snapshot_task()
+                }
             }
 
             Message::SnapshotLoaded(snap) => {
@@ -1804,7 +1867,7 @@ impl AmbiApp {
                 };
                 let mut upd_btn = iced::widget::button(
                     iced::widget::text(install_lbl)
-                        .size(12.5)
+                        .size(13)
                         .font(font_semibold()),
                 )
                 .padding([5, 12])
@@ -1905,7 +1968,7 @@ impl AmbiApp {
         let tick_ms = if self.snap.scan.running {
             400
         } else if self.snap.connected && self.main_window.is_some() {
-            700
+            1200
         } else {
             1600
         };
@@ -2034,11 +2097,11 @@ fn main() -> iced::Result {
         .title(AmbiApp::title)
         .theme(AmbiApp::theme)
         .subscription(AmbiApp::subscription)
-        .font(OPEN_SANS_REGULAR)
-        .font(OPEN_SANS_MEDIUM)
-        .font(OPEN_SANS_SEMIBOLD)
-        .font(OPEN_SANS_BOLD)
-        .default_font(font_regular())
-        .antialiasing(true)
+        .font(INTER_REGULAR)
+        .font(INTER_MEDIUM)
+        .font(INTER_SEMIBOLD)
+        .font(INTER_BOLD)
+        .default_font(font_medium())
+        .antialiasing(false)
         .run()
 }
