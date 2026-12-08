@@ -6,128 +6,219 @@
 
 ## Русский
 
-Нативный клиент маршрутизации трафика для Windows на базе [`sing-box`](https://github.com/SagerNet/sing-box) и [`Xray-core`](https://github.com/XTLS/Xray-core).
+Нативный клиент маршрутизации трафика для **Windows** и **Android** на базе [`sing-box`](https://github.com/SagerNet/sing-box) (v1.12.12) и [`Xray-core`](https://github.com/XTLS/Xray-core) (v26.10.31) с общим ядром на Rust (`rf-vpn-core`).
 
-Интерфейс написан на Rust ([`iced`](https://github.com/iced-rs/iced) поверх DirectX 12, без WebView2 и браузерных движков). Приложение занимает 30–50 МБ оперативной памяти и работает в двух вариантах: с установкой системной службы `AmbiService` (запуск TUN без повторных запросов UAC) и полностью портативно.
+- **Windows:** интерфейс на нативном окне [`tao`](https://github.com/tauri-apps/tao) + **WebView2** ([`wry`](https://github.com/tauri-apps/wry)), системный трей Win32, два режима поставки — установщик со службой `AmbiService` (запуск TUN без UAC) и Portable.
+- **Android:** интерфейс на **Jetpack Compose** (`arm64-v8a`, `minSdk 26`, `targetSdk 35`), `VpnService` (`libsingbox_jni.so`), изолированный сервис `:xray` (`libxray_jni.so`), Rust JNI-мост (`libambi_core.so`) и плитка Quick Settings.
 
-### Возможности
+---
 
-- **Гибридное ядро маршрутизации:** `sing-box` отвечает за TUN (`rfvpn-tun`), системный прокси, DNS и правила маршрутизации; `Xray-core` подключается локальным SOCKS-мостом для конфигов с транспортом `xhttp`/`splithttp` или `finalmask`.
-- **Раздельное туннелирование по программам и сайтам:**
-  - выбор отдельных `.exe`, запущенных процессов Windows или целых папок (в том числе игр с лаунчером и античитом);
-  - два режима охвата: **«Только выбранные»** и **«Все, кроме исключений»**;
-  - списки доменов по категориям: **Напрямую (РФ)**, **Основной маршрут**, **ИИ (Gemini / ChatGPT / Claude)** и **Блокировка**;
-  - встроенные гео-базы РФ (`geoip-ru.srs`, `geosite-category-ru.srs`) с обновлением из настроек.
-- **Два сценария работы:**
-  - **Обычный** — стандартная маршрутизация с прямым доступом к российским ресурсам;
-  - **Обход блокировок** — переключение основного маршрута на узлы обхода белых списков с отдельным выбором сервера для ИИ.
-- **Работа с подписками:**
-  - поддержка обычных ссылок `https://`, ручных списков узлов (`vless://`, `vmess://`, `trojan://`, `hy2://`, `ss://`, JSON), а также диплинков `incy://` и `ambi://`;
-  - настройка профиля `User-Agent`, `Device HWID`, квот трафика, приоритета (основная / лимитная резервная) и фонового автообновления по `Profile-Update-Interval`.
-- **Двухфазный сканер серверов:** проверка устойчивости потока к обрыву ТСПУ (128 КБ), выходного IP/страны, доступности Gemini и OpenAI, а также замера скорости на лучших узлах.
-- **Безопасность и восстановление сети:** служба Windows `AmbiService` для TUN без постоянного UAC, экспорт/импорт настроек в `ambi-backup-v1.json`, встроенный интерфейс Zashboard и скрипт `reset-network.ps1` для очистки системного прокси, маршрутов `rfvpn-tun` и кэша DNS.
+### Техническая архитектура и тайминги
+
+#### 1. Автовыбор узла (`urltest`) внутри `sing-box`
+
+При выборе **Авто** `sing-box` автоматически тестирует активную группу узлов запросом `https://cp.cloudflare.com/generate_204`:
+
+| Параметр `urltest` | Windows | Android | Назначение |
+| --- | --- | --- | --- |
+| `interval` | **`3m`** | **`10m`** | Период фоновой проверки задержек (на Android увеличен для экономии батареи) |
+| `idle_timeout` | **`10m`** | **`15m`** | Через сколько простоя приостанавливаются фоновые пробы (`interval <= idle_timeout`) |
+| `tolerance` | **`80` мс** | **`80` мс** | Гистерезис: переключение происходит, только если другой узел быстрее текущего более чем на 80 мс |
+| `interrupt_exist_connections` | **`true`** | **`true`** | Сброс зависших сокетов при смене активного узла |
+
+- В группу **`auto-eu`** попадают только безлимитные основные узлы (`!is_reserve`, исключены `Direct`, `Bypass`, а также TikTok-узлы, если есть обычные).
+- В группу **`auto-bypass`** попадают только безлимитные узлы с ролью **Обход** (белые списки / БС).
+- Лимитные/резервные подписки (`is_reserve = true`) **никогда** не включаются в автоматические `urltest`-группы.
+
+#### 2. Автообход блокировок (`auto-eu` ↔ `auto-bypass`) и возврат обратно
+
+Когда в клиенте выбран **Автовыбор** (`auto-eu`) и в подписке есть рабочие узлы **Обход** (`auto-bypass`), ручное переключение не требуется — работает фоновый watchdog:
+
+- **Первый старт проверки:** через **`2.5 с`** после подключения туннеля.
+- **Периодичность цикла watchdog:** каждые **`90 с`** (на Android проверки выполняются только при активном экране `isScreenInteractive`, плюс внеочередной чек через **`1.5 с`** после разблокировки экрана `ACTION_SCREEN_ON` и через **`2.0 с`** при смене физической сети в `NetworkCallback`).
+- **Как происходит переключение на `auto-bypass`:**
+  1. Клиент запрашивает задержку группы `auto-eu` через локальный Clash API (`GET /proxies/auto-eu/delay?url=https://cp.cloudflare.com/generate_204`, таймаут пробы **`5000 мс`** на Windows / **`4000 мс`** на Android).
+  2. Если `auto-eu` недоступен — ждёт **`2 с`** и повторяет пробу **второй раз** (защита от ложного переключения при единичной потере пакета).
+  3. При подтверждённом отказе селекторы `proxy-eu`, `proxy-ai` и `proxy-voice` переключаются на **`auto-bypass`** (клиент переходит в режим *Автообход*). На Windows сразу вызывается `DELETE /connections` по цепочкам `proxy-eu` / `proxy-ai` / `proxy-voice`, чтобы длинные TCP/QUIC-сессии не зависали на старом маршруте (при этом `direct`-соединения с РФ не рвутся).
+- **Возврат на обычные серверы (failback):**
+  1. На очередном **90-секундном** тике watchdog снова проверяет `auto-eu` (`5000 мс` / `4000 мс`).
+  2. Как только обычные серверы снова отвечают — селекторы автоматически возвращаются к `proxy-eu` / `proxy-ai` / `proxy-voice` со сбросом старых обходных сокетов на Windows.
+
+#### 3. Двухфазный сканер серверов (`scanner.rs`)
+
+- **Фаза 1 — Доступность, анти-ТСПУ и ИИ:**
+  - До **`4`** параллельных потоков (`PHASE1_CONCURRENCY = 4`), жёсткий таймаут **`25 с`** на узел.
+  - Потоковая проба **`128 КБ`** (`131 072` байт) для выявления обрывов ТСПУ на 16–64 КБ и замера `ttfb_ms`.
+  - Для прошедших пробу узлов параллельно проверяются внешний IP/страна, доступность **Gemini** и **OpenAI**.
+  - Общий скан пропускает резервные подписки (для них есть отдельная кнопка *«Тест резерва»*).
+- **Фаза 2 — Замер скорости (*«Пинг и скорость»*):**
+  - Последовательный замер до **`5`** самых быстрых по пингу узлов (`PHASE2_TOP_N = 5`): скачивание до **`8 МБ`** с отсечением окна разогрева TCP **`800 мс`**, активным окном **`3.5 с`** и общим таймаутом **`18 с`** на узел.
+  - **Умный фильтр обходов БС (с v1.0.5):** если хотя бы **1 обычный** узел прошёл Фазу 1, все узлы с ролью **Обход** (`NodeRole::Bypass`) **исключаются** из замера скорости, даже если их пинг ниже обычных. На обходы БС замер скорости переключается только тогда, когда ни один обычный узел не доступен (либо при ручном замере конкретного узла кнопкой спидометра).
+
+#### 4. Сетевые компоненты, порты и изоляция
+
+| Порт / интерфейс по умолчанию | Платформа | Назначение |
+| --- | --- | --- |
+| `rfvpn-tun` (`gVisor` / `Mixed`) | Windows / Android | Виртуальный TUN-интерфейс |
+| `127.0.0.1:17808` | Windows / Android | Локальный `mixed`-прокси (HTTP + SOCKS5) |
+| `127.0.0.1:17899` | Windows / Android | Тестовый SOCKS5-инбаунд с per-node авторизацией для сканера |
+| `127.0.0.1:19097` | Windows / Android | Внутренний Clash API `sing-box` (с секретом в `clash-secret.txt`) |
+| `127.0.0.1:20170` | Windows / Android | Локальный SOCKS5-мост `Xray-core` (для `xhttp`/`splithttp` и `finalmask`) |
+
+- **Выход через физический адаптер без петли:** на Windows outbound `direct` привязывается к активному физическому интерфейсу (`bind_interface`); на Android сокеты защищаются от VPN-петли через `protect` / `android_setsocknetwork`.
+- **Проверка конфликтов перед стартом TUN (Windows):** до подъёма туннеля сканируются адаптеры и процессы (`Happ`, `HappService`, `Hiddify`, `AmneziaVPN`, `WARP`, `OpenVPN`, `WireGuard`, `Zapret`/`winws`, `GoodbyeDPI`, `WinDivert`, сторонний системный прокси WinINET) с предложением безопасно остановить конфликты.
+- **Защита от «сиротских» ядер (Windows):** `rf-vpn-runner` отслеживает родительский PID UI-процесса (`--parent-pid` + `WaitForSingleObject`) — при принудительном завершении окна или задачи служба/раннер автоматически гасят `sing-box`/`xray` и сбрасывают системный прокси.
+- **Раздельное туннелирование и базы РФ:** режимы *«Только выбранные»* / *«Все, кроме исключений»*, пользовательские списки доменов (`user-direct.json`, `user-eu.json`, `user-us.json`, `user-block.json`) и **7** бинарных гео-баз РФ (`geoip-ru.srs`, `geosite-category-ru.srs`, `gov`, `bank`, `ecommerce`, `education`, `media`).
+
+#### 5. Подписки и встроенное обновление
+
+- **Подписки:** `https://`, ручные URI/JSON (`vless://`, `vmess://`, `trojan://`, `hy2://`, `ss://`), диплинки `incy://`, `ambi://`, `happ://` и добавление из буфера обмена. Фоновое автообновление безлимитных подписок проверяется каждые **15 минут** на Windows (при интервале `6 / 12 / 24 / 72` ч или `#profile-update-interval` от `1` до `168` ч).
+- **Обновление клиента внутри приложения (Windows & Android):** проверка GitHub `releases/latest` (с веб-фолбэком на `github.com/.../releases/latest` + `expanded_assets` при `HTTP 403/429`), сверка SHA-256 по `SHA256SUMS.txt` и домена скачивания, скачивание напрямую или через локальный `127.0.0.1:17808`.
+
+---
 
 ### Установка (для пользователей)
 
-Скачайте нужный архив или установщик со страницы [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
+Скачайте пакеты со страницы [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.3-win64-setup.exe`** — стандартная установка в `Program Files\Ambi`:
-   - устанавливает и запускает службу `AmbiService` (режим TUN работает без UAC);
-   - хранит ваши настройки, подписки и правила в `%LOCALAPPDATA%\Ambi`;
-   - регистрирует (опционально) ссылки `incy://` и `ambi://` и корректно удаляется через «Программы и компоненты» или из настроек Ambi.
-2. **`Ambi-1.0.3-win64-portable.zip`** — портативная версия:
-   - содержит файл `portable.flag` и хранит `data/`, `rules/` и `runtime/` рядом с `Ambi.exe`;
-   - не требует установки; при включении TUN запрашивает UAC.
+1. **`Ambi-1.0.5-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
+   - устанавливает службу `AmbiService` (запуск TUN без повторного UAC);
+   - хранит данные и подписки в `%LOCALAPPDATA%\Ambi`, регистрирует `incy://` и `ambi://`.
+2. **`Ambi-1.0.5-win64-portable.zip`** — портативная версия для Windows:
+   - содержит `portable.flag`, хранит `data/`, `rules/` и `runtime/` рядом с `Ambi.exe`.
+3. **`Ambi-1.0.5-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
 
-> **Предупреждение Windows SmartScreen:** бинарные файлы в релизе не подписаны платным коммерческим сертификатом EV Code Signing, поэтому при первом запуске установщика Windows может показать окно «Защита компьютера». Нажмите **«Подробнее» → «Выполнить в любом случае»** и при желании сверьте SHA-256 файла с файлом `SHA256SUMS.txt` из релиза.
+> **Предупреждение Windows SmartScreen:** бинарные файлы Windows не подписаны коммерческим сертификатом EV Code Signing. При первом запуске выберите **«Подробнее» → «Выполнить в любом случае»** и при желании сверьте SHA-256 с файлом `SHA256SUMS.txt` из релиза.
+
+---
 
 ### Сборка из исходников
 
-Требования: Windows 10 / 11 (x64), [Rust](https://rustup.rs/) (`stable-x86_64-pc-windows-msvc`), [NSIS 3.x](https://nsis.sourceforge.io/) (`makensis.exe` для упаковки `setup.exe`), PowerShell.
+#### Windows
+Требования: Windows 10 / 11 (x64), [Rust](https://rustup.rs/) (`stable-x86_64-pc-windows-msvc`), [NSIS 3.x](https://nsis.sourceforge.io/), PowerShell.
 
 ```powershell
-# 1. Скачать официальные бинарники sing-box.exe, xray.exe и wintun.dll в bin\
+# 1. Скачать официальные sing-box.exe, xray.exe и wintun.dll в bin\
 .\scripts\fetch-cores.ps1
 
-# 2. Прогнать тесты и статический анализатор
+# 2. Прогнать все тесты и Clippy
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 3. Собрать release-бинарники и упаковать Portable ZIP + NSIS-установщик в dist-release\
+# 3. Собрать release-бинарники и упаковать setup.exe + portable.zip в dist-release\
 .\scripts\build-release.ps1
+```
+
+#### Android
+Требования: Android SDK (API 35) + NDK, `cargo-ndk`, JDK 17, Go (для пересборки JNI `.so` ядер), настроенный `..\tools\env-android.ps1` и локальный `android\keystore.properties` (или создаётся скриптом автоматически).
+
+```powershell
+# 1. Собрать нативные JNI-библиотеки (libambi_core.so, libsingbox_jni.so, libxray_jni.so)
+.\scripts\build-android-cores.ps1
+
+# 2. Собрать и подписать релизный APK (с проверкой zipalign -P 16 и apksigner v2/v3)
+.\scripts\build-android-apk.ps1
 ```
 
 ---
 
 ## English
 
-Native Windows split-tunneling and traffic routing client powered by [`sing-box`](https://github.com/SagerNet/sing-box) and [`Xray-core`](https://github.com/XTLS/Xray-core).
+Native split-tunneling and traffic routing client for **Windows** and **Android**, powered by [`sing-box`](https://github.com/SagerNet/sing-box) (v1.12.12), [`Xray-core`](https://github.com/XTLS/Xray-core) (v26.10.31), and a shared Rust core (`rf-vpn-core`).
 
-The desktop UI is built in Rust with [`iced`](https://github.com/iced-rs/iced) over DirectX 12—zero WebView2, Chromium, or Electron overhead (around 30–50 MB RAM at idle). Available both as an installed edition with a background Windows service (`AmbiService` for UAC-free TUN) and as a standalone Portable archive.
+- **Windows:** native window ([`tao`](https://github.com/tauri-apps/tao)) + **WebView2** ([`wry`](https://github.com/tauri-apps/wry)), Win32 tray, available as an installer with the `AmbiService` LocalSystem service (UAC-free TUN) or a standalone Portable archive.
+- **Android:** **Jetpack Compose** UI (`arm64-v8a`, `minSdk 26`, `targetSdk 35`), foreground `VpnService` (`libsingbox_jni.so`), isolated `:xray` process (`libxray_jni.so`), Rust JNI bridge (`libambi_core.so`), and a Quick Settings tile.
 
-### Features
+---
 
-- **Hybrid routing core:** `sing-box` handles the `rfvpn-tun` virtual interface, WinINET system proxy, DNS, and routing rules, while `Xray-core` acts as a local SOCKS bridge for `xhttp` / `splithttp` transports and `finalmask` configs.
-- **Per-app and per-domain split tunneling:**
-  - match individual `.exe` binaries, live Windows processes, or entire folders (including multi-executable game launchers and anti-cheat folders);
-  - two routing policies: **Selected apps only** and **All except excluded**;
-  - custom domain rule lists by category: **Direct**, **Main route**, **AI (Gemini / ChatGPT / Claude)**, and **Block**;
-  - bundled regional `.srs` rule-sets (`geoip-ru.srs`, `geosite-category-ru.srs`) with atomic in-app updates.
-- **Two routing scenarios:**
-  - **Normal** — standard split tunneling with direct local access;
-  - **Bypass** — switches the main route to whitelist-bypass servers while keeping a dedicated server selector for AI services.
-- **Subscription management:**
-  - supports standard `https://` URLs, manual URI/JSON node lists (`vless://`, `vmess://`, `trojan://`, `hy2://`, `ss://`), and `incy://` / `ambi://` deeplinks;
-  - configurable `User-Agent` presets, `Device HWID`, quota tracking (`Subscription-Userinfo`), Primary vs. metered Reserve priority, and silent background refresh honoring `Profile-Update-Interval`.
-- **Two-phase node scanner:** 128 KB stream probe for DPI mid-stream drops, exit IP and country lookup, Gemini and OpenAI reachability checks, and throughput measurement on top nodes.
-- **System integration & recovery:** local `AmbiService` Windows service over a DACL-hardened Named Pipe for TUN without repeated UAC prompts, `ambi-backup-v1.json` settings export/import, embedded Zashboard web UI, and `reset-network.ps1` for emergency proxy/route/DNS cleanup.
+### Technical Architecture & Timings
+
+#### 1. `urltest` Auto-Selection inside `sing-box`
+
+When **Auto** is selected, `sing-box` probes active outbound groups against `https://cp.cloudflare.com/generate_204`:
+
+| Parameter | Windows | Android | Purpose |
+| --- | --- | --- | --- |
+| `interval` | **`3m`** | **`10m`** | Background latency probe interval (relaxed on Android for battery life) |
+| `idle_timeout` | **`10m`** | **`15m`** | Inactivity timeout before pausing background probes (`interval <= idle_timeout`) |
+| `tolerance` | **`80` ms** | **`80` ms** | Hysteresis: switches only if another node is >80 ms faster than the active one |
+| `interrupt_exist_connections` | **`true`** | **`true`** | Closes active sockets when switching outbounds |
+
+- **`auto-eu`** includes only non-reserve regular nodes (`!is_reserve`, excluding `Direct`, `Bypass`, and TikTok-only nodes unless no other regular nodes exist).
+- **`auto-bypass`** includes only non-reserve whitelist-bypass relays (`NodeRole::Bypass`).
+- Metered/reserve nodes (`is_reserve = true`) are **never** placed into automatic `urltest` groups.
+
+#### 2. Automatic Failover (`auto-eu` ↔ `auto-bypass`) & Failback
+
+When **Auto** (`auto-eu`) is active alongside available **`auto-bypass`** nodes in Normal mode, failover runs automatically:
+
+- **Initial check after connect:** **`2.5 s`**.
+- **Watchdog polling cadence:** every **`90 s`** (on Android, runs only while screen is interactive `isScreenInteractive`, plus immediate checks **`1.5 s`** after `ACTION_SCREEN_ON` and **`2.0 s`** after underlying network changes in `NetworkCallback`).
+- **Failover trigger:**
+  1. Probes `auto-eu` via local Clash API (`GET /proxies/auto-eu/delay?url=https://cp.cloudflare.com/generate_204`, timeout **`5000 ms`** on Windows / **`4000 ms`** on Android).
+  2. On failure, waits **`2 s`** and probes **a second time** to prevent switching on transient single-packet drops.
+  3. If confirmed unreachable, switches selectors `proxy-eu`, `proxy-ai`, and `proxy-voice` to **`auto-bypass`**, and on Windows selectively terminates active connections chained through `proxy-eu`/`proxy-ai`/`proxy-voice` (`DELETE /connections`) while keeping `direct` sockets intact.
+- **Automatic failback:**
+  1. Subsequent **90 s** ticks keep probing `auto-eu`.
+  2. Once `auto-eu` recovers, selectors switch back to regular nodes cleanly.
+
+#### 3. Two-Phase Server Scanner (`scanner.rs`)
+
+- **Phase 1 (Availability, Anti-DPI & AI check):**
+  - Up to **`4`** concurrent probes (`PHASE1_CONCURRENCY = 4`), **`25 s`** hard timeout per node.
+  - **`128 KB`** (`131,072` bytes) stream probe detects TSPU/DPI mid-stream stalls at 16–64 KB and records `ttfb_ms`.
+  - Passing nodes concurrently check exit IP/country, **Gemini**, and **OpenAI** reachability.
+  - Primary scans skip reserve nodes (tested separately via *Test Reserve*).
+- **Phase 2 (Throughput Speed Test):**
+  - Sequentially measures top **`5`** lowest-ping nodes (`PHASE2_TOP_N = 5`): up to **`8 MB`** transfer, discarding an **`800 ms`** TCP slow-start warmup, **`3.5 s`** measurement window, **`18 s`** hard timeout.
+  - **Smart Bypass exclusion (v1.0.5+):** whenever **at least 1** regular (`role != Bypass`) node passes Phase 1, all `NodeRole::Bypass` relays are excluded from Phase 2 speed measurements even if their ping is lower; Phase 2 only falls back to testing `Bypass` speeds when 0 regular nodes are reachable (or when explicitly invoked per node via the speedometer button).
+
+#### 4. Local Ports, Split Tunneling & Conflict Preflight
+
+| Default port / interface | Platform | Role |
+| --- | --- | --- |
+| `rfvpn-tun` (`gVisor` / `Mixed`) | Windows / Android | Virtual TUN interface |
+| `127.0.0.1:17808` | Windows / Android | Local mixed HTTP + SOCKS5 inbound |
+| `127.0.0.1:17899` | Windows / Android | Per-node authenticated SOCKS5 test inbound for scanner |
+| `127.0.0.1:19097` | Windows / Android | Local Clash API endpoint (`clash-secret.txt`) |
+| `127.0.0.1:20170` | Windows / Android | Local `Xray-core` SOCKS5 bridge (`xhttp` / `splithttp` / `finalmask`) |
+
+- **Routing & safety:** physical `bind_interface` binding on Windows (`protect` / `android_setsocknetwork` on Android), parent-PID watchdog in `rf-vpn-runner` so `sing-box`/`xray` never linger if the UI crashes or is killed, pre-flight TUN conflict detector (`Happ`, `Hiddify`, `AmneziaVPN`, `WARP`, `OpenVPN`, `WireGuard`, `Zapret`, `GoodbyeDPI`, `WinDivert`, foreign WinINET proxy), 7 regional RU `.srs` rule sets, and in-app updater with GitHub web/redirect fallback on HTTP 403/429 + `SHA256SUMS.txt` verification.
+
+---
 
 ### Installation
 
-Download either package from [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
+Download packages from [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.3-win64-setup.exe`** — standard installer into `Program Files\Ambi`:
-   - installs and starts the `AmbiService` Windows service (TUN without UAC);
-   - stores user settings, subscriptions, and rules in `%LOCALAPPDATA%\Ambi`;
-   - optionally registers `incy://` and `ambi://` protocol handlers and provides clean uninstallation via Windows Settings or Ambi Settings.
-2. **`Ambi-1.0.3-win64-portable.zip`** — portable edition:
-   - includes `portable.flag` so `data/`, `rules/`, and `runtime/` live next to `Ambi.exe`;
-   - requires no installation; prompts for UAC elevation when starting TUN mode.
+1. **`Ambi-1.0.5-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
+2. **`Ambi-1.0.5-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
+3. **`Ambi-1.0.5-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
 
-> **Windows SmartScreen notice:** release binaries are not signed with a commercial EV Code Signing certificate, so Windows SmartScreen may show a warning on first run. Click **More info → Run anyway** and verify the file SHA-256 checksum against `SHA256SUMS.txt` attached to the release.
-
-### Building from Source
-
-Prerequisites: Windows 10 / 11 (x64), [Rust](https://rustup.rs/) (`stable-x86_64-pc-windows-msvc`), [NSIS 3.x](https://nsis.sourceforge.io/) (`makensis.exe` for building `setup.exe`), PowerShell.
-
-```powershell
-# 1. Fetch official sing-box.exe, xray.exe, and wintun.dll binaries into bin\
-.\scripts\fetch-cores.ps1
-
-# 2. Run unit tests and clippy lints
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-
-# 3. Build release binaries and package Portable ZIP + NSIS installer into dist-release\
-.\scripts\build-release.ps1
-```
+> **Windows SmartScreen notice:** Windows binaries are not signed with a commercial EV Code Signing certificate. Click **More info → Run anyway** and verify checksums against `SHA256SUMS.txt`.
 
 ---
 
 ## Repository Structure / Структура репозитория
 
 ```text
-assets/            Application icon (icon.ico)
-bin/               Directory for sing-box.exe, xray.exe, wintun.dll (excluded from Git)
+.github/workflows/   GitHub Actions release workflow (Windows CI)
+android/
+  app/               Jetpack Compose Android client (Kotlin)
+  go-singbox/        Go c-shared JNI wrapper over sing-box (libsingbox_jni.so)
+  go-xray/           Go c-shared JNI wrapper over Xray-core (libxray_jni.so)
+assets/              Application icon (icon.ico)
+bin/                 Directory for sing-box.exe, xray.exe, wintun.dll (excluded from Git)
 crates/
-  rf-vpn-core/     Subscription parsers, sing-box/Xray config generators, scanner, app rules, IPC
-  rf-vpn-runner/   Tunnel process supervisor, CLI, and AmbiService Windows service
-  ambi-ui/         Native GUI (iced + DX12), Win32 tray, and single-instance handler
-installer/         NSIS installer script (ambi.nsi)
-rules/             Bundled .srs rule-sets and initial user-*.json domain templates
-scripts/           fetch-cores.ps1 and build-release.ps1
-ui/                Local static assets for Zashboard web panel
-reset-network.ps1  Emergency reset script for WinINET proxy, routes, and DNS cache
+  rf-vpn-core/       Shared core: parsers, sing-box/Xray config generators, scanner, conflicts, updater, backup
+  rf-vpn-runner/     Elevated tunnel process supervisor, parent-PID watchdog, AmbiService Windows service
+  ambi-ui/           Windows WebView2 (wry+tao) host, Win32 tray, and frontend assets (crates/ambi-ui/web/)
+  ambi-android-ffi/  Rust JNI bridge exposing rf-vpn-core to Android (libambi_core.so)
+installer/           NSIS installer script (ambi.nsi)
+rules/               Bundled .srs rule-sets and initial user-*.json domain templates
+scripts/             fetch-cores.ps1, build-release.ps1, build-android-cores.ps1, build-android-apk.ps1
+ui/                  Local static assets for Zashboard web UI
+reset-network.ps1    Emergency reset script for WinINET proxy, routes, and DNS cache
 ```
 
 ## License / Лицензия
@@ -135,4 +226,4 @@ reset-network.ps1  Emergency reset script for WinINET proxy, routes, and DNS cac
 Licensed under the **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)).  
 `Copyright (C) 2026 Ambi Contributors`.
 
-Third-party component licenses (`sing-box`, `Xray-core`, `Wintun`, `Zashboard`, `Open Sans`, `iced`, and Rust crates) are listed in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
+Third-party component licenses (`sing-box`, `Xray-core`, `Wintun`, `Zashboard`, `wry`, `tao`, and Rust/Android dependencies) are listed in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
