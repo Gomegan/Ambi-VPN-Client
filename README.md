@@ -1,6 +1,31 @@
-# Ambi
+<div align="center">
+  <img src="assets/mascot.svg" width="110" alt="Ambi mascot" />
+  <h1>Ambi</h1>
+  <p><strong>Нативный VPN-клиент с раздельным туннелированием для Windows и Android</strong><br />на базе <code>sing-box</code> и <code>Xray-core</code></p>
+  <p>
+    <a href="https://github.com/Gomegan/Ambi-VPN-Client/releases"><img src="https://img.shields.io/github/v/release/Gomegan/Ambi-VPN-Client?style=flat-square&color=238056&label=Release" alt="Release" /></a>
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%208%2B-3b6fa8?style=flat-square" alt="Platform" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-2d2d38?style=flat-square" alt="License" /></a>
+  </p>
+  <p>
+    <a href="#русский">Русский</a> ·
+    <a href="#english">English</a> ·
+    <a href="https://github.com/Gomegan/Ambi-VPN-Client/releases">Скачать релиз</a>
+  </p>
+</div>
 
-[Русский](#русский) · [English](#english) · [Releases](https://github.com/Gomegan/Ambi-VPN-Client/releases)
+### Интерфейс (базовый вид)
+
+<table>
+  <tr>
+    <td width="50%" align="center"><img src="assets/screenshots/connect.png" alt="Подключение" /><br /><sub>Главный экран и выбор маршрутов</sub></td>
+    <td width="50%" align="center"><img src="assets/screenshots/servers.png" alt="Серверы и подписки" /><br /><sub>Серверы, подписки и фильтры</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="assets/screenshots/apps.png" alt="Программы и сайты" /><br /><sub>Раздельное туннелирование по программам и доменам</sub></td>
+    <td width="50%" align="center"><img src="assets/screenshots/settings.png" alt="Настройки" /><br /><sub>TUN, стек, DNS, HWID и локальные прокси-порты</sub></td>
+  </tr>
+</table>
 
 ---
 
@@ -81,12 +106,12 @@
 
 Скачайте пакеты со страницы [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.5-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
+1. **`Ambi-1.0.6-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
    - устанавливает службу `AmbiService` (запуск TUN без повторного UAC);
    - хранит данные и подписки в `%LOCALAPPDATA%\Ambi`, регистрирует `incy://` и `ambi://`.
-2. **`Ambi-1.0.5-win64-portable.zip`** — портативная версия для Windows:
+2. **`Ambi-1.0.6-win64-portable.zip`** — портативная версия для Windows:
    - содержит `portable.flag`, хранит `data/`, `rules/` и `runtime/` рядом с `Ambi.exe`.
-3. **`Ambi-1.0.5-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
+3. **`Ambi-1.0.6-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
 
 > **Предупреждение Windows SmartScreen:** бинарные файлы Windows не подписаны коммерческим сертификатом EV Code Signing. При первом запуске выберите **«Подробнее» → «Выполнить в любом случае»** и при желании сверьте SHA-256 с файлом `SHA256SUMS.txt` из релиза.
 
@@ -191,9 +216,9 @@ When **Auto** (`auto-eu`) is active alongside available **`auto-bypass`** nodes 
 
 Download packages from [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.5-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
-2. **`Ambi-1.0.5-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
-3. **`Ambi-1.0.5-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
+1. **`Ambi-1.0.6-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
+2. **`Ambi-1.0.6-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
+3. **`Ambi-1.0.6-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
 
 > **Windows SmartScreen notice:** Windows binaries are not signed with a commercial EV Code Signing certificate. Click **More info → Run anyway** and verify checksums against `SHA256SUMS.txt`.
 
@@ -207,7 +232,7 @@ android/
   app/               Jetpack Compose Android client (Kotlin)
   go-singbox/        Go c-shared JNI wrapper over sing-box (libsingbox_jni.so)
   go-xray/           Go c-shared JNI wrapper over Xray-core (libxray_jni.so)
-assets/              Application icon (icon.ico)
+assets/              Application mascot SVG (mascot.svg), icon (icon.ico), and README screenshots
 bin/                 Directory for sing-box.exe, xray.exe, wintun.dll (excluded from Git)
 crates/
   rf-vpn-core/       Shared core: parsers, sing-box/Xray config generators, scanner, conflicts, updater, backup
