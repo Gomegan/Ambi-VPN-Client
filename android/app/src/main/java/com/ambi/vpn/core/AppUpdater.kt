@@ -26,8 +26,12 @@ data class AndroidUpdateInfo(
 )
 
 object AppUpdater {
+    private const val OWNER = "Gomegan"
+    private const val REPO = "Ambi-VPN-Client"
     private const val LATEST_API_URL =
-        "https://api.github.com/repos/Gomegan/Ambi-VPN-Client/releases/latest"
+        "https://api.github.com/repos/$OWNER/$REPO/releases/latest"
+    private const val LATEST_WEB_URL =
+        "https://github.com/$OWNER/$REPO/releases/latest"
 
     private val ALLOWED_HOSTS = setOf(
         "github.com",
@@ -67,11 +71,23 @@ object AppUpdater {
     }
 
     suspend fun checkForUpdate(mixedPort: Int?): AndroidUpdateInfo? = withContext(Dispatchers.IO) {
-        val body = fetchTextWithFallback(
-            urlStr = LATEST_API_URL,
-            mixedPort = mixedPort,
-            accept = "application/vnd.github+json",
-        )
+        val apiResult = runCatching {
+            fetchTextWithFallback(
+                urlStr = LATEST_API_URL,
+                mixedPort = mixedPort,
+                accept = "application/vnd.github+json",
+            )
+        }
+        val body = apiResult.getOrElse { apiErr ->
+            return@withContext runCatching { checkForUpdateViaWeb(mixedPort) }.getOrElse {
+                val msg = apiErr.message.orEmpty()
+                if (msg.contains("403") || msg.contains("429")) {
+                    error("GitHub временно ограничил запросы. Повторите чуть позже.")
+                } else {
+                    throw apiErr
+                }
+            }
+        }
         val obj = JSONObject(body)
         if (obj.optBoolean("draft", false) || obj.optBoolean("prerelease", false)) {
             return@withContext null
@@ -99,8 +115,58 @@ object AppUpdater {
             }
         }
 
+        buildUpdateInfo(
+            latestVer = latestVer,
+            apkName = apkName,
+            apkUrl = apkUrl,
+            sumsUrl = sumsUrl,
+            mixedPort = mixedPort,
+        )
+    }
+
+    private fun checkForUpdateViaWeb(mixedPort: Int?): AndroidUpdateInfo? {
+        val finalUrl = resolveFinalUrlWithFallback(LATEST_WEB_URL, mixedPort)
+        val tag = extractReleaseTagFromWebUrl(finalUrl) ?: return null
+        val latestVer = tag.trim().trimStart('v', 'V')
+        if (!isNewerVersion(BuildConfig.VERSION_NAME, latestVer)) {
+            return null
+        }
+
+        val expandedUrl = "https://github.com/$OWNER/$REPO/releases/expanded_assets/$tag"
+        val html = fetchTextWithFallback(expandedUrl, mixedPort, "text/html")
+        val assets = parseExpandedAssetsHtml(html, tag)
+
+        var apkName: String? = null
+        var apkUrl: String? = null
+        var sumsUrl: String? = null
+        for ((name, url) in assets) {
+            val low = name.lowercase()
+            if (apkName == null && low.startsWith("ambi-") && low.endsWith(".apk")) {
+                apkName = name
+                apkUrl = url
+            } else if (sumsUrl == null && low == "sha256sums.txt") {
+                sumsUrl = url
+            }
+        }
+
+        return buildUpdateInfo(
+            latestVer = latestVer,
+            apkName = apkName,
+            apkUrl = apkUrl,
+            sumsUrl = sumsUrl,
+            mixedPort = mixedPort,
+        )
+    }
+
+    private fun buildUpdateInfo(
+        latestVer: String,
+        apkName: String?,
+        apkUrl: String?,
+        sumsUrl: String?,
+        mixedPort: Int?,
+    ): AndroidUpdateInfo? {
         if (apkName.isNullOrBlank() || apkUrl.isNullOrBlank() || !isAllowedDownloadUrl(apkUrl)) {
-            return@withContext null
+            return null
         }
 
         var expectedSha: String? = null
@@ -111,13 +177,93 @@ object AppUpdater {
             }
         }
 
-        AndroidUpdateInfo(
+        return AndroidUpdateInfo(
             currentVersion = BuildConfig.VERSION_NAME,
             latestVersion = latestVer,
             assetName = apkName,
             downloadUrl = apkUrl,
             expectedSha256 = expectedSha,
         )
+    }
+
+    private fun extractReleaseTagFromWebUrl(finalUrl: String): String? {
+        val marker = "/releases/tag/"
+        val pos = finalUrl.indexOf(marker)
+        if (pos < 0) return null
+        val raw = finalUrl.substring(pos + marker.length)
+        val tag = raw.split('?', '#', '/').firstOrNull()?.trim().orEmpty()
+        return tag.takeIf { it.isNotEmpty() }
+    }
+
+    private fun parseExpandedAssetsHtml(html: String, tag: String): List<Pair<String, String>> {
+        val needle = "/$OWNER/$REPO/releases/download/$tag/"
+        val out = mutableListOf<Pair<String, String>>()
+        val seen = HashSet<String>()
+        var idx = 0
+        while (true) {
+            val pos = html.indexOf(needle, idx)
+            if (pos < 0) break
+            val start = pos + needle.length
+            var end = start
+            while (end < html.length && html[end] !in charArrayOf('"', '\'', '<', ' ', '?')) {
+                end++
+            }
+            val filename = html.substring(start, end).trim()
+            if (filename.isNotEmpty() && !filename.contains('/') && seen.add(filename)) {
+                out.add(filename to "https://github.com$needle$filename")
+            }
+            idx = end
+        }
+        return out
+    }
+
+    private fun resolveFinalUrlWithFallback(urlStr: String, mixedPort: Int?): String {
+        val attempts = if (mixedPort != null && mixedPort > 0) listOf(null, mixedPort) else listOf(null)
+        var lastErr: Throwable? = null
+        for (port in attempts) {
+            try {
+                var currentUrl = urlStr
+                repeat(5) {
+                    var conn: HttpURLConnection? = null
+                    try {
+                        val url = URL(currentUrl)
+                        conn = if (port != null) {
+                            val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
+                            url.openConnection(proxy) as HttpURLConnection
+                        } else {
+                            url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
+                        }
+                        conn.instanceFollowRedirects = false
+                        conn.connectTimeout = 8_000
+                        conn.readTimeout = 12_000
+                        conn.setRequestProperty("User-Agent", "Ambi-Android/${BuildConfig.VERSION_NAME}")
+                        conn.setRequestProperty("Accept", "text/html")
+                        val code = conn.responseCode
+                        if (code in 300..399) {
+                            val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+                            if (loc.isEmpty()) error("HTTP $code")
+                            val resolved = URL(url, loc)
+                            if (!resolved.protocol.equals("https", ignoreCase = true) ||
+                                !resolved.host.equals("github.com", ignoreCase = true)
+                            ) {
+                                error("Недопустимый redirect host")
+                            }
+                            currentUrl = resolved.toString()
+                        } else if (code in 200..299) {
+                            return currentUrl
+                        } else {
+                            error("HTTP $code")
+                        }
+                    } finally {
+                        runCatching { conn?.disconnect() }
+                    }
+                }
+                error("Слишком много перенаправлений")
+            } catch (t: Throwable) {
+                lastErr = t
+            }
+        }
+        throw lastErr ?: IllegalStateException("Не удалось подключиться к GitHub")
     }
 
     suspend fun downloadApk(context: Context, info: AndroidUpdateInfo, mixedPort: Int?): File =

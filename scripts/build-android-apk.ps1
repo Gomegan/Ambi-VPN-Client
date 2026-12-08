@@ -91,9 +91,14 @@ if (-not (Test-Path $ReleaseApkSrc)) {
     throw "Expected release APK was not produced: $ReleaseApkSrc"
 }
 
+$GradleBuildPath = Join-Path $AndroidDir "app\build.gradle.kts"
+$GradleText = Get-Content -LiteralPath $GradleBuildPath -Raw
+$VerMatch = [regex]::Match($GradleText, 'versionName\s*=\s*"([^"]+)"')
+$AndroidVersion = if ($VerMatch.Success) { $VerMatch.Groups[1].Value.Trim() } else { "1.0.4" }
+
 $DistAndroidDir = Join-Path $RepoRoot "dist-release\android"
 New-Item -ItemType Directory -Force -Path $DistAndroidDir | Out-Null
-$ReleaseApkDst = Join-Path $DistAndroidDir "Ambi-1.0.0-android-arm64-v8a.apk"
+$ReleaseApkDst = Join-Path $DistAndroidDir "Ambi-$AndroidVersion-android-arm64-v8a.apk"
 Copy-Item $ReleaseApkSrc $ReleaseApkDst -Force
 
 $BuildToolsDir = Join-Path $env:ANDROID_HOME "build-tools\35.0.1"

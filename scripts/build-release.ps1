@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$Version = "1.0.3",
+    [string]$Version = "1.0.4",
     [switch]$SkipCargoBuild,
     [string]$NsisPath = ""
 )
@@ -105,7 +105,19 @@ foreach ($b in @("sing-box.exe", "xray.exe", "wintun.dll")) {
 }
 
 # Initial rule-sets and user rule templates
-foreach ($r in @("geoip-ru.srs", "geosite-category-ru.srs", "user-direct.json", "user-eu.json", "user-us.json", "user-block.json")) {
+foreach ($r in @(
+    "geoip-ru.srs",
+    "geosite-category-ru.srs",
+    "geosite-category-gov-ru.srs",
+    "geosite-category-bank-ru.srs",
+    "geosite-category-ecommerce-ru.srs",
+    "geosite-category-education-ru.srs",
+    "geosite-category-media-ru.srs",
+    "user-direct.json",
+    "user-eu.json",
+    "user-us.json",
+    "user-block.json"
+)) {
     $src = Join-Path $Root "rules\$r"
     if (-not (Test-Path -LiteralPath $src)) {
         throw "Отсутствует файл правил: $src"

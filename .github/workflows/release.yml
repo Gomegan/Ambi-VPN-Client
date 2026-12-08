@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 1.0.3)'
+        description: 'Release version (e.g. 1.0.4)'
         required: false
-        default: '1.0.3'
+        default: '1.0.4'
 
 permissions:
   contents: write
@@ -37,7 +37,7 @@ jobs:
           } elseif ('${{ github.event.inputs.version }}' -ne '') {
             $ver = '${{ github.event.inputs.version }}'
           } else {
-            $ver = '1.0.3'
+            $ver = '1.0.4'
           }
           "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
