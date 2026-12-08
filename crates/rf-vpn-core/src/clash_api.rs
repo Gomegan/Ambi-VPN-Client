@@ -272,6 +272,42 @@ pub async fn apply_selector_plan_via_clash(
         .unwrap_or(0))
 }
 
+#[derive(Debug, Deserialize)]
+struct DelayProbeResponse {
+    #[serde(default)]
+    delay: u64,
+}
+
+/// Probes a Clash proxy group or outbound via `GET /proxies/{group}/delay` and returns `true`
+/// when sing-box reports a positive latency within `timeout_ms`.
+pub async fn probe_proxy_group_delay(ctrl: &ControlInfo, group: &str, timeout_ms: u64) -> bool {
+    let client_timeout_secs = ((timeout_ms / 1000) + 2).max(3);
+    let Ok(client) = build_clash_client(Some(client_timeout_secs)) else {
+        return false;
+    };
+    let url = format!(
+        "http://127.0.0.1:{}/proxies/{}/delay?timeout={}&url=https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
+        ctrl.clash_port,
+        encode_uri_segment(group),
+        timeout_ms
+    );
+    let Ok(resp) = client
+        .get(url)
+        .bearer_auth(&ctrl.clash_secret)
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    resp.json::<DelayProbeResponse>()
+        .await
+        .map(|d| d.delay > 0)
+        .unwrap_or(false)
+}
+
 /// Reads newline-delimited JSON ticks (`{"up":u64,"down":u64}`) from sing-box 1.12 Clash API
 /// `GET /traffic` HTTP stream until cancelled or disconnected.
 pub async fn stream_clash_traffic<F>(

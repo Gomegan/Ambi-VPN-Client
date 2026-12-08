@@ -1,11 +1,10 @@
-use crate::icons::{ai_star_svg, globe_route_svg};
-use iced::widget::svg::Handle;
+use crate::icons::{AI_STAR_SVG, GLOBE_ROUTE_SVG};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-static FLAG_CACHE: OnceLock<HashMap<&'static str, Handle>> = OnceLock::new();
+static FLAG_CACHE: OnceLock<HashMap<&'static str, &'static [u8]>> = OnceLock::new();
 
-fn build_flag_cache() -> HashMap<&'static str, Handle> {
+fn build_flag_cache() -> HashMap<&'static str, &'static [u8]> {
     let entries: &[(&'static str, &'static [u8])] = &[
         ("AE", include_bytes!("../assets/flags/ae.svg")),
         ("AL", include_bytes!("../assets/flags/al.svg")),
@@ -53,22 +52,22 @@ fn build_flag_cache() -> HashMap<&'static str, Handle> {
     ];
     let mut map = HashMap::with_capacity(entries.len());
     for &(code, bytes) in entries {
-        map.insert(code, Handle::from_memory(bytes));
+        map.insert(code, bytes);
     }
     map
 }
 
-pub fn flag_svg(country_code: &str, fallback_ai: bool) -> Handle {
+pub fn flag_svg_bytes(country_code: &str, fallback_ai: bool) -> &'static [u8] {
     let norm = match country_code.trim().to_ascii_uppercase().as_str() {
         "UK" => "GB".to_string(),
         other => other.to_string(),
     };
     let cache = FLAG_CACHE.get_or_init(build_flag_cache);
-    if let Some(handle) = cache.get(norm.as_str()) {
-        handle.clone()
+    if let Some(bytes) = cache.get(norm.as_str()) {
+        bytes
     } else if fallback_ai {
-        ai_star_svg()
+        AI_STAR_SVG
     } else {
-        globe_route_svg()
+        GLOBE_ROUTE_SVG
     }
 }

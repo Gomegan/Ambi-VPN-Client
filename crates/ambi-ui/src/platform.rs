@@ -150,14 +150,14 @@ pub fn apply_win32_window_chrome(hwnd_raw: isize, scale_factor: f32) {
             &dark as *const i32 as *const _,
             std::mem::size_of::<i32>() as u32,
         );
-        let caption_bgr: u32 = 0x0014_1212; // #121214
+        let caption_bgr: u32 = 0x000F_0D0D; // #0d0d0f
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWINDOWATTRIBUTE(35), // DWMWA_CAPTION_COLOR
             &caption_bgr as *const u32 as *const _,
             std::mem::size_of::<u32>() as u32,
         );
-        let text_bgr: u32 = 0x00EC_E8E6; // #e6e8ec
+        let text_bgr: u32 = 0x00F6_F2F0; // #f0f2f6
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWINDOWATTRIBUTE(36), // DWMWA_TEXT_COLOR
@@ -216,13 +216,9 @@ pub fn apply_win32_window_chrome(hwnd_raw: isize, scale_factor: f32) {
     }
 }
 
-pub fn apply_win32_chrome_to_iced_window(window: &dyn iced::Window) {
-    use iced::window::raw_window_handle::RawWindowHandle;
-    if let Ok(handle) = window.window_handle() {
-        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-            apply_win32_window_chrome(win32.hwnd.get(), 1.0);
-        }
-    }
+pub fn apply_win32_chrome_to_tao_window(window: &tao::window::Window) {
+    use tao::platform::windows::WindowExtWindows;
+    apply_win32_window_chrome(window.hwnd(), window.scale_factor() as f32);
 }
 
 pub fn is_autostart_enabled() -> bool {

@@ -745,3 +745,21 @@ pub fn render_ambi_tray_rgba(waking: bool, gill_rgb: [u8; 3]) -> Vec<u8> {
 
     rgba
 }
+
+pub fn get_app_icon_png(exe_name: &str, cache: &Mutex<AppIconCache>) -> Option<Vec<u8>> {
+    let key = exe_name.trim().trim_matches('"').to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let map = fetch_app_icons_batch_rgba(vec![key.clone()], cache);
+    let rgba = map.get(&key)?.as_ref()?;
+    let mut out = Vec::with_capacity(2048);
+    {
+        let mut encoder = png::Encoder::new(&mut out, ICON_SIZE as u32, ICON_SIZE as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(rgba).ok()?;
+    }
+    Some(out)
+}

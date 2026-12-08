@@ -12,12 +12,15 @@ path = "src/main.rs"
 [dependencies]
 rf-vpn-core = { path = "../rf-vpn-core" }
 base64 = { workspace = true }
-iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "tokio", "svg", "image", "crisp"] }
+clipboard-win = "5.4"
+png = "0.17"
 rfd = "0.18.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
+tao = "0.38"
 tokio = { workspace = true }
 url = { workspace = true }
+wry = "0.58"
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

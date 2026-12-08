@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Ambi</title>
+  <link rel="stylesheet" href="http://ambi.localhost/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <img id="brand-mascot" class="brand-mascot" src="http://ambi.localhost/mascot/off.svg" width="30" height="20" alt="">
+        <span class="brand-name">Ambi</span>
+      </div>
+
+      <nav class="nav" aria-label="Разделы">
+        <button type="button" class="nav-btn is-active" data-tab="connect">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></svg>
+          <span>Подключение</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="servers">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="6.5" cy="6.5" r="1" fill="currentColor"/><circle cx="6.5" cy="17.5" r="1" fill="currentColor"/></svg>
+          <span>Серверы и подписки</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="apps">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>Программы и сайты</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="settings">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Настройки</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-line">
+          <span id="sidebar-dot" class="status-dot"></span>
+          <span id="sidebar-status" class="status-text">Отключено</span>
+        </div>
+        <div id="sidebar-mode" class="status-sub">Режим: TUN</div>
+        <div id="sidebar-speed" class="status-speed">↓ 0 Б/с &nbsp; ↑ 0 Б/с</div>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <div id="update-banner" class="top-banner" hidden>
+        <span id="update-banner-text" class="top-banner-text"></span>
+        <button id="update-banner-btn" type="button" class="btn btn-primary btn-sm">Обновить</button>
+        <button id="update-banner-close" type="button" class="btn-icon" aria-label="Скрыть">×</button>
+      </div>
+
+      <div id="toast-bar" class="toast-bar" aria-live="polite" hidden>
+        <span id="toast-text" class="toast-text"></span>
+        <button id="toast-close" type="button" class="btn-icon" aria-label="Закрыть">×</button>
+      </div>
+
+      <main id="main-scroll" class="main-scroll">
+        <section id="tab-connect" class="tab-panel"></section>
+        <section id="tab-servers" class="tab-panel" hidden></section>
+        <section id="tab-apps" class="tab-panel" hidden></section>
+        <section id="tab-settings" class="tab-panel" hidden></section>
+      </main>
+    </div>
+  </div>
+
+  <dialog id="app-dialog" closedby="any" aria-labelledby="dialog-title">
+    <div class="dialog-header">
+      <h2 id="dialog-title" class="dialog-title"></h2>
+      <button id="dialog-close" type="button" class="btn-icon" aria-label="Закрыть">×</button>
+    </div>
+    <div id="dialog-body" class="dialog-body"></div>
+  </dialog>
+
+  <script src="http://ambi.localhost/app.js"></script>
+</body>
+</html>

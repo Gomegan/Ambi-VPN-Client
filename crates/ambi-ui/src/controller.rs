@@ -13,7 +13,8 @@ use rf_vpn_core::backup::{
     BackupImportSummary,
 };
 use rf_vpn_core::clash_api::{
-    apply_selector_plan_via_clash, close_connections_for_domain, get_proxies_state,
+    apply_selector_plan_via_clash, close_connections_by_chains, close_connections_for_domain,
+    get_proxies_state, probe_proxy_group_delay, select_proxy_group,
 };
 use rf_vpn_core::conflicts::{detect_tun_conflicts, resolve_conflicts_system, ConflictReport};
 use rf_vpn_core::geo_update::{read_geo_rules_updated_at, update_rf_geo_databases};
@@ -70,7 +71,7 @@ impl Drop for BusyGuard<'_> {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct DomainRulesView {
     pub direct: Vec<String>,
     pub eu: Vec<String>,
@@ -78,14 +79,14 @@ pub struct DomainRulesView {
     pub block: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SubscriptionQuotaView {
     pub used_bytes: u64,
     pub total_bytes: u64,
     pub expire_at: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SubscriptionPublicView {
     pub id: String,
     pub name: String,
@@ -107,7 +108,7 @@ pub struct ResolvedRoutesCache {
     pub ai_now: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct DiagnosticsLogs {
     pub runner_log: String,
     pub singbox_log: String,
@@ -116,7 +117,7 @@ pub struct DiagnosticsLogs {
     pub report_text: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct AppSnapshot {
     pub connected: bool,
     pub busy: bool,
@@ -126,6 +127,7 @@ pub struct AppSnapshot {
     pub stack: TunStack,
     pub route_policy: RoutePolicy,
     pub active_scenario: TrafficScenario,
+    pub auto_failover_bypass: bool,
     pub selected_main_tag: Option<String>,
     pub selected_bypass_tag: Option<String>,
     pub selected_ai_tag: Option<String>,
@@ -176,6 +178,8 @@ pub struct SharedApp {
     pub resolved_routes: Mutex<ResolvedRoutesCache>,
     pub traffic_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub traffic_stats: Mutex<(u64, u64)>,
+    pub failover_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    pub auto_failover_bypass: AtomicBool,
     pub app_icons_cache: Mutex<AppIconCache>,
     pub adapter_summary_cache: Mutex<Option<String>>,
     pub service_available_cache: Mutex<Option<(Instant, bool)>>,
@@ -305,6 +309,8 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
         stack: st.stack,
         route_policy: st.route_policy,
         active_scenario: st.active_scenario,
+        auto_failover_bypass: ctrl.is_some()
+            && shared.auto_failover_bypass.load(Ordering::Relaxed),
         selected_main_tag: st.selected_main_tag.clone(),
         selected_bypass_tag: st.selected_bypass_tag.clone(),
         selected_ai_tag: st.selected_ai_tag.clone(),
@@ -446,11 +452,15 @@ pub async fn connect_vpn_with_conflict_plan(
             let mut s = load_state(&sh_block.paths);
             let m = mode.unwrap_or(s.mode);
             s.mode = m;
+            if s.selected_bypass_tag.is_none() {
+                s.active_scenario = TrafficScenario::Normal;
+            }
             let (nodes, plan) = compute_plan_for_state(&sh_block.paths, &s)?;
             validate_bypass_plan_available(&nodes, &s, &plan)?;
             save_state(&sh_block.paths, &s)?;
             (s, m)
         };
+        sh_block.auto_failover_bypass.store(false, Ordering::SeqCst);
         if read_active_control(&sh_block.paths).is_some() {
             stop_active(&sh_block.paths)?;
             std::thread::sleep(Duration::from_millis(200));
@@ -582,6 +592,10 @@ pub async fn disconnect_vpn(shared: Arc<SharedApp>) -> Result<(), String> {
         if let Some(prev) = lock_or_recover(&sh_block.traffic_cancel).take() {
             prev.store(true, Ordering::SeqCst);
         }
+        sh_block.auto_failover_bypass.store(false, Ordering::SeqCst);
+        if let Some(prev) = lock_or_recover(&sh_block.failover_cancel).take() {
+            prev.store(true, Ordering::SeqCst);
+        }
         stop_res
     })
     .await
@@ -593,66 +607,138 @@ pub async fn disconnect_vpn(shared: Arc<SharedApp>) -> Result<(), String> {
     res
 }
 
-pub async fn validate_and_apply_scenario(
-    shared: Arc<SharedApp>,
-    scenario: TrafficScenario,
-) -> Result<(), String> {
-    *lock_or_recover(&shared.last_error) = None;
-    let Some(ctrl) = check_live_control(&shared.paths) else {
-        let _g = shared.lock_state();
-        let mut s = load_state(&shared.paths);
-        s.active_scenario = scenario;
-        return save_state(&shared.paths, &s);
-    };
-
-    let plan = {
-        let _g = shared.lock_state();
-        let mut s = load_state(&shared.paths);
-        s.active_scenario = scenario;
-        let (nodes, plan) = compute_plan_for_state(&shared.paths, &s)?;
-        validate_bypass_plan_available(&nodes, &s, &plan)?;
-        plan
-    };
-
-    apply_selector_plan_via_clash(&ctrl, &plan).await?;
-    refresh_clash_resolved_routes(&shared, &ctrl).await;
-
-    {
-        let _g = shared.lock_state();
-        let mut s = load_state(&shared.paths);
-        s.active_scenario = scenario;
-        save_state(&shared.paths, &s)?;
+pub fn stop_auto_failover_watcher(shared: &SharedApp) {
+    if let Some(prev) = lock_or_recover(&shared.failover_cancel).take() {
+        prev.store(true, Ordering::SeqCst);
     }
+    shared.auto_failover_bypass.store(false, Ordering::SeqCst);
+}
 
-    Ok(())
+pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) {
+    {
+        let guard = lock_or_recover(&shared.failover_cancel);
+        if guard.is_some() {
+            return;
+        }
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    *lock_or_recover(&shared.failover_cancel) = Some(Arc::clone(&cancel));
+
+    let ctrl_c = ctrl.clone();
+    let sh = Arc::clone(shared);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        while !cancel.load(Ordering::Relaxed) && !sh.exit_requested.load(Ordering::Relaxed) {
+            let should_check = {
+                let _g = sh.lock_state();
+                let s = load_state(&sh.paths);
+                s.selected_main_tag.is_none()
+                    && s.selected_bypass_tag.is_none()
+                    && s.active_scenario == TrafficScenario::Normal
+            };
+            if should_check {
+                if let Ok(proxies) = get_proxies_state(&ctrl_c).await {
+                    if proxies.contains_key("auto-bypass") && proxies.contains_key("auto-eu") {
+                        let eu_ok = probe_proxy_group_delay(&ctrl_c, "auto-eu", 5000).await;
+                        let in_failover = sh.auto_failover_bypass.load(Ordering::Relaxed);
+                        if !in_failover && !eu_ok {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if !probe_proxy_group_delay(&ctrl_c, "auto-eu", 5000).await
+                                && select_proxy_group(&ctrl_c, "proxy-eu", "auto-bypass")
+                                    .await
+                                    .is_ok()
+                            {
+                                if proxies.contains_key("proxy-ai") {
+                                    let _ = select_proxy_group(&ctrl_c, "proxy-ai", "auto-bypass")
+                                        .await;
+                                }
+                                if proxies.contains_key("proxy-voice") {
+                                    let _ =
+                                        select_proxy_group(&ctrl_c, "proxy-voice", "auto-bypass")
+                                            .await;
+                                }
+                                let _ = close_connections_by_chains(
+                                    &ctrl_c,
+                                    &["proxy-eu", "proxy-ai", "proxy-voice"],
+                                )
+                                .await;
+                                sh.auto_failover_bypass.store(true, Ordering::SeqCst);
+                                refresh_clash_resolved_routes(&sh, &ctrl_c).await;
+                            }
+                        } else if in_failover && eu_ok {
+                            let plan_opt = {
+                                let _g = sh.lock_state();
+                                let s = load_state(&sh.paths);
+                                compute_plan_for_state(&sh.paths, &s).ok().map(|(_, p)| p)
+                            };
+                            if let Some(plan) = plan_opt {
+                                if select_proxy_group(&ctrl_c, "proxy-eu", &plan.eu_target)
+                                    .await
+                                    .is_ok()
+                                {
+                                    if proxies.contains_key("proxy-ai") {
+                                        let _ = select_proxy_group(
+                                            &ctrl_c,
+                                            "proxy-ai",
+                                            &plan.ai_target,
+                                        )
+                                        .await;
+                                    }
+                                    if proxies.contains_key("proxy-voice") {
+                                        let _ = select_proxy_group(
+                                            &ctrl_c,
+                                            "proxy-voice",
+                                            &plan.voice_target,
+                                        )
+                                        .await;
+                                    }
+                                    let _ = close_connections_by_chains(
+                                        &ctrl_c,
+                                        &["proxy-eu", "proxy-ai", "proxy-voice"],
+                                    )
+                                    .await;
+                                    sh.auto_failover_bypass.store(false, Ordering::SeqCst);
+                                    refresh_clash_resolved_routes(&sh, &ctrl_c).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for _ in 0..90 {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        *lock_or_recover(&sh.failover_cancel) = None;
+    });
 }
 
 pub async fn select_main_node_impl(
     shared: Arc<SharedApp>,
     target_tag: Option<String>,
-    scenario_override: Option<TrafficScenario>,
+    _scenario_override: Option<TrafficScenario>,
 ) -> Result<(), String> {
     *lock_or_recover(&shared.last_error) = None;
     let ctrl = check_live_control(&shared.paths);
     if target_tag.is_none() && ctrl.is_none() {
         let _g = shared.lock_state();
         let mut s = load_state(&shared.paths);
-        if let Some(sc) = scenario_override {
-            s.active_scenario = sc;
-        }
-        match s.active_scenario {
-            TrafficScenario::Normal => s.selected_main_tag = None,
-            TrafficScenario::Bypass => s.selected_bypass_tag = None,
-        }
+        s.active_scenario = TrafficScenario::Normal;
+        s.selected_main_tag = None;
+        s.selected_bypass_tag = None;
+        shared.auto_failover_bypass.store(false, Ordering::SeqCst);
         return save_state(&shared.paths, &s);
     }
 
     let plan = {
         let _g = shared.lock_state();
         let mut s = load_state(&shared.paths);
-        if let Some(sc) = scenario_override {
-            s.active_scenario = sc;
-        }
         let (nodes, _) = resolve_nodes_from_state(&shared.paths, &s)?;
         if let Some(ref tag) = target_tag {
             let Some(node) = nodes
@@ -662,37 +748,25 @@ pub async fn select_main_node_impl(
                 return Err("Выбранный сервер не найден".to_string());
             };
             if node.role == NodeRole::Bypass {
-                if scenario_override == Some(TrafficScenario::Normal) {
-                    return Err(
-                        "Сервер обхода блокировок нельзя выбрать в обычном режиме".to_string(),
-                    );
-                }
+                s.active_scenario = TrafficScenario::Bypass;
                 s.selected_bypass_tag = Some(tag.clone());
+                s.selected_main_tag = None;
             } else {
-                if scenario_override == Some(TrafficScenario::Bypass) {
-                    return Err(
-                        "В режиме обхода блокировок выберите сервер с ролью «Обход»".to_string(),
-                    );
-                }
+                s.active_scenario = TrafficScenario::Normal;
                 s.selected_main_tag = Some(tag.clone());
+                s.selected_bypass_tag = None;
             }
         } else {
-            match s.active_scenario {
-                TrafficScenario::Normal => s.selected_main_tag = None,
-                TrafficScenario::Bypass => s.selected_bypass_tag = None,
-            }
+            s.active_scenario = TrafficScenario::Normal;
+            s.selected_main_tag = None;
+            s.selected_bypass_tag = None;
         }
         let plan = build_selector_plan(&nodes, &s)?;
-        if s.active_scenario == TrafficScenario::Bypass
-            && target_tag.is_none()
-            && !plan.has_auto_bypass
-        {
-            return Err("Нет основных безлимитных узлов для авто-обхода".to_string());
-        }
         save_state(&shared.paths, &s)?;
         plan
     };
 
+    shared.auto_failover_bypass.store(false, Ordering::SeqCst);
     if let Some(ctrl) = ctrl {
         apply_selector_plan_via_clash(&ctrl, &plan).await?;
         refresh_clash_resolved_routes(&shared, &ctrl).await;
@@ -718,17 +792,11 @@ pub async fn select_ai_node_impl(
         let mut s = load_state(&shared.paths);
         let (nodes, _) = resolve_nodes_from_state(&shared.paths, &s)?;
         if let Some(ref tag) = target_tag {
-            let Some(node) = nodes
+            if !nodes
                 .iter()
-                .find(|n| n.tag == *tag && n.role != NodeRole::Direct)
-            else {
+                .any(|n| n.tag == *tag && n.role != NodeRole::Direct)
+            {
                 return Err("Выбранный сервер для ИИ не найден".to_string());
-            };
-            if s.active_scenario == TrafficScenario::Normal && node.role == NodeRole::Bypass {
-                return Err(
-                    "Сервер обхода блокировок нельзя назначить на ИИ в обычном режиме"
-                        .to_string(),
-                );
             }
         }
         s.selected_ai_tag = target_tag;

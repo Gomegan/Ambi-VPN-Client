@@ -14,7 +14,6 @@ use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::sync::mpsc::UnboundedSender;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -53,8 +52,6 @@ const ID_VAR_B: usize = 1007;
 const ID_ZASH: usize = 1008;
 const ID_RESET: usize = 1009;
 const ID_EXIT: usize = 1010;
-const ID_SCEN_NORMAL: usize = 1011;
-const ID_SCEN_BYPASS: usize = 1012;
 
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
@@ -62,7 +59,6 @@ pub enum TrayCommand {
     OpenDeeplink(String),
     Connect(AppMode),
     Disconnect,
-    SetScenario(TrafficScenario),
     SetPolicy(RoutePolicy),
     OpenZashboard,
     ResetNetwork,
@@ -135,7 +131,7 @@ fn create_badge_hicon(waking: bool, gill_rgb: [u8; 3]) -> Result<HICON, String> 
 
 struct NativeTray {
     shared: Arc<SharedApp>,
-    tx: UnboundedSender<TrayCommand>,
+    on_command: Box<dyn Fn(TrayCommand) + Send + Sync>,
     icon_off: HICON,
     icon_normal: HICON,
     icon_bypass: HICON,
@@ -168,12 +164,14 @@ impl NativeTray {
         }
         let ctrl = read_active_vpn_control(&self.shared.paths);
         let is_busy = self.shared.busy.load(Ordering::Relaxed);
+        let failover = self.shared.auto_failover_bypass.load(Ordering::Relaxed);
         let scenario = {
             let _g = self.shared.lock_state();
             load_state(&self.shared.paths).active_scenario
         };
+        let is_bypass = failover || scenario == TrafficScenario::Bypass;
         let key = match &ctrl {
-            Some(c) => format!("on:{:?}:{:?}:{is_busy}", c.mode, scenario),
+            Some(c) => format!("on:{:?}:{is_bypass}:{is_busy}", c.mode),
             None => format!("off:{is_busy}"),
         };
         if key == self.last_visual_key {
@@ -184,19 +182,16 @@ impl NativeTray {
         let (hicon, tip) = if is_busy {
             (self.icon_bypass, "Ambi — Переключение…".to_string())
         } else if let Some(c) = ctrl {
-            let scen = if scenario == TrafficScenario::Bypass {
-                "Обход"
-            } else {
-                "Обычный"
-            };
-            let ic = if scenario == TrafficScenario::Bypass {
+            let ic = if is_bypass {
                 self.icon_bypass
             } else {
                 self.icon_normal
             };
-            match c.mode {
-                AppMode::Tun => (ic, format!("Ambi — Подключено ({scen})")),
-                AppMode::Proxy => (ic, format!("Ambi — Proxy ({scen})")),
+            match (c.mode, is_bypass) {
+                (AppMode::Tun, true) => (ic, "Ambi — Подключено (Автообход)".to_string()),
+                (AppMode::Tun, false) => (ic, "Ambi — Подключено".to_string()),
+                (AppMode::Proxy, true) => (ic, "Ambi — Proxy (Автообход)".to_string()),
+                (AppMode::Proxy, false) => (ic, "Ambi — Proxy".to_string()),
             }
         } else {
             (self.icon_off, "Ambi — Отключено".to_string())
@@ -224,17 +219,17 @@ impl NativeTray {
         let ctrl = read_active_vpn_control(&self.shared.paths);
         let is_busy = self.shared.busy.load(Ordering::Relaxed);
 
+        let is_bypass = self.shared.auto_failover_bypass.load(Ordering::Relaxed)
+            || st.active_scenario == TrafficScenario::Bypass;
+
         let status_label = if is_busy {
             "Статус: Переключение…".to_string()
         } else if let Some(c) = &ctrl {
-            let scen = if st.active_scenario == TrafficScenario::Bypass {
-                "Обход"
-            } else {
-                "Обычный"
-            };
-            match c.mode {
-                AppMode::Tun => format!("Статус: TUN ({scen})"),
-                AppMode::Proxy => format!("Статус: Proxy ({scen})"),
+            match (c.mode, is_bypass) {
+                (AppMode::Tun, true) => "Статус: TUN (Автообход)".to_string(),
+                (AppMode::Tun, false) => "Статус: TUN".to_string(),
+                (AppMode::Proxy, true) => "Статус: Proxy (Автообход)".to_string(),
+                (AppMode::Proxy, false) => "Статус: Proxy".to_string(),
             }
         } else {
             "Статус: Отключено".to_string()
@@ -255,22 +250,6 @@ impl NativeTray {
             append_item(hmenu, ID_TUN, "Подключить (TUN)", tun_enabled, false);
             append_item(hmenu, ID_PROXY, "Подключить (System Proxy)", proxy_enabled, false);
             append_item(hmenu, ID_STOP, "Отключить VPN", stop_enabled, false);
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-
-            append_item(
-                hmenu,
-                ID_SCEN_NORMAL,
-                "Режим: Обычный",
-                !is_busy,
-                st.active_scenario == TrafficScenario::Normal,
-            );
-            append_item(
-                hmenu,
-                ID_SCEN_BYPASS,
-                "Режим: Обход блокировок",
-                !is_busy,
-                st.active_scenario == TrafficScenario::Bypass,
-            );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
             append_item(
@@ -317,8 +296,6 @@ impl NativeTray {
             ID_TUN => Some(TrayCommand::Connect(AppMode::Tun)),
             ID_PROXY => Some(TrayCommand::Connect(AppMode::Proxy)),
             ID_STOP => Some(TrayCommand::Disconnect),
-            ID_SCEN_NORMAL => Some(TrayCommand::SetScenario(TrafficScenario::Normal)),
-            ID_SCEN_BYPASS => Some(TrayCommand::SetScenario(TrafficScenario::Bypass)),
             ID_VAR_A => Some(TrayCommand::SetPolicy(RoutePolicy::VariantA)),
             ID_VAR_B => Some(TrayCommand::SetPolicy(RoutePolicy::VariantB)),
             ID_ZASH => Some(TrayCommand::OpenZashboard),
@@ -332,7 +309,7 @@ impl NativeTray {
             _ => None,
         };
         if let Some(c) = cmd {
-            let _ = self.tx.send(c);
+            (self.on_command)(c);
         }
     }
 }
@@ -374,7 +351,7 @@ unsafe extern "system" fn tray_wnd_proc(
             return LRESULT(0);
         }
         if msg == app.show_window_msg && app.show_window_msg != 0 {
-            let _ = app.tx.send(TrayCommand::ShowWindow);
+            (app.on_command)(TrayCommand::ShowWindow);
             return LRESULT(0);
         }
         match msg {
@@ -394,7 +371,7 @@ unsafe extern "system" fn tray_wnd_proc(
                         if let Ok(s) = std::str::from_utf8(slice) {
                             let trimmed = s.trim();
                             if is_supported_deeplink(trimmed) {
-                                let _ = app.tx.send(TrayCommand::OpenDeeplink(trimmed.to_string()));
+                                (app.on_command)(TrayCommand::OpenDeeplink(trimmed.to_string()));
                                 return LRESULT(1);
                             }
                         }
@@ -405,7 +382,7 @@ unsafe extern "system" fn tray_wnd_proc(
             WM_APP_TRAY => {
                 let ev = (lparam.0 & 0xFFFF) as u32;
                 if ev == WM_LBUTTONUP {
-                    let _ = app.tx.send(TrayCommand::ShowWindow);
+                    (app.on_command)(TrayCommand::ShowWindow);
                 } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                     app.show_context_menu(hwnd);
                 }
@@ -436,7 +413,7 @@ unsafe extern "system" fn tray_wnd_proc(
                             let _ = clear_system_proxy();
                         }
                     }
-                    let _ = app.tx.send(TrayCommand::ExitApp);
+                    (app.on_command)(TrayCommand::ExitApp);
                 }
                 return LRESULT(0);
             }
@@ -457,7 +434,11 @@ unsafe extern "system" fn tray_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-pub fn spawn_win32_tray(shared: Arc<SharedApp>, tx: UnboundedSender<TrayCommand>) {
+pub fn spawn_win32_tray<F>(shared: Arc<SharedApp>, on_command: F)
+where
+    F: Fn(TrayCommand) + Send + Sync + 'static,
+{
+    let on_command: Box<dyn Fn(TrayCommand) + Send + Sync> = Box::new(on_command);
     std::thread::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -506,7 +487,7 @@ pub fn spawn_win32_tray(shared: Arc<SharedApp>, tx: UnboundedSender<TrayCommand>
             let show_msg = RegisterWindowMessageW(PCWSTR(wide(SHOW_MAIN_WINDOW_MSG_NAME).as_ptr()));
             let state = Box::new(NativeTray {
                 shared,
-                tx,
+                on_command,
                 icon_off,
                 icon_normal,
                 icon_bypass,
