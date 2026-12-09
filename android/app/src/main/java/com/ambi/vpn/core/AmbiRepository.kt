@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
+import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
 
@@ -400,9 +401,12 @@ class AmbiRepository private constructor(private val appContext: Context) {
         return snap
     }
 
-    private suspend fun <T> withEphemeralProxyFallback(block: suspend () -> T): T {
+    private suspend fun <T> withEphemeralProxyFallback(block: suspend () -> T): T =
+        withEphemeralProxyPortFallback { _ -> block() }
+
+    private suspend fun <T> withEphemeralProxyPortFallback(block: suspend (Int?) -> T): T {
         val firstErr = try {
-            return block()
+            return block(null)
         } catch (t: Throwable) {
             t
         }
@@ -414,29 +418,32 @@ class AmbiRepository private constructor(private val appContext: Context) {
 
         var startedEphemeral = false
         var ephemeralClashPort: Int? = null
-        return try {
-            val plan = AmbiCoreBridge.prepareTunnel(mode = AppModes.PROXY, scanOnly = true)
-            ephemeralClashPort = plan.clashPort
-            val directDns = _snapshot.value?.directDns?.ifBlank { "77.88.8.8" } ?: "77.88.8.8"
-            val intent = Intent(appContext, AmbiVpnService::class.java).apply {
-                action = ServiceIpcContract.ACTION_START_SCAN_CORE
-                putExtra(ServiceIpcContract.EXTRA_PLAN_JSON, AmbiJson.encodeToString(plan))
-                putExtra(ServiceIpcContract.EXTRA_DIRECT_DNS, directDns)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                appContext.startForegroundService(intent)
-            } else {
-                appContext.startService(intent)
-            }
-            startedEphemeral = true
-            val ready = waitForLocalPort(plan.mixedPort, timeoutMs = 10_000L, abortOnTunnelError = true)
-            if (!ready) {
+        try {
+            val mixedPort = try {
+                val plan = AmbiCoreBridge.prepareTunnel(mode = AppModes.PROXY, scanOnly = true)
+                ephemeralClashPort = plan.clashPort
+                val directDns = _snapshot.value?.directDns?.ifBlank { "77.88.8.8" } ?: "77.88.8.8"
+                val intent = Intent(appContext, AmbiVpnService::class.java).apply {
+                    action = ServiceIpcContract.ACTION_START_SCAN_CORE
+                    putExtra(ServiceIpcContract.EXTRA_PLAN_JSON, AmbiJson.encodeToString(plan))
+                    putExtra(ServiceIpcContract.EXTRA_DIRECT_DNS, directDns)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appContext.startForegroundService(intent)
+                } else {
+                    appContext.startService(intent)
+                }
+                startedEphemeral = true
+                val ready = waitForLocalPort(plan.mixedPort, timeoutMs = 10_000L, abortOnTunnelError = true)
+                if (!ready) {
+                    throw firstErr
+                }
+                delay(400L)
+                plan.mixedPort
+            } catch (_: Throwable) {
                 throw firstErr
             }
-            delay(400L)
-            block()
-        } catch (_: Throwable) {
-            throw firstErr
+            return block(mixedPort)
         } finally {
             if (startedEphemeral) {
                 stopScanCoreOnly(ephemeralClashPort)
@@ -523,6 +530,40 @@ class AmbiRepository private constructor(private val appContext: Context) {
         val res = AmbiCoreBridge.updateGeoRules()
         runCatching { refreshSnapshot(refreshLive = false) }
         return res
+    }
+
+    private suspend fun resolveActiveVpnMixedPort(): Int? {
+        val liveSnap = runCatching { AmbiCoreBridge.getSnapshot(false) }.getOrNull()
+        if (liveSnap != null) {
+            _snapshot.value = liveSnap
+            syncTunnelStateFromSnapshot(liveSnap)
+        }
+        val snap = liveSnap ?: _snapshot.value
+        return snap?.takeIf { it.tunnelRunning && !it.scanOnly && (it.mixedPort ?: 0) > 0 }?.mixedPort
+    }
+
+    suspend fun checkForUpdate(allowEphemeralFallback: Boolean): AndroidUpdateInfo? {
+        val activePort = resolveActiveVpnMixedPort()
+        return if (activePort != null) {
+            AppUpdater.checkForUpdate(activePort)
+        } else if (allowEphemeralFallback) {
+            withEphemeralProxyPortFallback { ephemeralPort ->
+                AppUpdater.checkForUpdate(ephemeralPort)
+            }
+        } else {
+            AppUpdater.checkForUpdate(null)
+        }
+    }
+
+    suspend fun downloadUpdateApk(info: AndroidUpdateInfo): File {
+        val activePort = resolveActiveVpnMixedPort()
+        return if (activePort != null) {
+            AppUpdater.downloadApk(appContext, info, activePort)
+        } else {
+            withEphemeralProxyPortFallback { ephemeralPort ->
+                AppUpdater.downloadApk(appContext, info, ephemeralPort)
+            }
+        }
     }
 
     suspend fun startScan(kind: String? = null, nodeTag: String? = null) {

@@ -222,7 +222,7 @@ private fun AmbiAppShell(
         if (updateChecking || updateInstalling) return
         updateChecking = true
         scope.launch {
-            runCatching { AppUpdater.checkForUpdate(snapshot?.mixedPort) }
+            runCatching { repository.checkForUpdate(allowEphemeralFallback = manual) }
                 .onSuccess { info ->
                     updateChecking = false
                     availableUpdate = info
@@ -247,7 +247,7 @@ private fun AmbiAppShell(
         showToast("Загрузка обновления Ambi v${info.latestVersion}…")
         scope.launch {
             runCatching {
-                val apkFile = AppUpdater.downloadApk(context, info, snapshot?.mixedPort)
+                val apkFile = repository.downloadUpdateApk(info)
                 AppUpdater.launchApkInstaller(context, apkFile)
             }.onFailure { err ->
                 showToast(err.message ?: "Ошибка загрузки обновления")

@@ -40,6 +40,16 @@ object AppUpdater {
         "github-releases.githubusercontent.com",
     )
 
+    private val ALLOWED_METADATA_HOSTS = ALLOWED_HOSTS + "api.github.com"
+
+    /**
+     * When the VPN tunnel (or ephemeral core proxy) is listening on `mixedPort`,
+     * route checks and APK downloads through VPN first so the app's own self-exclusion
+     * (`addDisallowedApplication`) never forces updates over an unproxied carrier link.
+     */
+    internal fun proxyAttemptOrder(mixedPort: Int?): List<Int?> =
+        if (mixedPort != null && mixedPort > 0) listOf(mixedPort, null) else listOf(null)
+
     fun isAllowedDownloadUrl(rawUrl: String): Boolean {
         val uri = runCatching { Uri.parse(rawUrl.trim()) }.getOrNull() ?: return false
         if (!uri.scheme.equals("https", ignoreCase = true)) return false
@@ -217,48 +227,76 @@ object AppUpdater {
         return out
     }
 
-    private fun resolveFinalUrlWithFallback(urlStr: String, mixedPort: Int?): String {
-        val attempts = if (mixedPort != null && mixedPort > 0) listOf(null, mixedPort) else listOf(null)
-        var lastErr: Throwable? = null
-        for (port in attempts) {
+    private fun openRawConnection(url: URL, proxyPort: Int?): HttpURLConnection {
+        return if (proxyPort != null) {
+            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort))
+            url.openConnection(proxy) as HttpURLConnection
+        } else {
+            url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
+        }
+    }
+
+    private fun openFollowingAllowedRedirects(
+        urlStr: String,
+        proxyPort: Int?,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        accept: String?,
+        allowedHosts: Set<String>,
+    ): Pair<String, HttpURLConnection> {
+        var currentUrl = urlStr
+        repeat(8) {
+            val url = URL(currentUrl)
+            var conn: HttpURLConnection? = null
+            var keepOpen = false
             try {
-                var currentUrl = urlStr
-                repeat(5) {
-                    var conn: HttpURLConnection? = null
-                    try {
-                        val url = URL(currentUrl)
-                        conn = if (port != null) {
-                            val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
-                            url.openConnection(proxy) as HttpURLConnection
-                        } else {
-                            url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
-                        }
-                        conn.instanceFollowRedirects = false
-                        conn.connectTimeout = 8_000
-                        conn.readTimeout = 12_000
-                        conn.setRequestProperty("User-Agent", "Ambi-Android/${BuildConfig.VERSION_NAME}")
-                        conn.setRequestProperty("Accept", "text/html")
-                        val code = conn.responseCode
-                        if (code in 300..399) {
-                            val loc = conn.getHeaderField("Location")?.trim().orEmpty()
-                            if (loc.isEmpty()) error("HTTP $code")
-                            val resolved = URL(url, loc)
-                            if (!resolved.protocol.equals("https", ignoreCase = true) ||
-                                !resolved.host.equals("github.com", ignoreCase = true)
-                            ) {
-                                error("Недопустимый redirect host")
-                            }
-                            currentUrl = resolved.toString()
-                        } else if (code in 200..299) {
-                            return currentUrl
-                        } else {
-                            error("HTTP $code")
-                        }
-                    } finally {
-                        runCatching { conn?.disconnect() }
-                    }
+                conn = openRawConnection(url, proxyPort)
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = connectTimeoutMs
+                conn.readTimeout = readTimeoutMs
+                conn.setRequestProperty("User-Agent", "Ambi-Android/${BuildConfig.VERSION_NAME}")
+                if (accept != null) {
+                    conn.setRequestProperty("Accept", accept)
                 }
-                error("Слишком много перенаправлений")
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+                    if (loc.isEmpty()) error("HTTP $code")
+                    val resolved = URL(url, loc)
+                    val hostLow = resolved.host?.lowercase().orEmpty()
+                    if (!resolved.protocol.equals("https", ignoreCase = true) || hostLow !in allowedHosts) {
+                        error("Недопустимый redirect host")
+                    }
+                    currentUrl = resolved.toString()
+                } else if (code in 200..299) {
+                    keepOpen = true
+                    return currentUrl to conn
+                } else {
+                    error("HTTP $code")
+                }
+            } finally {
+                if (!keepOpen) {
+                    runCatching { conn?.disconnect() }
+                }
+            }
+        }
+        error("Слишком много перенаправлений")
+    }
+
+    private fun resolveFinalUrlWithFallback(urlStr: String, mixedPort: Int?): String {
+        var lastErr: Throwable? = null
+        for (port in proxyAttemptOrder(mixedPort)) {
+            try {
+                val (finalUrl, conn) = openFollowingAllowedRedirects(
+                    urlStr = urlStr,
+                    proxyPort = port,
+                    connectTimeoutMs = 10_000,
+                    readTimeoutMs = 15_000,
+                    accept = "text/html",
+                    allowedHosts = setOf("github.com"),
+                )
+                runCatching { conn.disconnect() }
+                return finalUrl
             } catch (t: Throwable) {
                 lastErr = t
             }
@@ -272,18 +310,21 @@ object AppUpdater {
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
             val target = File(dir, info.assetName)
             val tmp = File(dir, "${info.assetName}.tmp")
-            tmp.delete()
 
-            val actualSha = runCatching {
-                downloadStream(info.downloadUrl, tmp, null)
-            }.getOrElse { firstErr ->
-                if (mixedPort != null && mixedPort > 0) {
-                    tmp.delete()
-                    downloadStream(info.downloadUrl, tmp, mixedPort)
-                } else {
-                    tmp.delete()
-                    throw firstErr
+            var actualSha: String? = null
+            var lastErr: Throwable? = null
+            for (port in proxyAttemptOrder(mixedPort)) {
+                tmp.delete()
+                try {
+                    actualSha = downloadStream(info.downloadUrl, tmp, port)
+                    break
+                } catch (t: Throwable) {
+                    lastErr = t
                 }
+            }
+            if (actualSha == null) {
+                tmp.delete()
+                throw lastErr ?: IllegalStateException("Не удалось загрузить обновление")
             }
 
             if (!info.expectedSha256.isNullOrBlank() &&
@@ -340,28 +381,18 @@ object AppUpdater {
     }
 
     private fun fetchTextWithFallback(urlStr: String, mixedPort: Int?, accept: String?): String {
-        val attempts = if (mixedPort != null && mixedPort > 0) listOf(null, mixedPort) else listOf(null)
         var lastErr: Throwable? = null
-        for (port in attempts) {
+        for (port in proxyAttemptOrder(mixedPort)) {
             var conn: HttpURLConnection? = null
             try {
-                val url = URL(urlStr)
-                conn = if (port != null) {
-                    val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port))
-                    url.openConnection(proxy) as HttpURLConnection
-                } else {
-                    url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
-                }
-                conn.connectTimeout = 8_000
-                conn.readTimeout = 12_000
-                conn.setRequestProperty("User-Agent", "Ambi-Android/${BuildConfig.VERSION_NAME}")
-                if (accept != null) {
-                    conn.setRequestProperty("Accept", accept)
-                }
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    error("HTTP $code")
-                }
+                conn = openFollowingAllowedRedirects(
+                    urlStr = urlStr,
+                    proxyPort = port,
+                    connectTimeoutMs = 10_000,
+                    readTimeoutMs = 15_000,
+                    accept = accept,
+                    allowedHosts = ALLOWED_METADATA_HOSTS,
+                ).second
                 return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             } catch (t: Throwable) {
                 lastErr = t
@@ -372,31 +403,25 @@ object AppUpdater {
         throw lastErr ?: IllegalStateException("Не удалось проверить обновления")
     }
 
-    private fun downloadStream(urlStr: String, outFile: File, socksPort: Int?): String {
+    private fun downloadStream(urlStr: String, outFile: File, proxyPort: Int?): String {
         var conn: HttpURLConnection? = null
         try {
-            val url = URL(urlStr)
-            conn = if (socksPort != null) {
-                val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort))
-                url.openConnection(proxy) as HttpURLConnection
-            } else {
-                url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
-            }
-            conn.instanceFollowRedirects = true
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 60_000
-            conn.setRequestProperty("User-Agent", "Ambi-Android/${BuildConfig.VERSION_NAME}")
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                error("HTTP $code")
-            }
+            conn = openFollowingAllowedRedirects(
+                urlStr = urlStr,
+                proxyPort = proxyPort,
+                connectTimeoutMs = 12_000,
+                readTimeoutMs = 60_000,
+                accept = null,
+                allowedHosts = ALLOWED_HOSTS,
+            ).second
             val digest = MessageDigest.getInstance("SHA-256")
             conn.inputStream.use { input ->
                 outFile.outputStream().use { output ->
                     val buf = ByteArray(16 * 1024)
                     while (true) {
                         val read = input.read(buf)
-                        if (read <= 0) break
+                        if (read < 0) break
+                        if (read == 0) continue
                         digest.update(buf, 0, read)
                         output.write(buf, 0, read)
                     }

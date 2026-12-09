@@ -177,19 +177,21 @@ fn build_http_client(
         .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))
 }
 
+fn proxy_attempt_order(active_mixed_port: Option<u16>) -> Vec<Option<u16>> {
+    match active_mixed_port.filter(|&port| port > 0) {
+        Some(port) => vec![Some(port), None],
+        None => vec![None],
+    }
+}
+
 async fn get_text_with_fallback(
     url: &str,
     current_version: &str,
     active_mixed_port: Option<u16>,
     accept_header: Option<&str>,
 ) -> Result<String, String> {
-    let mut proxy_attempts = vec![None];
-    if let Some(p) = active_mixed_port {
-        proxy_attempts.push(Some(p));
-    }
-
     let mut last_err = String::new();
-    for proxy_port in proxy_attempts {
+    for proxy_port in proxy_attempt_order(active_mixed_port) {
         let Ok(client) = build_http_client(current_version, Duration::from_secs(10), proxy_port)
         else {
             continue;
@@ -225,13 +227,8 @@ async fn resolve_final_url_with_fallback(
     current_version: &str,
     active_mixed_port: Option<u16>,
 ) -> Result<String, String> {
-    let mut proxy_attempts = vec![None];
-    if let Some(p) = active_mixed_port {
-        proxy_attempts.push(Some(p));
-    }
-
     let mut last_err = String::new();
-    for proxy_port in proxy_attempts {
+    for proxy_port in proxy_attempt_order(active_mixed_port) {
         let Ok(client) = build_http_client(current_version, Duration::from_secs(10), proxy_port)
         else {
             continue;
@@ -487,26 +484,27 @@ pub async fn download_update_asset(
     let tmp_path = dest_path.with_extension("download.tmp");
     let _ = fs::remove_file(&tmp_path);
 
-    let mut hash_res =
-        download_stream_once(&info.download_url, &info.current_version, &tmp_path, None).await;
-    if hash_res.is_err() {
-        if let Some(port) = active_mixed_port {
-            let _ = fs::remove_file(&tmp_path);
-            hash_res = download_stream_once(
-                &info.download_url,
-                &info.current_version,
-                &tmp_path,
-                Some(port),
-            )
-            .await;
+    let mut last_err = None;
+    let mut actual_sha256_opt = None;
+    for port in proxy_attempt_order(active_mixed_port) {
+        let _ = fs::remove_file(&tmp_path);
+        match download_stream_once(&info.download_url, &info.current_version, &tmp_path, port).await
+        {
+            Ok(h) => {
+                actual_sha256_opt = Some(h);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
         }
     }
 
-    let actual_sha256 = match hash_res {
-        Ok(h) => h,
-        Err(e) => {
+    let actual_sha256 = match actual_sha256_opt {
+        Some(h) => h,
+        None => {
             let _ = fs::remove_file(&tmp_path);
-            return Err(e);
+            return Err(last_err.unwrap_or_else(|| "Ошибка загрузки обновления".to_string()));
         }
     };
 
@@ -729,5 +727,12 @@ mod tests {
                 .browser_download_url,
             "https://github.com/Gomegan/Ambi-VPN-Client/releases/download/v1.0.4/Ambi-1.0.4-win64-portable.zip"
         );
+    }
+
+    #[test]
+    fn proxy_attempt_order_prefers_active_vpn_before_direct() {
+        assert_eq!(proxy_attempt_order(Some(17808)), vec![Some(17808), None]);
+        assert_eq!(proxy_attempt_order(Some(0)), vec![None]);
+        assert_eq!(proxy_attempt_order(None), vec![None]);
     }
 }

@@ -98,7 +98,7 @@
 #### 5. Подписки и встроенное обновление
 
 - **Подписки:** `https://`, ручные URI/JSON (`vless://`, `vmess://`, `trojan://`, `hy2://`, `ss://`), диплинки `incy://`, `ambi://`, `happ://` и добавление из буфера обмена. Фоновое автообновление безлимитных подписок проверяется каждые **15 минут** на Windows (при интервале `6 / 12 / 24 / 72` ч или `#profile-update-interval` от `1` до `168` ч).
-- **Обновление клиента внутри приложения (Windows & Android):** проверка GitHub `releases/latest` (с веб-фолбэком на `github.com/.../releases/latest` + `expanded_assets` при `HTTP 403/429`), сверка SHA-256 по `SHA256SUMS.txt` и домена скачивания, скачивание напрямую или через локальный `127.0.0.1:17808`.
+- **Обновление клиента внутри приложения (Windows & Android):** проверка GitHub `releases/latest` (с веб-фолбэком на `github.com/.../releases/latest` + `expanded_assets` при `HTTP 403/429`), сверка SHA-256 по `SHA256SUMS.txt` и домена скачивания; при активном VPN проверка и загрузка идут сначала через туннель (`127.0.0.1:17808`) с фолбэком на прямое соединение (на Android при выключенном VPN — с автоподнятием временного прокси ядра).
 
 ---
 
@@ -106,12 +106,12 @@
 
 Скачайте пакеты со страницы [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.7-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
+1. **`Ambi-1.0.8-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
    - устанавливает службу `AmbiService` (запуск TUN без повторного UAC);
    - хранит данные и подписки в `%LOCALAPPDATA%\Ambi`, регистрирует `incy://` и `ambi://`.
-2. **`Ambi-1.0.7-win64-portable.zip`** — портативная версия для Windows:
+2. **`Ambi-1.0.8-win64-portable.zip`** — портативная версия для Windows:
    - содержит `portable.flag`, хранит `data/`, `rules/` и `runtime/` рядом с `Ambi.exe`.
-3. **`Ambi-1.0.7-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
+3. **`Ambi-1.0.8-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
 
 > **Предупреждение Windows SmartScreen:** бинарные файлы Windows не подписаны коммерческим сертификатом EV Code Signing. При первом запуске выберите **«Подробнее» → «Выполнить в любом случае»** и при желании сверьте SHA-256 с файлом `SHA256SUMS.txt` из релиза.
 
@@ -216,9 +216,9 @@ When **Auto** (`auto-eu`) is active alongside available **`auto-bypass`** nodes 
 
 Download packages from [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.7-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
-2. **`Ambi-1.0.7-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
-3. **`Ambi-1.0.7-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
+1. **`Ambi-1.0.8-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
+2. **`Ambi-1.0.8-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
+3. **`Ambi-1.0.8-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
 
 > **Windows SmartScreen notice:** Windows binaries are not signed with a commercial EV Code Signing certificate. Click **More info → Run anyway** and verify checksums against `SHA256SUMS.txt`.
 
