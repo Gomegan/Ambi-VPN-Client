@@ -42,7 +42,7 @@
 
 #### 1. Автовыбор узла (баланс задержки и скорости + `urltest` в `sing-box`)
 
-- **Автовыбор из Топ-5 (с v1.0.9):** после замера скорости (*«Пинг и скорость»*) и основной маршрут (`proxy-eu`), и маршрут **«ИИ и сервисы»** (`proxy-ai` среди узлов с рабочим Gemini / OpenAI / `AiUs`), и голосовые `Voice`-узлы берут до **5** самых быстрых по пингу рабочих кандидатов и выбирают лидера по сбалансированной метрике задержки и скорости: $(\text{min\_ttfb}/\text{ttfb})^{0.45} \times (\text{mbps}/\text{max\_mbps})^{0.55}$. Запасная `urltest`-группа ограничивается этим же Топ-5 пулом, чтобы `sing-box` не уходил на медленные или непроверенные серверы.
+- **Автовыбор из Топ-5 (с v1.0.9):** после замера скорости (*«Пинг и скорость»*) и основной маршрут (`proxy-eu`), и маршрут **«ИИ и сервисы»** (`proxy-ai` среди узлов с рабочим Gemini / OpenAI / `AiUs`), и голосовые `Voice`-узлы берут до **5** самых быстрых по пингу рабочих кандидатов и выбирают лидера по сбалансированной метрике задержки и скорости: `(min_ttfb / ttfb)^0.45 × (mbps / max_mbps)^0.55`. Запасная `urltest`-группа ограничивается этим же Топ-5 пулом, чтобы `sing-box` не уходил на медленные или непроверенные серверы.
 - Если замеров скорости ещё нет (первый запуск) или сработал fallback, `sing-box` автоматически тестирует активную группу узлов запросом `https://cp.cloudflare.com/generate_204`:
 
 | Параметр `urltest` | Windows | Android | Назначение |
@@ -162,7 +162,7 @@ Native split-tunneling and traffic routing client for **Windows** and **Android*
 
 #### 1. Top-5 Latency + Speed Selection & `urltest` inside `sing-box`
 
-- **Top-5 Auto-selection (v1.0.9+):** after speed benchmarking (*Ping & Speed*), Main (`proxy-eu`), AI & Services (`proxy-ai` across Gemini / OpenAI / `AiUs` nodes), and dedicated `Voice` groups rank up to **`5`** lowest-latency working candidates using the composite score $(\text{min\_ttfb}/\text{ttfb})^{0.45} \times (\text{mbps}/\text{max\_mbps})^{0.55}$ and select the balanced winner directly. The backup `urltest` outbound is scoped to that same Top-5 pool so traffic never drifts onto slow or untested servers.
+- **Top-5 Auto-selection (v1.0.9+):** after speed benchmarking (*Ping & Speed*), Main (`proxy-eu`), AI & Services (`proxy-ai` across Gemini / OpenAI / `AiUs` nodes), and dedicated `Voice` groups rank up to **`5`** lowest-latency working candidates using the composite score `(min_ttfb / ttfb)^0.45 × (mbps / max_mbps)^0.55` and select the balanced winner directly. The backup `urltest` outbound is scoped to that same Top-5 pool so traffic never drifts onto slow or untested servers.
 - Before speed measurements exist (or during fallback), `sing-box` probes active groups against `https://cp.cloudflare.com/generate_204`:
 
 | Parameter | Windows | Android | Purpose |
