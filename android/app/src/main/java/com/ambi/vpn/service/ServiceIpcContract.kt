@@ -5,9 +5,11 @@ object ServiceIpcContract {
     const val ACTION_START_SCAN_CORE = "com.ambi.vpn.action.START_SCAN_CORE"
     const val ACTION_STOP = "com.ambi.vpn.action.STOP"
     const val ACTION_REQUEST_STOP = "com.ambi.vpn.action.REQUEST_STOP"
+    const val ACTION_UI_VISIBILITY = "com.ambi.vpn.action.UI_VISIBILITY"
 
     const val EXTRA_PLAN_JSON = "extra_plan_json"
     const val EXTRA_DIRECT_DNS = "extra_direct_dns"
+    const val EXTRA_UI_VISIBLE = "extra_ui_visible"
 
     const val ACTION_TUNNEL_STATUS = "com.ambi.vpn.action.TUNNEL_STATUS"
     const val EXTRA_PHASE = "extra_phase"

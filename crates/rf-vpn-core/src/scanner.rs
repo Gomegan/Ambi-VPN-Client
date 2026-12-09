@@ -1,8 +1,12 @@
+use crate::clash_api;
 use crate::models::{AppState, ControlInfo, Node, NodeRole, NodeScanMetrics, ScanSnapshot};
 use crate::paths::{read_control_file_checked, Paths};
 #[cfg(windows)]
 use crate::runner::{start_scan_runner_from_state, stop_active};
-use crate::store::{load_scan_cache, resolve_nodes_from_state, save_scan_cache};
+use crate::singbox_gen::{
+    build_selector_plan_for_paths, is_gemini_ok_status, is_openai_ok_status,
+};
+use crate::store::{load_scan_cache, load_state, resolve_nodes_from_state, save_scan_cache};
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -185,8 +189,37 @@ impl ScannerManager {
 
         handle.spawn(async move {
             let _reset_guard = RunningResetGuard(&mgr);
+            let apply_eu = matches!(
+                kind,
+                ScanJobKind::PrimaryFull | ScanJobKind::SingleSpeed { .. }
+            );
+            let apply_ai = matches!(
+                kind,
+                ScanJobKind::PrimaryFull
+                    | ScanJobKind::PrimaryPhase1Only
+                    | ScanJobKind::SingleSpeed { .. }
+            );
             let res = mgr.run_scan_inner(&paths, &state, kind).await;
+
+            // Persist scan-cache.json and switch live `proxy-eu` / `proxy-ai` BEFORE clearing `running`
+            // so the immediate UI refresh sees both updated metrics and the newly chosen optimal nodes.
             let results_snapshot = {
+                let s = mgr.snapshot.lock().unwrap();
+                s.results.clone()
+            };
+            let mut cache = load_scan_cache(&paths);
+            for m in results_snapshot.values() {
+                if !m.key.is_empty() && m.anti_tspu_ok.is_some() {
+                    cache.insert(m.key.clone(), m.clone());
+                }
+            }
+            save_scan_cache(&paths, &cache);
+
+            if matches!(&res, Ok(false)) && (apply_eu || apply_ai) {
+                apply_auto_routes_after_scan(&paths, apply_eu, apply_ai).await;
+            }
+
+            {
                 let mut s = mgr.snapshot.lock().unwrap();
                 s.running = false;
                 match res {
@@ -205,17 +238,8 @@ impl ScannerManager {
                         s.message = format!("Ошибка сканера: {e}");
                     }
                 }
-                s.results.clone()
-            };
-            mgr.bump_revision();
-
-            let mut cache = load_scan_cache(&paths);
-            for m in results_snapshot.values() {
-                if !m.key.is_empty() && m.anti_tspu_ok.is_some() {
-                    cache.insert(m.key.clone(), m.clone());
-                }
             }
-            save_scan_cache(&paths, &cache);
+            mgr.bump_revision();
         });
 
         Ok(())
@@ -566,6 +590,70 @@ impl Default for ScannerManager {
     }
 }
 
+async fn apply_auto_routes_after_scan(paths: &Paths, apply_eu: bool, apply_ai: bool) {
+    let Some(ctrl) = read_control_file_checked(paths).filter(|c| !c.scan_only) else {
+        return;
+    };
+    let fresh_state = load_state(paths);
+    let Ok((nodes, _)) = resolve_nodes_from_state(paths, &fresh_state) else {
+        return;
+    };
+    let Ok(plan) = build_selector_plan_for_paths(paths, &nodes, &fresh_state) else {
+        return;
+    };
+    if !(apply_eu && plan.auto_mode_active) && !(apply_ai && plan.ai_auto_mode_active) {
+        return;
+    }
+    let Ok(proxies) = clash_api::get_proxies_state(&ctrl).await else {
+        return;
+    };
+
+    let mut changed_groups: Vec<&str> = Vec::new();
+    if apply_eu && plan.auto_mode_active {
+        if let Some(proxy_eu) = proxies.get("proxy-eu") {
+            if proxy_eu.now.as_deref() != Some("auto-bypass") {
+                if let Some(target) = std::iter::once(&plan.eu_target)
+                    .chain(plan.auto_eu_tags.iter())
+                    .find(|t| proxy_eu.all.is_empty() || proxy_eu.all.iter().any(|x| x == *t))
+                    .cloned()
+                {
+                    if proxy_eu.now.as_deref() != Some(target.as_str())
+                        && clash_api::select_proxy_group(&ctrl, "proxy-eu", &target)
+                            .await
+                            .is_ok()
+                    {
+                        changed_groups.push("proxy-eu");
+                    }
+                }
+            }
+        }
+    }
+
+    if apply_ai && plan.ai_auto_mode_active {
+        if let Some(proxy_ai) = proxies.get("proxy-ai") {
+            if proxy_ai.now.as_deref() != Some("auto-bypass") {
+                if let Some(target) = std::iter::once(&plan.ai_target)
+                    .chain(plan.auto_ai_tags.iter())
+                    .find(|t| proxy_ai.all.is_empty() || proxy_ai.all.iter().any(|x| x == *t))
+                    .cloned()
+                {
+                    if proxy_ai.now.as_deref() != Some(target.as_str())
+                        && clash_api::select_proxy_group(&ctrl, "proxy-ai", &target)
+                            .await
+                            .is_ok()
+                    {
+                        changed_groups.push("proxy-ai");
+                    }
+                }
+            }
+        }
+    }
+
+    if !changed_groups.is_empty() {
+        let _ = clash_api::close_connections_by_chains(&ctrl, &changed_groups).await;
+    }
+}
+
 fn select_phase2_candidates(
     scannable_nodes: &[Node],
     results: &HashMap<String, NodeScanMetrics>,
@@ -606,17 +694,93 @@ fn select_phase2_candidates(
         .collect();
 
     // Never run 8 MB speed test on white-list/BS bypass relays when ordinary nodes are working.
-    // Only fall back to speed-testing bypass nodes if all ordinary nodes failed or none exist.
+    // Within working ordinary nodes:
+    // 1) Up to Top-5 Auto-eligible (non-TikTok EU) nodes for Main route ranking
+    //    (backfilling from other regular nodes only if < 5 EU nodes succeeded).
+    // 2) Up to Top-5 AI-eligible (non-TikTok Gemini-OK / OpenAI-OK / AiUs) nodes so "ИИ и сервисы"
+    //    also benchmarks and ranks its own Top-5 even when AI-capable nodes sit outside EU Top-5.
     let has_working_regular = working.iter().any(|(n, _)| n.role != NodeRole::Bypass);
-    let mut candidates: Vec<(&Node, u64)> = if has_working_regular {
-        working
+    if has_working_regular {
+        let is_tiktok = |n: &Node| {
+            n.name.to_lowercase().contains("tiktok") || n.tag.to_lowercase().contains("tiktok")
+        };
+        let regular_working: Vec<(&Node, u64)> = working
             .into_iter()
             .filter(|(n, _)| n.role != NodeRole::Bypass)
-            .collect()
-    } else {
-        working
-    };
+            .collect();
 
+        let mut eu_non_tiktok: Vec<(&Node, u64)> = Vec::new();
+        let mut other_regular: Vec<(&Node, u64)> = Vec::new();
+        for &(n, t) in &regular_working {
+            if n.role == NodeRole::Eu && !is_tiktok(n) {
+                eu_non_tiktok.push((n, t));
+            } else {
+                other_regular.push((n, t));
+            }
+        }
+        eu_non_tiktok.sort_by_key(|(_, t)| *t);
+        other_regular.sort_by_key(|(_, t)| *t);
+
+        let mut picked: Vec<Node> = eu_non_tiktok
+            .into_iter()
+            .take(PHASE2_TOP_N)
+            .map(|(n, _)| n.clone())
+            .collect();
+        if picked.len() < PHASE2_TOP_N {
+            let remaining = PHASE2_TOP_N - picked.len();
+            picked.extend(
+                other_regular
+                    .into_iter()
+                    .take(remaining)
+                    .map(|(n, _)| n.clone()),
+            );
+        }
+
+        let gemini_pool: Vec<(&Node, u64)> = regular_working
+            .iter()
+            .copied()
+            .filter(|(n, _)| {
+                !is_tiktok(n)
+                    && results
+                        .get(&n.tag)
+                        .is_some_and(|m| is_gemini_ok_status(m.gemini_status.as_deref()))
+            })
+            .collect();
+        let mut ai_pool: Vec<(&Node, u64)> = if !gemini_pool.is_empty() {
+            gemini_pool
+        } else {
+            let openai_pool: Vec<(&Node, u64)> = regular_working
+                .iter()
+                .copied()
+                .filter(|(n, _)| {
+                    !is_tiktok(n)
+                        && results
+                            .get(&n.tag)
+                            .is_some_and(|m| is_openai_ok_status(m.openai_status.as_deref()))
+                })
+                .collect();
+            if !openai_pool.is_empty() {
+                openai_pool
+            } else {
+                regular_working
+                    .iter()
+                    .copied()
+                    .filter(|(n, _)| !is_tiktok(n) && n.role == NodeRole::AiUs)
+                    .collect()
+            }
+        };
+        ai_pool.sort_by_key(|(_, t)| *t);
+
+        let mut seen_tags: HashSet<String> = picked.iter().map(|n| n.tag.clone()).collect();
+        for (n, _) in ai_pool.into_iter().take(PHASE2_TOP_N) {
+            if seen_tags.insert(n.tag.clone()) {
+                picked.push(n.clone());
+            }
+        }
+        return picked;
+    }
+
+    let mut candidates = working;
     candidates.sort_by_key(|(_, t)| *t);
     candidates
         .into_iter()
@@ -1276,5 +1440,147 @@ mod tests {
         );
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].tag, "LTE-1");
+    }
+
+    #[test]
+    fn select_phase2_candidates_prioritizes_non_tiktok_eu_nodes_before_tiktok_and_other() {
+        let mk_node = |tag: &str, role: NodeRole| Node {
+            id: tag.into(),
+            key: tag.into(),
+            tag: tag.into(),
+            name: tag.into(),
+            display_name: tag.into(),
+            country_code: "EU".into(),
+            country_name_ru: "Тест".into(),
+            subscription_id: "sub".into(),
+            subscription_name: "Sub".into(),
+            is_reserve: false,
+            server: "example.invalid".into(),
+            port: 443,
+            auto_role: role,
+            role,
+            protocol: "vless".into(),
+            needs_xray_bridge: false,
+            backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
+        };
+        let mk_metric = |tag: &str, ping_ms: u64| NodeScanMetrics {
+            tag: tag.into(),
+            key: tag.into(),
+            name: tag.into(),
+            status_text: "OK".into(),
+            ttfb_ms: Some(ping_ms),
+            probe_bytes: PROBE_BYTES_TARGET,
+            anti_tspu_ok: Some(true),
+            exit_ip: None,
+            country: None,
+            gemini_status: None,
+            openai_status: None,
+            phase2_mbps: None,
+        };
+
+        let nodes = vec![
+            mk_node("DE-TikTok-1", NodeRole::Eu),
+            mk_node("DE-TikTok-2", NodeRole::Eu),
+            mk_node("DE-1", NodeRole::Eu),
+            mk_node("SE-1", NodeRole::Eu),
+            mk_node("NL-1", NodeRole::Eu),
+            mk_node("FI-1", NodeRole::Eu),
+            mk_node("PL-1", NodeRole::Eu),
+            mk_node("FR-1", NodeRole::Eu),
+        ];
+        let mut results = HashMap::new();
+        // TikTok nodes have lower ping, yet 6 normal EU nodes are working -> pick Top-5 normal EU nodes
+        results.insert("DE-TikTok-1".into(), mk_metric("DE-TikTok-1", 110));
+        results.insert("DE-TikTok-2".into(), mk_metric("DE-TikTok-2", 120));
+        results.insert("DE-1".into(), mk_metric("DE-1", 140));
+        results.insert("SE-1".into(), mk_metric("SE-1", 150));
+        results.insert("NL-1".into(), mk_metric("NL-1", 160));
+        results.insert("FI-1".into(), mk_metric("FI-1", 170));
+        results.insert("PL-1".into(), mk_metric("PL-1", 180));
+        results.insert("FR-1".into(), mk_metric("FR-1", 210));
+
+        let picked = select_phase2_candidates(&nodes, &results, &ScanJobKind::PrimaryFull);
+        let tags: Vec<&str> = picked.iter().map(|n| n.tag.as_str()).collect();
+        assert_eq!(tags, vec!["DE-1", "SE-1", "NL-1", "FI-1", "PL-1"]);
+
+        // If fewer than 5 normal EU nodes work, remaining slots fill from other regular nodes
+        let few_nodes = vec![
+            mk_node("DE-TikTok-1", NodeRole::Eu),
+            mk_node("US-AI-1", NodeRole::AiUs),
+            mk_node("DE-1", NodeRole::Eu),
+            mk_node("SE-1", NodeRole::Eu),
+        ];
+        let mut few_results = HashMap::new();
+        few_results.insert("DE-TikTok-1".into(), mk_metric("DE-TikTok-1", 110));
+        few_results.insert("US-AI-1".into(), mk_metric("US-AI-1", 190));
+        few_results.insert("DE-1".into(), mk_metric("DE-1", 140));
+        few_results.insert("SE-1".into(), mk_metric("SE-1", 150));
+
+        let picked_few = select_phase2_candidates(&few_nodes, &few_results, &ScanJobKind::PrimaryFull);
+        let few_tags: Vec<&str> = picked_few.iter().map(|n| n.tag.as_str()).collect();
+        assert_eq!(few_tags, vec!["DE-1", "SE-1", "DE-TikTok-1", "US-AI-1"]);
+    }
+
+    #[test]
+    fn select_phase2_candidates_includes_ai_top5_beyond_eu_top5() {
+        let mk_node = |tag: &str, role: NodeRole| Node {
+            id: tag.into(),
+            key: tag.into(),
+            tag: tag.into(),
+            name: tag.into(),
+            display_name: tag.into(),
+            country_code: "EU".into(),
+            country_name_ru: "Тест".into(),
+            subscription_id: "sub".into(),
+            subscription_name: "Sub".into(),
+            is_reserve: false,
+            server: "example.invalid".into(),
+            port: 443,
+            auto_role: role,
+            role,
+            protocol: "vless".into(),
+            needs_xray_bridge: false,
+            backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
+        };
+        let mk_metric = |tag: &str, ping_ms: u64, gemini: Option<&str>| NodeScanMetrics {
+            tag: tag.into(),
+            key: tag.into(),
+            name: tag.into(),
+            status_text: "OK".into(),
+            ttfb_ms: Some(ping_ms),
+            probe_bytes: PROBE_BYTES_TARGET,
+            anti_tspu_ok: Some(true),
+            exit_ip: None,
+            country: None,
+            gemini_status: gemini.map(str::to_string),
+            openai_status: None,
+            phase2_mbps: None,
+        };
+
+        let nodes = vec![
+            mk_node("EU-1", NodeRole::Eu),
+            mk_node("EU-2", NodeRole::Eu),
+            mk_node("EU-3-Gem", NodeRole::Eu),
+            mk_node("EU-4", NodeRole::Eu),
+            mk_node("EU-5", NodeRole::Eu),
+            mk_node("FR-6-Gem", NodeRole::Eu),
+            mk_node("US-7-Gem", NodeRole::AiUs),
+        ];
+        let mut results = HashMap::new();
+        results.insert("EU-1".into(), mk_metric("EU-1", 110, Some("Геоблок")));
+        results.insert("EU-2".into(), mk_metric("EU-2", 120, Some("Геоблок")));
+        results.insert("EU-3-Gem".into(), mk_metric("EU-3-Gem", 130, Some("ОК (DEU)")));
+        results.insert("EU-4".into(), mk_metric("EU-4", 140, Some("Геоблок")));
+        results.insert("EU-5".into(), mk_metric("EU-5", 150, Some("Геоблок")));
+        results.insert("FR-6-Gem".into(), mk_metric("FR-6-Gem", 170, Some("ОК (FRA)")));
+        results.insert("US-7-Gem".into(), mk_metric("US-7-Gem", 220, Some("ОК (USA)")));
+
+        let picked = select_phase2_candidates(&nodes, &results, &ScanJobKind::PrimaryFull);
+        let tags: Vec<&str> = picked.iter().map(|n| n.tag.as_str()).collect();
+        // EU Top-5 + extra Gemini-OK nodes without duplicating EU-3-Gem
+        assert_eq!(
+            tags,
+            vec!["EU-1", "EU-2", "EU-3-Gem", "EU-4", "EU-5", "FR-6-Gem", "US-7-Gem"]
+        );
     }
 }

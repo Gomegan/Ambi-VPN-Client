@@ -40,34 +40,34 @@
 
 ### Техническая архитектура и тайминги
 
-#### 1. Автовыбор узла (`urltest`) внутри `sing-box`
+#### 1. Автовыбор узла (баланс задержки и скорости + `urltest` в `sing-box`)
 
-При выборе **Авто** `sing-box` автоматически тестирует активную группу узлов запросом `https://cp.cloudflare.com/generate_204`:
+- **Автовыбор из Топ-5 (с v1.0.9):** после замера скорости (*«Пинг и скорость»*) и основной маршрут (`proxy-eu`), и маршрут **«ИИ и сервисы»** (`proxy-ai` среди узлов с рабочим Gemini / OpenAI / `AiUs`), и голосовые `Voice`-узлы берут до **5** самых быстрых по пингу рабочих кандидатов и выбирают лидера по сбалансированной метрике задержки и скорости: $(\text{min\_ttfb}/\text{ttfb})^{0.45} \times (\text{mbps}/\text{max\_mbps})^{0.55}$. Запасная `urltest`-группа ограничивается этим же Топ-5 пулом, чтобы `sing-box` не уходил на медленные или непроверенные серверы.
+- Если замеров скорости ещё нет (первый запуск) или сработал fallback, `sing-box` автоматически тестирует активную группу узлов запросом `https://cp.cloudflare.com/generate_204`:
 
 | Параметр `urltest` | Windows | Android | Назначение |
 | --- | --- | --- | --- |
-| `interval` | **`3m`** | **`10m`** | Период фоновой проверки задержек (на Android увеличен для экономии батареи) |
-| `idle_timeout` | **`10m`** | **`15m`** | Через сколько простоя приостанавливаются фоновые пробы (`interval <= idle_timeout`) |
+| `interval` | **`3m`** | **`25m`** | Период фоновой проверки задержек (на Android увеличен для экономии батареи) |
+| `idle_timeout` | **`10m`** | **`35m`** | Через сколько простоя приостанавливаются фоновые пробы (`interval <= idle_timeout`) |
 | `tolerance` | **`80` мс** | **`80` мс** | Гистерезис: переключение происходит, только если другой узел быстрее текущего более чем на 80 мс |
 | `interrupt_exist_connections` | **`true`** | **`true`** | Сброс зависших сокетов при смене активного узла |
 
 - В группу **`auto-eu`** попадают только безлимитные основные узлы (`!is_reserve`, исключены `Direct`, `Bypass`, а также TikTok-узлы, если есть обычные).
+- В группу **`auto-ai`** попадают до 5 лучших безлимитных основных узлов, прошедших проверку ИИ (приоритет `Gemini ОК` → `OpenAI ОК` → роль `AiUs`). Если подходящих узлов нет, `proxy-ai` маршрутизируется через `proxy-eu`.
 - В группу **`auto-bypass`** попадают только безлимитные узлы с ролью **Обход** (белые списки / БС).
 - Лимитные/резервные подписки (`is_reserve = true`) **никогда** не включаются в автоматические `urltest`-группы.
 
-#### 2. Автообход блокировок (`auto-eu` ↔ `auto-bypass`) и возврат обратно
+#### 2. Трёхуровневое авторезервирование (`best` → `auto-eu`/`auto-ai` → `auto-bypass`) и возврат обратно
 
-Когда в клиенте выбран **Автовыбор** (`auto-eu`) и в подписке есть рабочие узлы **Обход** (`auto-bypass`), ручное переключение не требуется — работает фоновый watchdog:
+Когда в клиенте выбран **Автовыбор** (для основного маршрута и/или ИИ) и в подписке есть рабочие узлы **Обход** (`auto-bypass`), ручное переключение не требуется — работает фоновый watchdog:
 
 - **Первый старт проверки:** через **`2.5 с`** после подключения туннеля.
-- **Периодичность цикла watchdog:** каждые **`90 с`** (на Android проверки выполняются только при активном экране `isScreenInteractive`, плюс внеочередной чек через **`1.5 с`** после разблокировки экрана `ACTION_SCREEN_ON` и через **`2.0 с`** при смене физической сети в `NetworkCallback`).
-- **Как происходит переключение на `auto-bypass`:**
-  1. Клиент запрашивает задержку группы `auto-eu` через локальный Clash API (`GET /proxies/auto-eu/delay?url=https://cp.cloudflare.com/generate_204`, таймаут пробы **`5000 мс`** на Windows / **`4000 мс`** на Android).
-  2. Если `auto-eu` недоступен — ждёт **`2 с`** и повторяет пробу **второй раз** (защита от ложного переключения при единичной потере пакета).
-  3. При подтверждённом отказе селекторы `proxy-eu`, `proxy-ai` и `proxy-voice` переключаются на **`auto-bypass`** (клиент переходит в режим *Автообход*). На Windows сразу вызывается `DELETE /connections` по цепочкам `proxy-eu` / `proxy-ai` / `proxy-voice`, чтобы длинные TCP/QUIC-сессии не зависали на старом маршруте (при этом `direct`-соединения с РФ не рвутся).
-- **Возврат на обычные серверы (failback):**
-  1. На очередном **90-секундном** тике watchdog снова проверяет `auto-eu` (`5000 мс` / `4000 мс`).
-  2. Как только обычные серверы снова отвечают — селекторы автоматически возвращаются к `proxy-eu` / `proxy-ai` / `proxy-voice` со сбросом старых обходных сокетов на Windows.
+- **Периодичность цикла watchdog:** каждые **`90 с`** на Windows и каждые **`150 с`** на Android (на Android проверки выполняются только при **разблокированном** экране `ACTION_USER_PRESENT` / `!isKeyguardLocked`, плюс внеочередной чек через **`1.5 с`** после разблокировки с троттлингом 30 с и через **`2.0 с`** при реальной смене физической сети в `NetworkCallback`).
+- **Как происходит переключение:**
+  1. Клиент запрашивает задержку активного узла (`GET /proxies/{target}/delay?url=https://cp.cloudflare.com/generate_204`, таймаут **`5000 мс`** на Windows / **`4000 мс`** на Android).
+  2. Если узел недоступен — ждёт **`2 с`** и повторяет пробу **второй раз** (защита от ложного переключения при единичной потере пакета).
+  3. При подтверждённом отказе сначала срабатывает fallback внутри Топ-5 (**узел → `auto-eu`** / для ИИ **`узел → auto-ai → proxy-eu`**). Если недоступна и вся обычная группа (например, БС / белые списки), селекторы `proxy-eu`, `proxy-ai` и `proxy-voice` переключаются на **`auto-bypass`** (на Windows со сбросом старых зависших сессий `DELETE /connections`).
+- **Возврат на обычные серверы (failback):** на очередном тике watchdog проверяет лидера Топ-5 и группу `auto-eu`; как только обычные серверы снова отвечают — селекторы автоматически возвращаются к ним.
 
 #### 3. Двухфазный сканер серверов (`scanner.rs`)
 
@@ -77,7 +77,8 @@
   - Для прошедших пробу узлов параллельно проверяются внешний IP/страна, доступность **Gemini** и **OpenAI**.
   - Общий скан пропускает резервные подписки (для них есть отдельная кнопка *«Тест резерва»*).
 - **Фаза 2 — Замер скорости (*«Пинг и скорость»*):**
-  - Последовательный замер до **`5`** самых быстрых по пингу узлов (`PHASE2_TOP_N = 5`): скачивание до **`8 МБ`** с отсечением окна разогрева TCP **`800 мс`**, активным окном **`3.5 с`** и общим таймаутом **`18 с`** на узел.
+  - Последовательный замер до **`5`** самых быстрых не-TikTok `EU`-узлов плюс до **`5`** самых быстрых ИИ-подходящих узлов (с дедупликацией; для каждого узла скачивается до **`8 МБ`** с отсечением TCP slow-start **`800 мс`**, активным окном **`3.5 с`** и таймаутом **`18 с`**).
+  - При завершении скана при активном туннеле в режиме «Авто» кэш сразу сохраняется и `proxy-eu` / `proxy-ai` автоматически переключаются на нового лидера по задержке и скорости без перезапуска VPN.
   - **Умный фильтр обходов БС (с v1.0.5):** если хотя бы **1 обычный** узел прошёл Фазу 1, все узлы с ролью **Обход** (`NodeRole::Bypass`) **исключаются** из замера скорости, даже если их пинг ниже обычных. На обходы БС замер скорости переключается только тогда, когда ни один обычный узел не доступен (либо при ручном замере конкретного узла кнопкой спидометра).
 
 #### 4. Сетевые компоненты, порты и изоляция
@@ -98,6 +99,7 @@
 #### 5. Подписки и встроенное обновление
 
 - **Подписки:** `https://`, ручные URI/JSON (`vless://`, `vmess://`, `trojan://`, `hy2://`, `ss://`), диплинки `incy://`, `ambi://`, `happ://` и добавление из буфера обмена. Фоновое автообновление безлимитных подписок проверяется каждые **15 минут** на Windows (при интервале `6 / 12 / 24 / 72` ч или `#profile-update-interval` от `1` до `168` ч).
+- **Оптимизация энергопотребления на Android (с v1.0.9):** дедупликация событий `ConnectivityManager` / JNI-обновлений интерфейса в `PhysicalNetworkTracker`, отказ от лишних `FindConnectionOwner` Binder IPC на каждый UDP-поток при отсутствии выделенных `Voice`-узлов, отключение ежесекундных UI-рассылок трафика при свёрнутом или заблокированном экране, опрос `refreshSnapshot` только на активной вкладке «Подключение» (`25 с`) и увеличенные интервалы `urltest` (`25m` / `35m`).
 - **Обновление клиента внутри приложения (Windows & Android):** проверка GitHub `releases/latest` (с веб-фолбэком на `github.com/.../releases/latest` + `expanded_assets` при `HTTP 403/429`), сверка SHA-256 по `SHA256SUMS.txt` и домена скачивания; при активном VPN проверка и загрузка идут сначала через туннель (`127.0.0.1:17808`) с фолбэком на прямое соединение (на Android при выключенном VPN — с автоподнятием временного прокси ядра).
 
 ---
@@ -106,12 +108,12 @@
 
 Скачайте пакеты со страницы [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.8-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
+1. **`Ambi-1.0.9-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
    - устанавливает службу `AmbiService` (запуск TUN без повторного UAC);
    - хранит данные и подписки в `%LOCALAPPDATA%\Ambi`, регистрирует `incy://` и `ambi://`.
-2. **`Ambi-1.0.8-win64-portable.zip`** — портативная версия для Windows:
+2. **`Ambi-1.0.9-win64-portable.zip`** — портативная версия для Windows:
    - содержит `portable.flag`, хранит `data/`, `rules/` и `runtime/` рядом с `Ambi.exe`.
-3. **`Ambi-1.0.8-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
+3. **`Ambi-1.0.9-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
 
 > **Предупреждение Windows SmartScreen:** бинарные файлы Windows не подписаны коммерческим сертификатом EV Code Signing. При первом запуске выберите **«Подробнее» → «Выполнить в любом случае»** и при желании сверьте SHA-256 с файлом `SHA256SUMS.txt` из релиза.
 
@@ -158,34 +160,34 @@ Native split-tunneling and traffic routing client for **Windows** and **Android*
 
 ### Technical Architecture & Timings
 
-#### 1. `urltest` Auto-Selection inside `sing-box`
+#### 1. Top-5 Latency + Speed Selection & `urltest` inside `sing-box`
 
-When **Auto** is selected, `sing-box` probes active outbound groups against `https://cp.cloudflare.com/generate_204`:
+- **Top-5 Auto-selection (v1.0.9+):** after speed benchmarking (*Ping & Speed*), Main (`proxy-eu`), AI & Services (`proxy-ai` across Gemini / OpenAI / `AiUs` nodes), and dedicated `Voice` groups rank up to **`5`** lowest-latency working candidates using the composite score $(\text{min\_ttfb}/\text{ttfb})^{0.45} \times (\text{mbps}/\text{max\_mbps})^{0.55}$ and select the balanced winner directly. The backup `urltest` outbound is scoped to that same Top-5 pool so traffic never drifts onto slow or untested servers.
+- Before speed measurements exist (or during fallback), `sing-box` probes active groups against `https://cp.cloudflare.com/generate_204`:
 
 | Parameter | Windows | Android | Purpose |
 | --- | --- | --- | --- |
-| `interval` | **`3m`** | **`10m`** | Background latency probe interval (relaxed on Android for battery life) |
-| `idle_timeout` | **`10m`** | **`15m`** | Inactivity timeout before pausing background probes (`interval <= idle_timeout`) |
+| `interval` | **`3m`** | **`25m`** | Background latency probe interval (relaxed on Android for battery life) |
+| `idle_timeout` | **`10m`** | **`35m`** | Inactivity timeout before pausing background probes (`interval <= idle_timeout`) |
 | `tolerance` | **`80` ms** | **`80` ms** | Hysteresis: switches only if another node is >80 ms faster than the active one |
 | `interrupt_exist_connections` | **`true`** | **`true`** | Closes active sockets when switching outbounds |
 
 - **`auto-eu`** includes only non-reserve regular nodes (`!is_reserve`, excluding `Direct`, `Bypass`, and TikTok-only nodes unless no other regular nodes exist).
+- **`auto-ai`** includes up to 5 top non-reserve AI-verified nodes (`Gemini OK` → `OpenAI OK` → `AiUs`), falling back to `proxy-eu` otherwise.
 - **`auto-bypass`** includes only non-reserve whitelist-bypass relays (`NodeRole::Bypass`).
 - Metered/reserve nodes (`is_reserve = true`) are **never** placed into automatic `urltest` groups.
 
-#### 2. Automatic Failover (`auto-eu` ↔ `auto-bypass`) & Failback
+#### 2. 3-Tier Failover (`best` → `auto-eu`/`auto-ai` → `auto-bypass`) & Failback
 
-When **Auto** (`auto-eu`) is active alongside available **`auto-bypass`** nodes in Normal mode, failover runs automatically:
+When **Auto** is active for Main and/or AI in Normal mode, multi-tier failover runs automatically:
 
 - **Initial check after connect:** **`2.5 s`**.
-- **Watchdog polling cadence:** every **`90 s`** (on Android, runs only while screen is interactive `isScreenInteractive`, plus immediate checks **`1.5 s`** after `ACTION_SCREEN_ON` and **`2.0 s`** after underlying network changes in `NetworkCallback`).
+- **Watchdog polling cadence:** every **`90 s`** on Windows and **`150 s`** on Android (runs on Android only when the device is **unlocked** via `ACTION_USER_PRESENT` / `!isKeyguardLocked`, plus **`1.5 s`** after unlock with a 30 s cooldown and **`2.0 s`** after actual physical network changes).
 - **Failover trigger:**
-  1. Probes `auto-eu` via local Clash API (`GET /proxies/auto-eu/delay?url=https://cp.cloudflare.com/generate_204`, timeout **`5000 ms`** on Windows / **`4000 ms`** on Android).
+  1. Probes the active node via local Clash API (`GET /proxies/{target}/delay?url=https://cp.cloudflare.com/generate_204`, timeout **`5000 ms`** on Windows / **`4000 ms`** on Android).
   2. On failure, waits **`2 s`** and probes **a second time** to prevent switching on transient single-packet drops.
-  3. If confirmed unreachable, switches selectors `proxy-eu`, `proxy-ai`, and `proxy-voice` to **`auto-bypass`**, and on Windows selectively terminates active connections chained through `proxy-eu`/`proxy-ai`/`proxy-voice` (`DELETE /connections`) while keeping `direct` sockets intact.
-- **Automatic failback:**
-  1. Subsequent **90 s** ticks keep probing `auto-eu`.
-  2. Once `auto-eu` recovers, selectors switch back to regular nodes cleanly.
+  3. On confirmed failure, tries failing over within Top-5 first (**node → `auto-eu`**, and for AI **`node → auto-ai → proxy-eu`**); if the regular pool also fails (e.g. whitelist throttling), switches `proxy-eu`, `proxy-ai`, and `proxy-voice` to **`auto-bypass`** (selectively closing non-direct sockets on Windows).
+- **Automatic failback:** subsequent watchdog ticks probe the Top-5 leader / `auto-eu` and cleanly restore regular selectors as soon as connectivity returns.
 
 #### 3. Two-Phase Server Scanner (`scanner.rs`)
 
@@ -195,7 +197,8 @@ When **Auto** (`auto-eu`) is active alongside available **`auto-bypass`** nodes 
   - Passing nodes concurrently check exit IP/country, **Gemini**, and **OpenAI** reachability.
   - Primary scans skip reserve nodes (tested separately via *Test Reserve*).
 - **Phase 2 (Throughput Speed Test):**
-  - Sequentially measures top **`5`** lowest-ping nodes (`PHASE2_TOP_N = 5`): up to **`8 MB`** transfer, discarding an **`800 ms`** TCP slow-start warmup, **`3.5 s`** measurement window, **`18 s`** hard timeout.
+  - Sequentially measures top **`5`** lowest-latency non-TikTok `EU` nodes plus up to **`5`** lowest-latency AI-eligible nodes (deduplicated; **`8 MB`** transfer per node, discarding an **`800 ms`** TCP slow-start warmup, **`3.5 s`** measurement window, **`18 s`** hard timeout).
+  - On scan completion while connected in Auto mode, metrics are persisted and live `proxy-eu` / `proxy-ai` selectors immediately switch to the Top-5 latency+speed winners without reconnecting.
   - **Smart Bypass exclusion (v1.0.5+):** whenever **at least 1** regular (`role != Bypass`) node passes Phase 1, all `NodeRole::Bypass` relays are excluded from Phase 2 speed measurements even if their ping is lower; Phase 2 only falls back to testing `Bypass` speeds when 0 regular nodes are reachable (or when explicitly invoked per node via the speedometer button).
 
 #### 4. Local Ports, Split Tunneling & Conflict Preflight
@@ -209,6 +212,7 @@ When **Auto** (`auto-eu`) is active alongside available **`auto-bypass`** nodes 
 | `127.0.0.1:20170` | Windows / Android | Local `Xray-core` SOCKS5 bridge (`xhttp` / `splithttp` / `finalmask`) |
 
 - **Routing & safety:** physical `bind_interface` binding on Windows (`protect` / `android_setsocknetwork` on Android), parent-PID watchdog in `rf-vpn-runner` so `sing-box`/`xray` never linger if the UI crashes or is killed, pre-flight TUN conflict detector (`Happ`, `Hiddify`, `AmneziaVPN`, `WARP`, `OpenVPN`, `WireGuard`, `Zapret`, `GoodbyeDPI`, `WinDivert`, foreign WinINET proxy), 7 regional RU `.srs` rule sets, and in-app updater with GitHub web/redirect fallback on HTTP 403/429 + `SHA256SUMS.txt` verification.
+- **Android battery optimizations (v1.0.9+):** deduplicated `PhysicalNetworkTracker` snapshots and capability-bit filtering across `:vpn`/`:xray`, omitting `package_name` `FindConnectionOwner` Binder IPC on UDP flows when `proxy-voice` shares `proxy-eu`, gating live telemetry and watchdog probes on device unlock (`USER_PRESENT`), suppressing background UI rate broadcasts, `25 s` Connect-tab snapshot polling, and `25m`/`35m` Android `urltest` intervals.
 
 ---
 
@@ -216,9 +220,9 @@ When **Auto** (`auto-eu`) is active alongside available **`auto-bypass`** nodes 
 
 Download packages from [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.8-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
-2. **`Ambi-1.0.8-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
-3. **`Ambi-1.0.8-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
+1. **`Ambi-1.0.9-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
+2. **`Ambi-1.0.9-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
+3. **`Ambi-1.0.9-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
 
 > **Windows SmartScreen notice:** Windows binaries are not signed with a commercial EV Code Signing certificate. Click **More info → Run anyway** and verify checksums against `SHA256SUMS.txt`.
 

@@ -245,12 +245,13 @@ fun ConnectScreen(
             val mainSubtitle = if (mainNode != null) {
                 buildPingSpeedLabel(snapshot, mainNode) ?: "Основной узел · ${mainNode.protocol.uppercase()}"
             } else {
-                "Лучший по пингу"
+                "Лучший по задержке и скорости"
             }
 
             // AI Route card
             val aiNode: NodePublicView? = findValidNode(snapshot, snapshot.selectedAiTag, activeScenario)
                 ?: findValidNode(snapshot, snapshot.resolvedAiNow, activeScenario)
+                ?: findValidNode(snapshot, snapshot.autoAiTag, activeScenario)
                 ?: snapshot.nodes.firstOrNull { n ->
                     isGeminiOk(nodeScanMetrics(snapshot, n)) &&
                         !n.isReserve &&

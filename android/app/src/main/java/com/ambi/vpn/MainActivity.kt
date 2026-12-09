@@ -47,6 +47,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -68,6 +69,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.ambi.vpn.core.AmbiRepository
@@ -467,13 +469,30 @@ private fun AmbiAppShell(
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(lifecycleOwner, tunnelState.phase) {
-        if (tunnelState.phase != TunnelPhase.CONNECTED) return@LaunchedEffect
+    DisposableEffect(lifecycleOwner, repository) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> repository.setUiVisible(true)
+                Lifecycle.Event.ON_STOP -> repository.setUiVisible(false)
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            repository.setUiVisible(false)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(lifecycleOwner, tunnelState.phase, activeTab) {
+        if (tunnelState.phase != TunnelPhase.CONNECTED || activeTab != MainTab.CONNECT) {
+            return@LaunchedEffect
+        }
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            delay(1_500L)
+            delay(1_000L)
             while (isActive) {
                 runCatching { repository.refreshSnapshot(refreshLive = true) }
-                delay(8_000L)
+                delay(25_000L)
             }
         }
     }

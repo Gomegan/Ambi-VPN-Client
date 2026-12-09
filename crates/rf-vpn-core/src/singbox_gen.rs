@@ -1,7 +1,9 @@
 use crate::models::{
-    AppMatchKind, AppMode, AppRuleEntry, AppState, Node, NodeBackend, NodeRole, RoutePolicy,
-    TrafficScenario, TunStack, XrayBridgeRoute,
+    AppMatchKind, AppMode, AppRuleEntry, AppState, Node, NodeBackend, NodeRole, NodeScanMetrics,
+    RoutePolicy, TrafficScenario, TunStack, XrayBridgeRoute,
 };
+use crate::paths::Paths;
+use crate::store::{load_scan_cache, load_scan_cache_at};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -156,11 +158,19 @@ fn push_unique(list: &mut Vec<String>, item: String) {
     }
 }
 
+const TOP5_SPEED_POOL_SIZE: usize = 5;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectorPlan {
+    pub auto_mode_active: bool,
+    pub ai_auto_mode_active: bool,
+    pub best_eu_tag: Option<String>,
+    pub best_ai_tag: Option<String>,
     pub has_auto_eu: bool,
+    pub has_auto_ai: bool,
     pub has_auto_bypass: bool,
     pub auto_eu_tags: Vec<String>,
+    pub auto_ai_tags: Vec<String>,
     pub auto_bypass_tags: Vec<String>,
     pub eu_target: String,
     pub ai_target: String,
@@ -170,13 +180,152 @@ pub struct SelectorPlan {
     pub voice_outbounds: Vec<String>,
 }
 
+pub fn is_gemini_ok_status(status: Option<&str>) -> bool {
+    status.is_some_and(|s| s.starts_with("ОК") || s.starts_with("OK"))
+}
+
+pub fn is_openai_ok_status(status: Option<&str>) -> bool {
+    status.is_some_and(|s| s.starts_with("ОК") || s.starts_with("OK"))
+}
+
+#[derive(Clone, Copy)]
+struct ScoredCandidate<'a> {
+    tag: &'a str,
+    ttfb_ms: u64,
+    mbps: f64,
+    score: f64,
+}
+
+/// Ranks the Top-5 lowest-latency candidate nodes that completed a Phase 2 speed test
+/// (`anti_tspu_ok == Some(true)` and positive finite `phase2_mbps`) by balanced latency + speed.
+/// Returns ordered node tags, best first, or empty when no speed-tested candidates exist yet.
+pub fn select_best_top5_tags(
+    nodes: &[Node],
+    candidates: &[String],
+    scan_cache: &HashMap<String, NodeScanMetrics>,
+) -> Vec<String> {
+    let key_by_tag: HashMap<&str, &str> = nodes
+        .iter()
+        .map(|n| (n.tag.as_str(), n.key.as_str()))
+        .collect();
+
+    let mut top5: Vec<ScoredCandidate<'_>> = candidates
+        .iter()
+        .filter_map(|tag| {
+            let key = key_by_tag.get(tag.as_str()).copied()?;
+            let metrics = scan_cache.get(key)?;
+            if metrics.anti_tspu_ok != Some(true) {
+                return None;
+            }
+            let ttfb_ms = metrics.ttfb_ms?;
+            let mbps = metrics.phase2_mbps?;
+            if !mbps.is_finite() || mbps <= 0.0 {
+                return None;
+            }
+            Some(ScoredCandidate {
+                tag: tag.as_str(),
+                ttfb_ms,
+                mbps,
+                score: 0.0,
+            })
+        })
+        .collect();
+
+    if top5.is_empty() {
+        return Vec::new();
+    }
+
+    // Take up to the 5 fastest-responding nodes by latency (matching Phase 2 Top-5).
+    top5.sort_by(|a, b| {
+        a.ttfb_ms
+            .cmp(&b.ttfb_ms)
+            .then_with(|| b.mbps.total_cmp(&a.mbps))
+    });
+    top5.truncate(TOP5_SPEED_POOL_SIZE);
+
+    let min_ttfb = top5.iter().map(|c| c.ttfb_ms).min().unwrap_or(1).max(1) as f64;
+    let max_mbps = top5.iter().map(|c| c.mbps).fold(0.0_f64, f64::max);
+    if max_mbps <= 0.0 || !max_mbps.is_finite() {
+        return Vec::new();
+    }
+
+    for c in &mut top5 {
+        let latency_ratio = (min_ttfb / (c.ttfb_ms.max(1) as f64)).clamp(0.0, 1.0);
+        let speed_ratio = (c.mbps / max_mbps).clamp(0.0, 1.0);
+        c.score = latency_ratio.powf(0.45) * speed_ratio.powf(0.55);
+    }
+
+    top5.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.ttfb_ms.cmp(&b.ttfb_ms))
+            .then_with(|| b.mbps.total_cmp(&a.mbps))
+    });
+
+    top5.into_iter().map(|c| c.tag.to_string()).collect()
+}
+
+pub fn select_best_top5_eu_tags(
+    nodes: &[Node],
+    eu_candidates: &[String],
+    scan_cache: &HashMap<String, NodeScanMetrics>,
+) -> Vec<String> {
+    select_best_top5_tags(nodes, eu_candidates, scan_cache)
+}
+
+fn sort_tags_by_latency(
+    nodes: &[Node],
+    candidates: &[String],
+    scan_cache: Option<&HashMap<String, NodeScanMetrics>>,
+) -> Vec<String> {
+    let Some(cache) = scan_cache else {
+        return candidates.to_vec();
+    };
+    let key_by_tag: HashMap<&str, &str> = nodes
+        .iter()
+        .map(|n| (n.tag.as_str(), n.key.as_str()))
+        .collect();
+    let mut ordered: Vec<(usize, u64, String)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, tag)| {
+            let ttfb = key_by_tag
+                .get(tag.as_str())
+                .and_then(|k| cache.get(*k))
+                .and_then(|m| m.ttfb_ms)
+                .unwrap_or(u64::MAX);
+            (idx, ttfb, tag.clone())
+        })
+        .collect();
+    ordered.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    ordered.into_iter().map(|(_, _, tag)| tag).collect()
+}
+
 /// Computes `proxy-eu`, `proxy-ai`, `proxy-voice` outbound lists and targets identically
 /// for both initial `sing-box.json` generation and live Clash API switching.
 /// Reserve/limited nodes are NEVER placed into `auto-eu` or `auto-bypass` urltest groups.
 pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorPlan, String> {
+    build_selector_plan_with_cache(nodes, state, None)
+}
+
+pub fn build_selector_plan_for_paths(
+    paths: &Paths,
+    nodes: &[Node],
+    state: &AppState,
+) -> Result<SelectorPlan, String> {
+    let scan_cache = load_scan_cache(paths);
+    build_selector_plan_with_cache(nodes, state, Some(&scan_cache))
+}
+
+pub fn build_selector_plan_with_cache(
+    nodes: &[Node],
+    state: &AppState,
+    scan_cache: Option<&HashMap<String, NodeScanMetrics>>,
+) -> Result<SelectorPlan, String> {
     let mut all_active_tags: Vec<String> = Vec::new();
     let mut non_bypass_active_tags: Vec<String> = Vec::new();
     let mut primary_non_bypass_tags: Vec<String> = Vec::new();
+    let mut primary_regular_non_tiktok_tags: Vec<String> = Vec::new();
     let mut eu_urltest_tags: Vec<String> = Vec::new();
     let mut bypass_urltest_tags: Vec<String> = Vec::new();
     let mut all_bypass_tags: Vec<String> = Vec::new();
@@ -197,6 +346,9 @@ pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorP
             non_bypass_active_tags.push(sb_tag.clone());
             if !node.is_reserve {
                 primary_non_bypass_tags.push(sb_tag.clone());
+                if !is_tiktok {
+                    primary_regular_non_tiktok_tags.push(sb_tag.clone());
+                }
             }
         }
 
@@ -256,6 +408,65 @@ pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorP
     let has_auto_eu = !eu_urltest_tags.is_empty();
     let has_auto_bypass = !bypass_urltest_tags.is_empty();
 
+    let key_by_tag: HashMap<&str, &str> = nodes
+        .iter()
+        .map(|n| (n.tag.as_str(), n.key.as_str()))
+        .collect();
+    let ai_urltest_tags: Vec<String> = if let Some(cache) = scan_cache {
+        let gemini_ok: Vec<String> = primary_regular_non_tiktok_tags
+            .iter()
+            .filter(|tag| {
+                key_by_tag
+                    .get(tag.as_str())
+                    .and_then(|k| cache.get(*k))
+                    .is_some_and(|m| {
+                        m.anti_tspu_ok == Some(true)
+                            && is_gemini_ok_status(m.gemini_status.as_deref())
+                    })
+            })
+            .cloned()
+            .collect();
+        if !gemini_ok.is_empty() {
+            gemini_ok
+        } else {
+            let openai_ok: Vec<String> = primary_regular_non_tiktok_tags
+                .iter()
+                .filter(|tag| {
+                    key_by_tag
+                        .get(tag.as_str())
+                        .and_then(|k| cache.get(*k))
+                        .is_some_and(|m| {
+                            m.anti_tspu_ok == Some(true)
+                                && is_openai_ok_status(m.openai_status.as_deref())
+                        })
+                })
+                .cloned()
+                .collect();
+            if !openai_ok.is_empty() {
+                openai_ok
+            } else {
+                let alive_explicit_ai: Vec<String> = primary_ai_tags
+                    .iter()
+                    .filter(|tag| {
+                        key_by_tag
+                            .get(tag.as_str())
+                            .and_then(|k| cache.get(*k))
+                            .is_none_or(|m| m.anti_tspu_ok != Some(false))
+                    })
+                    .cloned()
+                    .collect();
+                if !alive_explicit_ai.is_empty() {
+                    alive_explicit_ai
+                } else {
+                    primary_ai_tags.clone()
+                }
+            }
+        }
+    } else {
+        primary_ai_tags.clone()
+    };
+    let has_auto_ai = !ai_urltest_tags.is_empty();
+
     let mut eu_outbounds = Vec::new();
     if has_auto_eu {
         eu_outbounds.push("auto-eu".to_string());
@@ -274,8 +485,14 @@ pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorP
     }
 
     let mut ai_outbounds = Vec::new();
+    if has_auto_ai {
+        ai_outbounds.push("auto-ai".to_string());
+    }
     if has_auto_bypass {
         ai_outbounds.push("auto-bypass".to_string());
+    }
+    for t in &ai_urltest_tags {
+        push_unique(&mut ai_outbounds, t.clone());
     }
     for t in &all_ai_tags {
         push_unique(&mut ai_outbounds, t.clone());
@@ -303,10 +520,86 @@ pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorP
         push_unique(&mut voice_outbounds, t.clone());
     }
 
-    let fallback_normal_eu: Option<String> = if has_auto_eu {
+    let scored_top5 = if has_auto_eu {
+        scan_cache
+            .map(|cache| select_best_top5_tags(nodes, &eu_urltest_tags, cache))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let best_eu_tag = scored_top5.first().cloned();
+    let effective_auto_eu_tags = if scored_top5.is_empty() {
+        eu_urltest_tags
+    } else {
+        scored_top5
+    };
+
+    let scored_ai_top5 = if has_auto_ai {
+        scan_cache
+            .map(|cache| select_best_top5_tags(nodes, &ai_urltest_tags, cache))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let best_ai_tag = scored_ai_top5.first().cloned();
+    let effective_auto_ai_tags = if !scored_ai_top5.is_empty() {
+        scored_ai_top5
+    } else {
+        let mut sorted = sort_tags_by_latency(nodes, &ai_urltest_tags, scan_cache);
+        sorted.truncate(TOP5_SPEED_POOL_SIZE);
+        sorted
+    };
+
+    let scored_voice_top5 = if !primary_voice_tags.is_empty() {
+        scan_cache
+            .map(|cache| select_best_top5_tags(nodes, &primary_voice_tags, cache))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let best_voice_tag = scored_voice_top5.first().cloned().or_else(|| {
+        sort_tags_by_latency(nodes, &primary_voice_tags, scan_cache)
+            .into_iter()
+            .next()
+    });
+
+    let manual_main_tag = state
+        .selected_main_tag
+        .as_deref()
+        .filter(|tag| {
+            *tag != "auto-bypass"
+                && !all_bypass_tags.iter().any(|b| b == *tag)
+                && eu_outbounds.iter().any(|x| x == tag)
+        })
+        .map(|s| s.to_string());
+    let manual_ai_tag = state
+        .selected_ai_tag
+        .as_deref()
+        .filter(|tag| {
+            *tag != "auto-bypass"
+                && !all_bypass_tags.iter().any(|b| b == *tag)
+                && ai_outbounds.iter().any(|x| x == tag)
+        })
+        .map(|s| s.to_string());
+    let auto_mode_active =
+        state.active_scenario == TrafficScenario::Normal && manual_main_tag.is_none();
+    let ai_auto_mode_active =
+        state.active_scenario == TrafficScenario::Normal && manual_ai_tag.is_none();
+
+    let fallback_normal_eu: Option<String> = if let Some(ref best) = best_eu_tag {
+        Some(best.clone())
+    } else if has_auto_eu {
         Some("auto-eu".to_string())
     } else {
         non_bypass_active_tags.first().cloned()
+    };
+
+    let fallback_normal_ai: String = if let Some(ref best) = best_ai_tag {
+        best.clone()
+    } else if has_auto_ai {
+        "auto-ai".to_string()
+    } else {
+        "proxy-eu".to_string()
     };
 
     let (eu_target, ai_target, voice_target) = match state.active_scenario {
@@ -314,35 +607,9 @@ pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorP
             let Some(norm_fallback) = fallback_normal_eu.clone() else {
                 return Err("Нет ни одного обычного (не-Обход) сервера. Переключите сценарий на «Обход блокировок» или добавьте обычный сервер.".to_string());
             };
-            let eu = state
-                .selected_main_tag
-                .as_deref()
-                .filter(|tag| {
-                    *tag != "auto-bypass"
-                        && !all_bypass_tags.iter().any(|b| b == *tag)
-                        && eu_outbounds.iter().any(|x| x == tag)
-                })
-                .map(|s| s.to_string())
-                .unwrap_or(norm_fallback);
-            let ai = state
-                .selected_ai_tag
-                .as_deref()
-                .filter(|tag| {
-                    *tag != "auto-bypass"
-                        && !all_bypass_tags.iter().any(|b| b == *tag)
-                        && ai_outbounds.iter().any(|x| x == tag)
-                })
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    primary_ai_tags
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "proxy-eu".to_string())
-                });
-            let voice = primary_voice_tags
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "proxy-eu".to_string());
+            let eu = manual_main_tag.unwrap_or(norm_fallback);
+            let ai = manual_ai_tag.unwrap_or(fallback_normal_ai);
+            let voice = best_voice_tag.unwrap_or_else(|| "proxy-eu".to_string());
             (eu, ai, voice)
         }
         TrafficScenario::Bypass => {
@@ -387,9 +654,15 @@ pub fn build_selector_plan(nodes: &[Node], state: &AppState) -> Result<SelectorP
     };
 
     Ok(SelectorPlan {
+        auto_mode_active,
+        ai_auto_mode_active,
+        best_eu_tag,
+        best_ai_tag,
         has_auto_eu,
+        has_auto_ai,
         has_auto_bypass,
-        auto_eu_tags: eu_urltest_tags,
+        auto_eu_tags: effective_auto_eu_tags,
+        auto_ai_tags: effective_auto_ai_tags,
         auto_bypass_tags: bypass_urltest_tags,
         eu_target,
         ai_target,
@@ -571,10 +844,11 @@ fn generate_singbox_config_inner(
         all_tags.push(sb_tag);
     }
 
-    let plan = build_selector_plan(nodes, state)?;
+    let scan_cache = load_scan_cache_at(&project_root.join("runtime"));
+    let plan = build_selector_plan_with_cache(nodes, state, Some(&scan_cache))?;
 
     let (urltest_interval, urltest_idle_timeout) = match target {
-        ConfigTarget::Android => ("10m", "15m"),
+        ConfigTarget::Android => ("25m", "35m"),
         ConfigTarget::Desktop { .. } => ("3m", "10m"),
     };
 
@@ -583,6 +857,19 @@ fn generate_singbox_config_inner(
             "type": "urltest",
             "tag": "auto-eu",
             "outbounds": plan.auto_eu_tags,
+            "url": "https://cp.cloudflare.com/generate_204",
+            "interval": urltest_interval,
+            "tolerance": 80,
+            "idle_timeout": urltest_idle_timeout,
+            "interrupt_exist_connections": true
+        }));
+    }
+
+    if plan.has_auto_ai {
+        outbounds.push(json!({
+            "type": "urltest",
+            "tag": "auto-ai",
+            "outbounds": plan.auto_ai_tags,
             "url": "https://cp.cloudflare.com/generate_204",
             "interval": urltest_interval,
             "tolerance": 80,
@@ -976,15 +1263,17 @@ fn generate_singbox_config_inner(
             }));
         }
         ConfigTarget::Android => {
-            rules.push(json!({
-                "type": "logical",
-                "mode": "and",
-                "rules": [
-                    {"network": ["udp"]},
-                    {"package_name": ["com.discord"]}
-                ],
-                "outbound": "proxy-voice"
-            }));
+            if plan.voice_target != "proxy-eu" && plan.voice_target != plan.eu_target {
+                rules.push(json!({
+                    "type": "logical",
+                    "mode": "and",
+                    "rules": [
+                        {"network": ["udp"]},
+                        {"package_name": ["com.discord"]}
+                    ],
+                    "outbound": "proxy-voice"
+                }));
+            }
             rules.push(json!({
                 "domain_suffix": ["discord.media", "discordapp.net"],
                 "network": ["udp"],
@@ -1520,8 +1809,8 @@ mod tests {
             .iter()
             .find(|o| o["tag"] == "auto-eu")
             .unwrap();
-        assert_eq!(auto_eu["interval"], "10m");
-        assert_eq!(auto_eu["idle_timeout"], "15m");
+        assert_eq!(auto_eu["interval"], "25m");
+        assert_eq!(auto_eu["idle_timeout"], "35m");
         // sing-box enforces interval <= idle_timeout on urltest outbounds
         let parse_mins = |s: &str| s.trim_end_matches('m').parse::<u32>().unwrap();
         assert!(
@@ -1544,5 +1833,166 @@ mod tests {
             .position(|r| r["rule_set"] == json!(["user-us"]))
             .unwrap();
         assert!(us_idx < ru_idx, "user-us must precede built-in RU direct suffixes");
+    }
+
+    #[test]
+    fn auto_eu_picks_top5_balanced_latency_and_speed_over_throttled_low_ping() {
+        let mk_metric = |tag: &str, ttfb_ms: u64, mbps: f64| NodeScanMetrics {
+            tag: tag.into(),
+            key: tag.into(),
+            name: tag.into(),
+            status_text: "OK".into(),
+            ttfb_ms: Some(ttfb_ms),
+            probe_bytes: 131_072,
+            anti_tspu_ok: Some(true),
+            exit_ip: None,
+            country: None,
+            gemini_status: None,
+            openai_status: None,
+            phase2_mbps: Some(mbps),
+        };
+
+        let nodes = vec![
+            mk_node("n1", "DE-throttled", NodeRole::Eu, false),
+            mk_node("n2", "SE-balanced", NodeRole::Eu, false),
+            mk_node("n3", "NL-mid", NodeRole::Eu, false),
+            mk_node("n4", "PL-mid", NodeRole::Eu, false),
+            mk_node("n5", "FI-mid", NodeRole::Eu, false),
+            mk_node("n6", "FR-6th-ultra-fast", NodeRole::Eu, false),
+            mk_node("n7", "DE-TikTok-1", NodeRole::Eu, false),
+            mk_node("n8", "US-reserve", NodeRole::Eu, true),
+            mk_node("n9", "LTE-bypass", NodeRole::Bypass, false),
+        ];
+
+        let mut cache = HashMap::new();
+        // Top-5 lowest ping EU candidates:
+        cache.insert("DE-throttled".into(), mk_metric("DE-throttled", 120, 8.0));
+        cache.insert("SE-balanced".into(), mk_metric("SE-balanced", 150, 210.0));
+        cache.insert("NL-mid".into(), mk_metric("NL-mid", 165, 110.0));
+        cache.insert("PL-mid".into(), mk_metric("PL-mid", 180, 95.0));
+        cache.insert("FI-mid".into(), mk_metric("FI-mid", 200, 130.0));
+        // 6th highest-ping node must NOT displace Top-5 even if faster
+        cache.insert("FR-6th-ultra-fast".into(), mk_metric("FR-6th-ultra-fast", 350, 400.0));
+        // TikTok, Reserve, and Bypass nodes are excluded from auto-eu
+        cache.insert("DE-TikTok-1".into(), mk_metric("DE-TikTok-1", 80, 300.0));
+        cache.insert("US-reserve".into(), mk_metric("US-reserve", 70, 350.0));
+        cache.insert("LTE-bypass".into(), mk_metric("LTE-bypass", 40, 250.0));
+
+        let plan = build_selector_plan_with_cache(&nodes, &AppState::default(), Some(&cache)).unwrap();
+        assert!(plan.auto_mode_active);
+        assert_eq!(plan.best_eu_tag.as_deref(), Some("SE-balanced"));
+        assert_eq!(plan.eu_target, "SE-balanced");
+        assert_eq!(plan.auto_eu_tags.len(), 5);
+        assert_eq!(plan.auto_eu_tags[0], "SE-balanced");
+        assert!(!plan.auto_eu_tags.contains(&"FR-6th-ultra-fast".to_string()));
+        assert!(!plan.auto_eu_tags.contains(&"DE-TikTok-1".to_string()));
+        assert!(!plan.auto_eu_tags.contains(&"US-reserve".to_string()));
+        assert!(!plan.auto_eu_tags.contains(&"LTE-bypass".to_string()));
+    }
+
+    #[test]
+    fn auto_ai_picks_top5_balanced_latency_and_speed_among_gemini_ok_nodes() {
+        let mk_ai_metric = |tag: &str, ttfb_ms: u64, mbps: f64, gemini: Option<&str>| {
+            NodeScanMetrics {
+                tag: tag.into(),
+                key: tag.into(),
+                name: tag.into(),
+                status_text: "OK".into(),
+                ttfb_ms: Some(ttfb_ms),
+                probe_bytes: 131_072,
+                anti_tspu_ok: Some(true),
+                exit_ip: None,
+                country: None,
+                gemini_status: gemini.map(str::to_string),
+                openai_status: Some("ОК".into()),
+                phase2_mbps: Some(mbps),
+            }
+        };
+
+        let nodes = vec![
+            mk_node("n1", "SE-fast-no-ai", NodeRole::Eu, false),
+            mk_node("n2", "DE-gem-throttled", NodeRole::Eu, false),
+            mk_node("n3", "FR-gem-balanced", NodeRole::Eu, false),
+            mk_node("n4", "NL-gem-mid", NodeRole::Eu, false),
+            mk_node("n5", "FI-gem-mid", NodeRole::Eu, false),
+            mk_node("n6", "US-gem-mid", NodeRole::AiUs, false),
+            mk_node("n7", "CH-gem-6th", NodeRole::Eu, false),
+            mk_node("n8", "US-res-gem", NodeRole::AiUs, true),
+        ];
+
+        let mut cache = HashMap::new();
+        // Main winner has no Gemini
+        cache.insert("SE-fast-no-ai".into(), mk_ai_metric("SE-fast-no-ai", 130, 220.0, Some("Геоблок (RUS)")));
+        // Top-5 Gemini-OK nodes:
+        cache.insert("DE-gem-throttled".into(), mk_ai_metric("DE-gem-throttled", 140, 12.0, Some("ОК (DEU)")));
+        cache.insert("FR-gem-balanced".into(), mk_ai_metric("FR-gem-balanced", 160, 195.0, Some("ОК (FRA)")));
+        cache.insert("NL-gem-mid".into(), mk_ai_metric("NL-gem-mid", 175, 120.0, Some("ОК (NLD)")));
+        cache.insert("FI-gem-mid".into(), mk_ai_metric("FI-gem-mid", 190, 110.0, Some("ОК (FIN)")));
+        cache.insert("US-gem-mid".into(), mk_ai_metric("US-gem-mid", 220, 140.0, Some("ОК (USA)")));
+        // 6th Gemini-OK must not displace Top-5 even if faster
+        cache.insert("CH-gem-6th".into(), mk_ai_metric("CH-gem-6th", 320, 350.0, Some("ОК (CHE)")));
+        // Reserve node must not enter auto-ai
+        cache.insert("US-res-gem".into(), mk_ai_metric("US-res-gem", 90, 300.0, Some("ОК (USA)")));
+
+        let plan = build_selector_plan_with_cache(&nodes, &AppState::default(), Some(&cache)).unwrap();
+        assert_eq!(plan.best_eu_tag.as_deref(), Some("SE-fast-no-ai"));
+        assert_eq!(plan.eu_target, "SE-fast-no-ai");
+        assert!(plan.ai_auto_mode_active);
+        assert!(plan.has_auto_ai);
+        assert_eq!(plan.best_ai_tag.as_deref(), Some("FR-gem-balanced"));
+        assert_eq!(plan.ai_target, "FR-gem-balanced");
+        assert_eq!(plan.auto_ai_tags.len(), 5);
+        assert_eq!(plan.auto_ai_tags[0], "FR-gem-balanced");
+        assert!(!plan.auto_ai_tags.contains(&"SE-fast-no-ai".to_string()));
+        assert!(!plan.auto_ai_tags.contains(&"CH-gem-6th".to_string()));
+        assert!(!plan.auto_ai_tags.contains(&"US-res-gem".to_string()));
+    }
+
+    #[test]
+    fn android_omits_discord_package_rule_unless_dedicated_voice_node_configured() {
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            test_socks_port: 17899,
+            clash_port: 19097,
+            xray_bridge_port: 20170,
+        };
+        let has_pkg_rule = |rules: &[Value]| {
+            rules.iter().any(|r| {
+                r["rules"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|sub| sub["package_name"] == json!(["com.discord"])))
+            })
+        };
+
+        // Without Voice nodes, proxy-voice points to proxy-eu -> omit package_name to avoid FindConnectionOwner IPC
+        let eu_only = vec![mk_node("n1", "DE-1", NodeRole::Eu, false)];
+        let gen_eu = generate_singbox_config_android(
+            Path::new("/nonexistent/android/files"),
+            &eu_only,
+            &[],
+            &AppState::default(),
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+        assert!(!has_pkg_rule(gen_eu.config["route"]["rules"].as_array().unwrap()));
+
+        // With dedicated Voice node, preserve com.discord UDP package matching
+        let with_voice = vec![
+            mk_node("n1", "DE-1", NodeRole::Eu, false),
+            mk_node("n2", "VOICE-1", NodeRole::Voice, false),
+        ];
+        let gen_voice = generate_singbox_config_android(
+            Path::new("/nonexistent/android/files"),
+            &with_voice,
+            &[],
+            &AppState::default(),
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+        assert!(has_pkg_rule(gen_voice.config["route"]["rules"].as_array().unwrap()));
     }
 }

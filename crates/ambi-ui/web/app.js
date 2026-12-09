@@ -2,7 +2,7 @@
   "use strict";
 
   let snap = null;
-  let appVersion = "1.0.8";
+  let appVersion = "1.0.9";
   let lastScanRunning = false;
   let activeTab = "connect";
   let appsSubTab = "apps";
@@ -340,7 +340,7 @@
       findNode(pinnedMainTag) || findNode(snap.resolved_eu_now);
     let mainName = "Автовыбор";
     let mainCc = "EU";
-    let mainMeta = "Лучший по пингу · автообход при блокировке";
+    let mainMeta = "Лучший по задержке и скорости · автообход";
     if (activeMain) {
       mainName = activeMain.displayName;
       mainCc = activeMain.countryCode;
@@ -357,6 +357,7 @@
     const activeAi =
       findNode(snap.selected_ai_tag) ||
       findNode(snap.resolved_ai_now) ||
+      findNode(snap.auto_ai_tag) ||
       nodes.find((n) => isGeminiOk(nodeMetrics(n)) && !n.isReserve && n.role !== "bypass");
     let aiName = "Автовыбор ИИ";
     let aiCc = "";
@@ -1285,8 +1286,8 @@
         <button type="button" class="picker-item ${!currentSel ? "is-selected" : ""}" data-pick-tag="">
           ${isAi ? `<span class="badge">AI</span>` : `<img src="http://ambi.localhost/flag/GLOBE.svg" width="18" height="18" alt="">`}
           <div style="flex:1">
-            <div class="row-title">Автовыбор (лучший пинг)</div>
-            <div class="row-sub">${isAi ? "Лучший сервер для ИИ" : "Основные серверы + автообход при блокировке"}</div>
+            <div class="row-title">Автовыбор (пинг и скорость)</div>
+            <div class="row-sub">${isAi ? "Лучший из Топ-5 для ИИ и сервисов" : "Лучший из Топ-5 + автообход при блокировке"}</div>
           </div>
         </button>
       `;

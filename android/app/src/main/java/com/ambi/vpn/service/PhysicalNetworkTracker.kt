@@ -29,9 +29,13 @@ class PhysicalNetworkTracker(
     private val cm = context.getSystemService(ConnectivityManager::class.java)
     private val fallbackList: List<String> = parseFallbackDns(fallbackDns)
     private val nonVpnNetworks = LinkedHashMap<Long, Pair<Network, NetworkCapabilities>>()
+    private val capabilityScoreKeys = HashMap<Long, Int>()
+    private val ifaceIndexCache = HashMap<Pair<Long, String>, Int>()
 
     @Volatile
     private var lastActiveNonVpnHandle: Long? = null
+    @Volatile
+    private var lastEmittedSignature: String? = null
 
     private var callback: ConnectivityManager.NetworkCallback? = null
 
@@ -39,6 +43,7 @@ class PhysicalNetworkTracker(
         stop()
         seedCurrentNetworks()
         val snap = computeSnapshot()
+        lastEmittedSignature = snapshotSignature(snap)
         onChanged(snap)
 
         val cmRef = cm ?: return snap
@@ -50,38 +55,76 @@ class PhysicalNetworkTracker(
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val caps = cmRef.getNetworkCapabilities(network) ?: return
+                val scoreKey = capsScoreKey(caps)
                 synchronized(nonVpnNetworks) {
                     nonVpnNetworks[network.networkHandle] = network to caps
+                    capabilityScoreKeys[network.networkHandle] = scoreKey
                 }
                 updateActiveHandleHint(cmRef)
-                onChanged(computeSnapshot())
+                emitIfChanged()
             }
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                synchronized(nonVpnNetworks) {
-                    nonVpnNetworks[network.networkHandle] = network to caps
+                val handle = network.networkHandle
+                val scoreKey = capsScoreKey(caps)
+                val changed = synchronized(nonVpnNetworks) {
+                    val prevKey = capabilityScoreKeys[handle]
+                    nonVpnNetworks[handle] = network to caps
+                    capabilityScoreKeys[handle] = scoreKey
+                    prevKey != scoreKey
+                }
+                if (!changed) {
+                    return
                 }
                 updateActiveHandleHint(cmRef)
-                onChanged(computeSnapshot())
+                emitIfChanged()
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
                 updateActiveHandleHint(cmRef)
-                onChanged(computeSnapshot())
+                emitIfChanged()
             }
 
             override fun onLost(network: Network) {
+                val handle = network.networkHandle
                 synchronized(nonVpnNetworks) {
-                    nonVpnNetworks.remove(network.networkHandle)
+                    nonVpnNetworks.remove(handle)
+                    capabilityScoreKeys.remove(handle)
+                    ifaceIndexCache.keys.removeAll { it.first == handle }
                 }
                 updateActiveHandleHint(cmRef)
-                onChanged(computeSnapshot())
+                emitIfChanged()
             }
         }
 
         callback = cb
         runCatching { cmRef.registerNetworkCallback(request, cb) }
         return snap
+    }
+
+    private fun capsScoreKey(caps: NetworkCapabilities): Int {
+        var key = 0
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) key = key or 1
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) key = key or 2
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)) key = key or 4
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) key = key or 8
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) key = key or 16
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) key = key or 32
+        return key
+    }
+
+    private fun snapshotSignature(snap: PhysicalNetworkSnapshot): String {
+        val netHandle = snap.network?.networkHandle ?: 0L
+        return "$netHandle|${snap.ifName}|${snap.ifIndex}|${snap.cidrsCsv}|${snap.mergedDnsCsv}|${snap.metered}"
+    }
+
+    private fun emitIfChanged() {
+        val snap = computeSnapshot()
+        val sig = snapshotSignature(snap)
+        if (sig != lastEmittedSignature) {
+            lastEmittedSignature = sig
+            onChanged(snap)
+        }
     }
 
     fun currentSnapshot(): PhysicalNetworkSnapshot {
@@ -100,7 +143,10 @@ class PhysicalNetworkTracker(
         }
         synchronized(nonVpnNetworks) {
             nonVpnNetworks.clear()
+            capabilityScoreKeys.clear()
+            ifaceIndexCache.clear()
         }
+        lastEmittedSignature = null
     }
 
     @Suppress("DEPRECATION")
@@ -109,12 +155,14 @@ class PhysicalNetworkTracker(
         updateActiveHandleHint(cmRef)
         synchronized(nonVpnNetworks) {
             nonVpnNetworks.clear()
+            capabilityScoreKeys.clear()
             for (net in cmRef.allNetworks) {
                 val caps = cmRef.getNetworkCapabilities(net) ?: continue
                 if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                     caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 ) {
                     nonVpnNetworks[net.networkHandle] = net to caps
+                    capabilityScoreKeys[net.networkHandle] = capsScoreKey(caps)
                 }
             }
         }
@@ -164,7 +212,11 @@ class PhysicalNetworkTracker(
         val (network, caps) = chosen
         val lp = cmRef.getLinkProperties(network)
         val ifName = lp?.interfaceName?.trim().orEmpty().ifEmpty { "wlan0" }
-        val ifIndex = runCatching { NetworkInterface.getByName(ifName)?.index ?: 1 }.getOrDefault(1)
+        val cacheKey = network.networkHandle to ifName
+        val ifIndex = synchronized(nonVpnNetworks) { ifaceIndexCache[cacheKey] }
+            ?: runCatching { NetworkInterface.getByName(ifName)?.index ?: 1 }
+                .getOrDefault(1)
+                .also { idx -> synchronized(nonVpnNetworks) { ifaceIndexCache[cacheKey] = idx } }
         val cidrsCsv = lp?.linkAddresses?.mapNotNull { la ->
             val host = la.address?.hostAddress?.substringBefore('%')?.takeIf { it.isNotBlank() }
                 ?: return@mapNotNull null

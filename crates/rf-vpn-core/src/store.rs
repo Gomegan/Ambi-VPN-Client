@@ -492,14 +492,18 @@ pub fn resolve_nodes_from_state(paths: &Paths, state: &AppState) -> Result<(Vec<
     Ok((all_nodes, using_templates))
 }
 
-pub fn load_scan_cache(paths: &Paths) -> HashMap<String, NodeScanMetrics> {
-    let cache_path = paths.runtime_dir.join("scan-cache.json");
+pub fn load_scan_cache_at(runtime_dir: &Path) -> HashMap<String, NodeScanMetrics> {
+    let cache_path = runtime_dir.join("scan-cache.json");
     if let Ok(raw) = fs::read_to_string(cache_path) {
         if let Ok(map) = serde_json::from_str::<HashMap<String, NodeScanMetrics>>(&raw) {
             return map;
         }
     }
     HashMap::new()
+}
+
+pub fn load_scan_cache(paths: &Paths) -> HashMap<String, NodeScanMetrics> {
+    load_scan_cache_at(&paths.runtime_dir)
 }
 
 pub fn save_scan_cache(paths: &Paths, cache: &HashMap<String, NodeScanMetrics>) {

@@ -50,6 +50,8 @@ class AmbiRepository private constructor(private val appContext: Context) {
     @Volatile
     private var initialized = false
     @Volatile
+    private var uiVisible = false
+    @Volatile
     private var appliedTunnelRulesKey: String? = null
     private var startupAutoRefreshStarted = false
     private var activeScanJob: Job? = null
@@ -91,11 +93,27 @@ class AmbiRepository private constructor(private val appContext: Context) {
             }
 
             if (prevPhase != phase && (phase == TunnelPhase.CONNECTED || phase == TunnelPhase.DISCONNECTED)) {
+                if (phase == TunnelPhase.CONNECTED && uiVisible) {
+                    notifyVpnUiVisibility(true)
+                }
                 scope.launch {
                     runCatching { refreshSnapshot(refreshLive = (phase == TunnelPhase.CONNECTED)) }
                 }
             }
         }
+    }
+
+    fun setUiVisible(visible: Boolean) {
+        uiVisible = visible
+        notifyVpnUiVisibility(visible)
+    }
+
+    private fun notifyVpnUiVisibility(visible: Boolean) {
+        val intent = Intent(ServiceIpcContract.ACTION_UI_VISIBILITY).apply {
+            setPackage(appContext.packageName)
+            putExtra(ServiceIpcContract.EXTRA_UI_VISIBLE, visible)
+        }
+        appContext.sendBroadcast(intent)
     }
 
     init {

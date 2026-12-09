@@ -33,7 +33,7 @@ use rf_vpn_core::scanner::ScannerManager;
 use rf_vpn_core::service_ipc::{
     is_service_available, try_service_resolve_conflicts, ServiceResolveOutcome,
 };
-use rf_vpn_core::singbox_gen::{build_selector_plan, random_hex, SelectorPlan};
+use rf_vpn_core::singbox_gen::{build_selector_plan_for_paths, random_hex, SelectorPlan};
 use rf_vpn_core::store::{
     add_user_rule_domain, build_node_public_views, load_state, read_user_rule_domains,
     remove_user_rule_domain, reset_user_rule_files_to_defaults, resolve_nodes_from_state,
@@ -133,6 +133,7 @@ pub struct AppSnapshot {
     pub selected_ai_tag: Option<String>,
     pub resolved_eu_now: Option<String>,
     pub resolved_ai_now: Option<String>,
+    pub auto_ai_tag: Option<String>,
     pub direct_dns: String,
     pub device_hwid: String,
     pub minimize_to_tray: bool,
@@ -253,6 +254,14 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
     let (nodes, _) = resolve_nodes_from_state(&shared.paths, &st)
         .unwrap_or_else(|_| (Vec::new(), false));
     let node_views = build_node_public_views(&nodes, &st);
+    let auto_ai_tag = build_selector_plan_for_paths(&shared.paths, &nodes, &st)
+        .ok()
+        .filter(|p| p.ai_auto_mode_active)
+        .and_then(|p| {
+            p.best_ai_tag
+                .or_else(|| p.auto_ai_tags.first().cloned())
+                .or(p.best_eu_tag)
+        });
 
     let ctrl = check_live_control(&shared.paths);
     let busy = shared.busy.load(Ordering::Relaxed);
@@ -316,6 +325,7 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
         selected_ai_tag: st.selected_ai_tag.clone(),
         resolved_eu_now: if ctrl.is_some() { resolved.eu_now } else { None },
         resolved_ai_now: if ctrl.is_some() { resolved.ai_now } else { None },
+        auto_ai_tag,
         direct_dns: st.direct_dns.clone(),
         device_hwid: st.device_hwid.clone(),
         minimize_to_tray: st.minimize_to_tray,
@@ -394,7 +404,7 @@ fn compute_plan_for_state(
     state: &AppState,
 ) -> Result<(Vec<Node>, SelectorPlan), String> {
     let (nodes, _) = resolve_nodes_from_state(paths, state)?;
-    let plan = build_selector_plan(&nodes, state)?;
+    let plan = build_selector_plan_for_paths(paths, &nodes, state)?;
     Ok((nodes, plan))
 }
 
@@ -632,76 +642,214 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
             let should_check = {
                 let _g = sh.lock_state();
                 let s = load_state(&sh.paths);
-                s.selected_main_tag.is_none()
-                    && s.selected_bypass_tag.is_none()
-                    && s.active_scenario == TrafficScenario::Normal
+                s.active_scenario == TrafficScenario::Normal
+                    && (s.selected_main_tag.is_none() || s.selected_ai_tag.is_none())
             };
             if should_check {
                 if let Ok(proxies) = get_proxies_state(&ctrl_c).await {
-                    if proxies.contains_key("auto-bypass") && proxies.contains_key("auto-eu") {
-                        let eu_ok = probe_proxy_group_delay(&ctrl_c, "auto-eu", 5000).await;
-                        let in_failover = sh.auto_failover_bypass.load(Ordering::Relaxed);
-                        if !in_failover && !eu_ok {
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                            if cancel.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            if !probe_proxy_group_delay(&ctrl_c, "auto-eu", 5000).await
-                                && select_proxy_group(&ctrl_c, "proxy-eu", "auto-bypass")
-                                    .await
-                                    .is_ok()
-                            {
-                                if proxies.contains_key("proxy-ai") {
-                                    let _ = select_proxy_group(&ctrl_c, "proxy-ai", "auto-bypass")
-                                        .await;
-                                }
-                                if proxies.contains_key("proxy-voice") {
-                                    let _ =
-                                        select_proxy_group(&ctrl_c, "proxy-voice", "auto-bypass")
+                    let plan_opt = {
+                        let _g = sh.lock_state();
+                        let s = load_state(&sh.paths);
+                        compute_plan_for_state(&sh.paths, &s).ok().map(|(_, p)| p)
+                    };
+                    let has_auto_bypass = proxies.contains_key("auto-bypass");
+                    let has_auto_eu = proxies.contains_key("auto-eu");
+                    let has_auto_ai = proxies.contains_key("auto-ai");
+                    if let Some(plan) = plan_opt {
+                        if plan.auto_mode_active && has_auto_bypass {
+                            let in_failover = sh.auto_failover_bypass.load(Ordering::Relaxed);
+                            let live_eu_now = proxies
+                                .get("proxy-eu")
+                                .and_then(|e| e.now.as_deref())
+                                .filter(|t| *t != "auto-bypass");
+                            let primary_probe = live_eu_now
+                                .unwrap_or(plan.eu_target.as_str())
+                                .to_string();
+
+                            if !in_failover {
+                                let primary_ok =
+                                    probe_proxy_group_delay(&ctrl_c, &primary_probe, 5000).await;
+                                if !primary_ok {
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                    if cancel.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    if !probe_proxy_group_delay(&ctrl_c, &primary_probe, 5000).await
+                                    {
+                                        // Tier 1 -> Tier 2: fall back from dead primary EU node to Top-5 urltest (`auto-eu`)
+                                        let fallback_ok = if primary_probe != "auto-eu"
+                                            && has_auto_eu
+                                        {
+                                            probe_proxy_group_delay(&ctrl_c, "auto-eu", 5000).await
+                                        } else {
+                                            false
+                                        };
+                                        if fallback_ok {
+                                            if select_proxy_group(&ctrl_c, "proxy-eu", "auto-eu")
+                                                .await
+                                                .is_ok()
+                                            {
+                                                let _ = close_connections_by_chains(
+                                                    &ctrl_c,
+                                                    &["proxy-eu"],
+                                                )
+                                                .await;
+                                                refresh_clash_resolved_routes(&sh, &ctrl_c).await;
+                                            }
+                                        } else if select_proxy_group(
+                                            &ctrl_c,
+                                            "proxy-eu",
+                                            "auto-bypass",
+                                        )
+                                        .await
+                                        .is_ok()
+                                        {
+                                            // Tier 2 -> Tier 3: all regular Top-5 EU failed (BS white-lists) -> auto-bypass
+                                            if proxies.contains_key("proxy-ai") {
+                                                let _ = select_proxy_group(
+                                                    &ctrl_c,
+                                                    "proxy-ai",
+                                                    "auto-bypass",
+                                                )
+                                                .await;
+                                            }
+                                            if proxies.contains_key("proxy-voice") {
+                                                let _ = select_proxy_group(
+                                                    &ctrl_c,
+                                                    "proxy-voice",
+                                                    "auto-bypass",
+                                                )
+                                                .await;
+                                            }
+                                            let _ = close_connections_by_chains(
+                                                &ctrl_c,
+                                                &["proxy-eu", "proxy-ai", "proxy-voice"],
+                                            )
                                             .await;
+                                            sh.auto_failover_bypass.store(true, Ordering::SeqCst);
+                                            refresh_clash_resolved_routes(&sh, &ctrl_c).await;
+                                        }
+                                    }
                                 }
-                                let _ = close_connections_by_chains(
-                                    &ctrl_c,
-                                    &["proxy-eu", "proxy-ai", "proxy-voice"],
-                                )
-                                .await;
-                                sh.auto_failover_bypass.store(true, Ordering::SeqCst);
-                                refresh_clash_resolved_routes(&sh, &ctrl_c).await;
-                            }
-                        } else if in_failover && eu_ok {
-                            let plan_opt = {
-                                let _g = sh.lock_state();
-                                let s = load_state(&sh.paths);
-                                compute_plan_for_state(&sh.paths, &s).ok().map(|(_, p)| p)
-                            };
-                            if let Some(plan) = plan_opt {
-                                if select_proxy_group(&ctrl_c, "proxy-eu", &plan.eu_target)
-                                    .await
-                                    .is_ok()
+                            } else {
+                                // Currently in BS bypass failover: restore best primary node first, or Top-5 `auto-eu`.
+                                let restore_target = if plan.eu_target != "auto-eu"
+                                    && proxies
+                                        .get("proxy-eu")
+                                        .is_some_and(|e| e.all.iter().any(|x| x == &plan.eu_target))
+                                    && probe_proxy_group_delay(&ctrl_c, &plan.eu_target, 5000)
+                                        .await
                                 {
-                                    if proxies.contains_key("proxy-ai") {
-                                        let _ = select_proxy_group(
+                                    Some(plan.eu_target.as_str())
+                                } else if has_auto_eu
+                                    && probe_proxy_group_delay(&ctrl_c, "auto-eu", 5000).await
+                                {
+                                    Some("auto-eu")
+                                } else {
+                                    None
+                                };
+
+                                if let Some(target_eu) = restore_target {
+                                    if select_proxy_group(&ctrl_c, "proxy-eu", target_eu)
+                                        .await
+                                        .is_ok()
+                                    {
+                                        if let Some(proxy_ai) = proxies.get("proxy-ai") {
+                                            let ai_restore = std::iter::once(&plan.ai_target)
+                                                .chain(plan.auto_ai_tags.iter())
+                                                .find(|t| {
+                                                    proxy_ai.all.is_empty()
+                                                        || proxy_ai.all.iter().any(|x| x == *t)
+                                                })
+                                                .map(String::as_str)
+                                                .unwrap_or("proxy-eu");
+                                            let _ = select_proxy_group(
+                                                &ctrl_c,
+                                                "proxy-ai",
+                                                ai_restore,
+                                            )
+                                            .await;
+                                        }
+                                        if proxies.contains_key("proxy-voice") {
+                                            let _ = select_proxy_group(
+                                                &ctrl_c,
+                                                "proxy-voice",
+                                                &plan.voice_target,
+                                            )
+                                            .await;
+                                        }
+                                        let _ = close_connections_by_chains(
                                             &ctrl_c,
-                                            "proxy-ai",
-                                            &plan.ai_target,
+                                            &["proxy-eu", "proxy-ai", "proxy-voice"],
                                         )
                                         .await;
+                                        sh.auto_failover_bypass.store(false, Ordering::SeqCst);
+                                        refresh_clash_resolved_routes(&sh, &ctrl_c).await;
                                     }
-                                    if proxies.contains_key("proxy-voice") {
-                                        let _ = select_proxy_group(
-                                            &ctrl_c,
-                                            "proxy-voice",
-                                            &plan.voice_target,
-                                        )
-                                        .await;
+                                }
+                            }
+                        }
+
+                        // Independent health check for Auto AI (`proxy-ai`) when not in BS failover
+                        if plan.ai_auto_mode_active
+                            && !sh.auto_failover_bypass.load(Ordering::Relaxed)
+                        {
+                            if let Some(proxy_ai) = proxies.get("proxy-ai") {
+                                let ai_probe = proxy_ai
+                                    .now
+                                    .as_deref()
+                                    .filter(|t| *t != "auto-bypass" && *t != "proxy-eu")
+                                    .map(str::to_string);
+                                if let Some(probe_target) = ai_probe {
+                                    if !probe_proxy_group_delay(&ctrl_c, &probe_target, 5000).await
+                                    {
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                        if cancel.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        if !probe_proxy_group_delay(&ctrl_c, &probe_target, 5000)
+                                            .await
+                                        {
+                                            let fallback_ai = if probe_target != "auto-ai"
+                                                && has_auto_ai
+                                                && proxy_ai.all.iter().any(|x| x == "auto-ai")
+                                                && probe_proxy_group_delay(
+                                                    &ctrl_c, "auto-ai", 5000,
+                                                )
+                                                .await
+                                            {
+                                                Some("auto-ai")
+                                            } else if proxy_ai.all.iter().any(|x| x == "proxy-eu")
+                                                && probe_proxy_group_delay(
+                                                    &ctrl_c, "proxy-eu", 5000,
+                                                )
+                                                .await
+                                            {
+                                                Some("proxy-eu")
+                                            } else if has_auto_bypass
+                                                && proxy_ai.all.iter().any(|x| x == "auto-bypass")
+                                            {
+                                                Some("auto-bypass")
+                                            } else {
+                                                None
+                                            };
+
+                                            if let Some(next_ai) = fallback_ai {
+                                                if select_proxy_group(&ctrl_c, "proxy-ai", next_ai)
+                                                    .await
+                                                    .is_ok()
+                                                {
+                                                    let _ = close_connections_by_chains(
+                                                        &ctrl_c,
+                                                        &["proxy-ai"],
+                                                    )
+                                                    .await;
+                                                    refresh_clash_resolved_routes(&sh, &ctrl_c)
+                                                        .await;
+                                                }
+                                            }
+                                        }
                                     }
-                                    let _ = close_connections_by_chains(
-                                        &ctrl_c,
-                                        &["proxy-eu", "proxy-ai", "proxy-voice"],
-                                    )
-                                    .await;
-                                    sh.auto_failover_bypass.store(false, Ordering::SeqCst);
-                                    refresh_clash_resolved_routes(&sh, &ctrl_c).await;
                                 }
                             }
                         }
@@ -761,7 +909,7 @@ pub async fn select_main_node_impl(
             s.selected_main_tag = None;
             s.selected_bypass_tag = None;
         }
-        let plan = build_selector_plan(&nodes, &s)?;
+        let plan = build_selector_plan_for_paths(&shared.paths, &nodes, &s)?;
         save_state(&shared.paths, &s)?;
         plan
     };
@@ -800,7 +948,7 @@ pub async fn select_ai_node_impl(
             }
         }
         s.selected_ai_tag = target_tag;
-        let plan = build_selector_plan(&nodes, &s)?;
+        let plan = build_selector_plan_for_paths(&shared.paths, &nodes, &s)?;
         save_state(&shared.paths, &s)?;
         plan
     };

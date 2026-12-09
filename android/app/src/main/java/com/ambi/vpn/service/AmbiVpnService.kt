@@ -1,5 +1,6 @@
 package com.ambi.vpn.service
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -47,6 +48,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
@@ -85,11 +87,21 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     @Volatile
     private var activeFailoverBypass: Boolean = false
     @Volatile
+    private var lastNonBypassEuTarget: String? = null
+    @Volatile
+    private var lastNonBypassAiTarget: String? = null
+    @Volatile
     private var isScreenInteractive: Boolean = true
+    @Volatile
+    private var uiForegroundVisible: Boolean = false
+    @Volatile
+    private var lastFailoverTriggerMs: Long = 0L
     @Volatile
     private var lastNotifText: String? = null
     @Volatile
     private var lastBroadcastPhase: TunnelPhase? = null
+    @Volatile
+    private var lastBroadcastScenario: String? = null
     @Volatile
     private var lastBroadcastDownBps: Long = -1L
     @Volatile
@@ -132,6 +144,23 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         }
     }
 
+    private val uiVisibilityReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ServiceIpcContract.ACTION_UI_VISIBILITY) return
+            val visible = intent.getBooleanExtra(ServiceIpcContract.EXTRA_UI_VISIBLE, false)
+            uiForegroundVisible = visible
+            if (visible && activePlan != null && currentPhase == TunnelPhase.CONNECTED) {
+                broadcastStatus(
+                    phase = currentPhase,
+                    downBps = lastBroadcastDownBps.coerceAtLeast(0L),
+                    upBps = lastBroadcastUpBps.coerceAtLeast(0L),
+                    scenario = activePlan?.let { currentEffectiveScenario(it) } ?: TrafficScenarios.NORMAL,
+                    hasXrayBridge = activePlan?.hasXrayBridge ?: false,
+                )
+            }
+        }
+    }
+
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
@@ -147,35 +176,54 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                         )
                     }
                 }
-                Intent.ACTION_SCREEN_ON -> {
-                    isScreenInteractive = true
-                    val plan = activePlan
-                    if (plan != null && currentPhase == TunnelPhase.CONNECTED) {
-                        startTrafficTelemetryLoop(plan, scanOnly = false)
-                        triggerFailoverCheckSoon(plan, delayMs = 1_500L)
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_USER_PRESENT -> {
+                    val unlockedNow = isScreenUnlockedInteractive()
+                    val wasInteractive = isScreenInteractive
+                    isScreenInteractive = unlockedNow
+                    if (unlockedNow && !wasInteractive) {
+                        val plan = activePlan
+                        if (plan != null && currentPhase == TunnelPhase.CONNECTED) {
+                            startTrafficTelemetryLoop(plan, scanOnly = false)
+                            if (System.currentTimeMillis() - lastFailoverTriggerMs >= 30_000L) {
+                                triggerFailoverCheckSoon(plan, delayMs = 1_500L)
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
+    private fun isScreenUnlockedInteractive(): Boolean {
+        val pm = getSystemService(PowerManager::class.java)
+        val interactive = runCatching { pm?.isInteractive ?: true }.getOrDefault(true)
+        if (!interactive) return false
+        val km = getSystemService(KeyguardManager::class.java)
+        val locked = runCatching { km?.isKeyguardLocked ?: false }.getOrDefault(false)
+        return !locked
+    }
+
     override fun onCreate() {
         super.onCreate()
         NativeSingbox.hostCallbacks = this
         ensureNotificationChannel()
-        isScreenInteractive = runCatching {
-            getSystemService(PowerManager::class.java)?.isInteractive ?: true
-        }.getOrDefault(true)
-        val filter = IntentFilter(ServiceIpcContract.ACTION_REQUEST_STOP)
+        isScreenInteractive = isScreenUnlockedInteractive()
+        val stopFilter = IntentFilter(ServiceIpcContract.ACTION_REQUEST_STOP)
+        val uiFilter = IntentFilter(ServiceIpcContract.ACTION_UI_VISIBILITY)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(stopRequestReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(stopRequestReceiver, stopFilter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(uiVisibilityReceiver, uiFilter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(stopRequestReceiver, filter)
+            registerReceiver(stopRequestReceiver, stopFilter)
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(uiVisibilityReceiver, uiFilter)
         }
         val screenFilter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
         }
         registerReceiver(screenStateReceiver, screenFilter)
     }
@@ -239,6 +287,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(stopRequestReceiver) }
+        runCatching { unregisterReceiver(uiVisibilityReceiver) }
         runCatching { unregisterReceiver(screenStateReceiver) }
         NativeSingbox.hostCallbacks = null
         runCatching { NativeSingbox.nativeStop() }
@@ -345,6 +394,8 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         val livePhase = if (scanOnly) TunnelPhase.SCAN_ONLY else TunnelPhase.CONNECTED
         currentPhase = livePhase
         activeFailoverBypass = false
+        lastNonBypassEuTarget = null
+        lastNonBypassAiTarget = null
         lastNotifText = null
         val initSummary = if (isScreenInteractive) {
             buildConnectedSummary(plan, downBps = 0L, upBps = 0L, scanOnly = scanOnly)
@@ -388,8 +439,11 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         failoverJob?.cancel()
         failoverJob = null
         activeFailoverBypass = false
+        lastNonBypassEuTarget = null
+        lastNonBypassAiTarget = null
         lastNotifText = null
         lastBroadcastPhase = null
+        lastBroadcastScenario = null
         lastBroadcastDownBps = -1L
         lastBroadcastUpBps = -1L
         lastNetworkKey = null
@@ -658,7 +712,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                                     hasXrayBridge = plan.hasXrayBridge,
                                 )
                                 val now = System.currentTimeMillis()
-                                if (now - lastNotifMs >= 3_000L) {
+                                if (now - lastNotifMs >= 4_000L) {
                                     lastNotifMs = now
                                     updateForegroundNotificationIfChanged(
                                         buildConnectedSummary(plan, down, up, scanOnly),
@@ -683,77 +737,165 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     }
 
     private fun triggerFailoverCheckSoon(plan: PreparedTunnelPlan, delayMs: Long) {
-        if (plan.resolvedEuTarget != "auto-eu") return
+        if (!plan.autoModeActive && !plan.autoAiModeActive && plan.resolvedEuTarget != "auto-eu") return
         failoverJob?.cancel()
         failoverJob = serviceScope.launch {
             delay(delayMs)
             while (isActive && activePlan != null && currentPhase == TunnelPhase.CONNECTED) {
                 if (isScreenInteractive) {
+                    lastFailoverTriggerMs = System.currentTimeMillis()
                     evaluateAutoBypassFailover(plan)
                 }
-                delay(90_000L)
+                delay(150_000L)
             }
         }
     }
 
+    private fun jsonArrayContains(arr: JSONArray?, target: String): Boolean {
+        if (arr == null || arr.length() == 0) return false
+        for (i in 0 until arr.length()) {
+            if (arr.optString(i) == target) return true
+        }
+        return false
+    }
+
     private fun evaluateAutoBypassFailover(plan: PreparedTunnelPlan) {
         val proxies = fetchClashProxies(plan.clashPort, plan.clashSecret) ?: return
-        if (!proxies.has("auto-bypass")) return
+        val hasAutoBypass = proxies.has("auto-bypass")
+        val hasAutoEu = proxies.has("auto-eu")
+        val hasAutoAi = proxies.has("auto-ai")
+        val proxyEuObj = proxies.optJSONObject("proxy-eu")
+        val proxyEuAll = proxyEuObj?.optJSONArray("all")
+        val currentEuNow = proxyEuObj
+            ?.optString("now", "")
+            ?.takeIf { it.isNotBlank() && it != "auto-bypass" }
+        val proxyAiObj = proxies.optJSONObject("proxy-ai")
+        val proxyAiAll = proxyAiObj?.optJSONArray("all")
+        val currentAiNow = proxyAiObj
+            ?.optString("now", "")
+            ?.takeIf { it.isNotBlank() && it != "auto-bypass" && it != "proxy-eu" }
 
-        val euOk = probeClashGroupDelay(plan.clashPort, plan.clashSecret, "auto-eu")
-        if (!activeFailoverBypass) {
-            if (euOk) return
-            // Confirm once more after 2 seconds to avoid switching on a single transient packet loss
-            Thread.sleep(2_000L)
-            if (activePlan == null || currentPhase != TunnelPhase.CONNECTED) return
-            if (probeClashGroupDelay(plan.clashPort, plan.clashSecret, "auto-eu")) return
+        if ((plan.autoModeActive || plan.resolvedEuTarget == "auto-eu") && hasAutoBypass) {
+            if (!activeFailoverBypass) {
+                val primaryProbe = currentEuNow ?: plan.resolvedEuTarget.ifBlank { "auto-eu" }
+                if (!probeClashGroupDelay(plan.clashPort, plan.clashSecret, primaryProbe)) {
+                    // Confirm once more after 2 seconds to avoid switching on a single transient packet loss
+                    Thread.sleep(2_000L)
+                    if (activePlan == null || currentPhase != TunnelPhase.CONNECTED) return
+                    if (!probeClashGroupDelay(plan.clashPort, plan.clashSecret, primaryProbe)) {
+                        // Tier 1 -> Tier 2: fall back from dead primary EU node to Top-5 urltest (`auto-eu`)
+                        if (primaryProbe != "auto-eu" && hasAutoEu &&
+                            probeClashGroupDelay(plan.clashPort, plan.clashSecret, "auto-eu")
+                        ) {
+                            putClashSelector(plan.clashPort, plan.clashSecret, "proxy-eu", "auto-eu")
+                        } else {
+                            // Tier 2 -> Tier 3: regular EU nodes unreachable (BS white-lists) -> auto-bypass
+                            if (primaryProbe != "auto-bypass") {
+                                lastNonBypassEuTarget = primaryProbe
+                            }
+                            if (currentAiNow != null) {
+                                lastNonBypassAiTarget = currentAiNow
+                            }
+                            val switchedEu = putClashSelector(plan.clashPort, plan.clashSecret, "proxy-eu", "auto-bypass")
+                            if (switchedEu) {
+                                if (proxies.has("proxy-ai")) {
+                                    putClashSelector(plan.clashPort, plan.clashSecret, "proxy-ai", "auto-bypass")
+                                }
+                                if (proxies.has("proxy-voice")) {
+                                    putClashSelector(plan.clashPort, plan.clashSecret, "proxy-voice", "auto-bypass")
+                                }
+                                activeFailoverBypass = true
+                                broadcastStatus(
+                                    phase = TunnelPhase.CONNECTED,
+                                    scenario = TrafficScenarios.BYPASS,
+                                    hasXrayBridge = plan.hasXrayBridge,
+                                )
+                                updateForegroundNotificationIfChanged(
+                                    if (isScreenInteractive) {
+                                        buildConnectedSummary(plan, 0L, 0L, scanOnly = false)
+                                    } else {
+                                        buildIdleConnectedSummary()
+                                    },
+                                    showStopAction = true,
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                val preferredPrimary = listOfNotNull(
+                    lastNonBypassEuTarget?.takeIf { it.isNotBlank() && it != "auto-eu" && it != "auto-bypass" },
+                    plan.resolvedEuTarget.takeIf { it.isNotBlank() && it != "auto-eu" && it != "auto-bypass" },
+                ).firstOrNull { candidate ->
+                    (proxyEuAll == null || proxyEuAll.length() == 0 || jsonArrayContains(proxyEuAll, candidate)) &&
+                        probeClashGroupDelay(plan.clashPort, plan.clashSecret, candidate)
+                }
+                val restoreTarget = preferredPrimary ?: if (hasAutoEu &&
+                    probeClashGroupDelay(plan.clashPort, plan.clashSecret, "auto-eu")
+                ) {
+                    "auto-eu"
+                } else {
+                    null
+                }
 
-            val switchedEu = putClashSelector(plan.clashPort, plan.clashSecret, "proxy-eu", "auto-bypass")
-            if (switchedEu) {
-                if (proxies.has("proxy-ai")) {
-                    putClashSelector(plan.clashPort, plan.clashSecret, "proxy-ai", "auto-bypass")
+                if (restoreTarget != null) {
+                    val restoredEu = putClashSelector(plan.clashPort, plan.clashSecret, "proxy-eu", restoreTarget)
+                    if (restoredEu) {
+                        if (proxies.has("proxy-ai")) {
+                            val aiRestore = listOfNotNull(
+                                lastNonBypassAiTarget?.takeIf { it.isNotBlank() },
+                                plan.resolvedAiTarget.takeIf { it.isNotBlank() },
+                                if (hasAutoAi) "auto-ai" else null,
+                                "proxy-eu",
+                            ).firstOrNull { cand ->
+                                proxyAiAll == null || proxyAiAll.length() == 0 || jsonArrayContains(proxyAiAll, cand)
+                            } ?: "proxy-eu"
+                            putClashSelector(plan.clashPort, plan.clashSecret, "proxy-ai", aiRestore)
+                        }
+                        if (proxies.has("proxy-voice")) {
+                            putClashSelector(plan.clashPort, plan.clashSecret, "proxy-voice", plan.resolvedVoiceTarget)
+                        }
+                        activeFailoverBypass = false
+                        lastNonBypassEuTarget = null
+                        lastNonBypassAiTarget = null
+                        broadcastStatus(
+                            phase = TunnelPhase.CONNECTED,
+                            scenario = plan.activeScenario,
+                            hasXrayBridge = plan.hasXrayBridge,
+                        )
+                        updateForegroundNotificationIfChanged(
+                            if (isScreenInteractive) {
+                                buildConnectedSummary(plan, 0L, 0L, scanOnly = false)
+                            } else {
+                                buildIdleConnectedSummary()
+                            },
+                            showStopAction = true,
+                        )
+                    }
                 }
-                if (proxies.has("proxy-voice")) {
-                    putClashSelector(plan.clashPort, plan.clashSecret, "proxy-voice", "auto-bypass")
-                }
-                activeFailoverBypass = true
-                broadcastStatus(
-                    phase = TunnelPhase.CONNECTED,
-                    scenario = TrafficScenarios.BYPASS,
-                    hasXrayBridge = plan.hasXrayBridge,
-                )
-                updateForegroundNotificationIfChanged(
-                    if (isScreenInteractive) {
-                        buildConnectedSummary(plan, 0L, 0L, scanOnly = false)
-                    } else {
-                        buildIdleConnectedSummary()
-                    },
-                    showStopAction = true,
-                )
             }
-        } else if (euOk) {
-            val restoredEu = putClashSelector(plan.clashPort, plan.clashSecret, "proxy-eu", "auto-eu")
-            if (restoredEu) {
-                if (proxies.has("proxy-ai")) {
-                    putClashSelector(plan.clashPort, plan.clashSecret, "proxy-ai", plan.resolvedAiTarget)
+        }
+
+        // Independent health check for Auto AI (`proxy-ai`) when not in BS failover
+        if (plan.autoAiModeActive && !activeFailoverBypass && proxyAiObj != null && currentAiNow != null) {
+            if (!probeClashGroupDelay(plan.clashPort, plan.clashSecret, currentAiNow)) {
+                Thread.sleep(2_000L)
+                if (activePlan == null || currentPhase != TunnelPhase.CONNECTED) return
+                if (!probeClashGroupDelay(plan.clashPort, plan.clashSecret, currentAiNow)) {
+                    val fallbackAi = when {
+                        currentAiNow != "auto-ai" && hasAutoAi &&
+                            (proxyAiAll == null || proxyAiAll.length() == 0 || jsonArrayContains(proxyAiAll, "auto-ai")) &&
+                            probeClashGroupDelay(plan.clashPort, plan.clashSecret, "auto-ai") -> "auto-ai"
+                        (proxyAiAll == null || proxyAiAll.length() == 0 || jsonArrayContains(proxyAiAll, "proxy-eu")) &&
+                            probeClashGroupDelay(plan.clashPort, plan.clashSecret, "proxy-eu") -> "proxy-eu"
+                        hasAutoBypass &&
+                            (proxyAiAll == null || proxyAiAll.length() == 0 || jsonArrayContains(proxyAiAll, "auto-bypass")) -> "auto-bypass"
+                        else -> null
+                    }
+                    if (fallbackAi != null) {
+                        putClashSelector(plan.clashPort, plan.clashSecret, "proxy-ai", fallbackAi)
+                    }
                 }
-                if (proxies.has("proxy-voice")) {
-                    putClashSelector(plan.clashPort, plan.clashSecret, "proxy-voice", plan.resolvedVoiceTarget)
-                }
-                activeFailoverBypass = false
-                broadcastStatus(
-                    phase = TunnelPhase.CONNECTED,
-                    scenario = plan.activeScenario,
-                    hasXrayBridge = plan.hasXrayBridge,
-                )
-                updateForegroundNotificationIfChanged(
-                    if (isScreenInteractive) {
-                        buildConnectedSummary(plan, 0L, 0L, scanOnly = false)
-                    } else {
-                        buildIdleConnectedSummary()
-                    },
-                    showStopAction = true,
-                )
             }
         }
     }
@@ -873,10 +1015,15 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         error: String? = null,
     ) {
         val phaseChanged = (phase != lastBroadcastPhase)
-        if (!phaseChanged && downBps == 0L && upBps == 0L && lastBroadcastDownBps == 0L && lastBroadcastUpBps == 0L && error.isNullOrBlank()) {
-            return
+        val scenarioChanged = (scenario != lastBroadcastScenario)
+        if (!phaseChanged && !scenarioChanged && error.isNullOrBlank()) {
+            if (!uiForegroundVisible) return
+            if (downBps == 0L && upBps == 0L && lastBroadcastDownBps == 0L && lastBroadcastUpBps == 0L) {
+                return
+            }
         }
         lastBroadcastPhase = phase
+        lastBroadcastScenario = scenario
         lastBroadcastDownBps = downBps
         lastBroadcastUpBps = upBps
 

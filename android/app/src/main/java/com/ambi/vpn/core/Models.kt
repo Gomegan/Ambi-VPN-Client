@@ -162,6 +162,7 @@ data class AppSnapshot(
     val selectedAiTag: String? = null,
     val resolvedEuNow: String? = null,
     val resolvedAiNow: String? = null,
+    val autoAiTag: String? = null,
     val androidSelectedPackages: List<String> = emptyList(),
     val androidExcludedPackages: List<String> = emptyList(),
     val subscriptions: List<SubscriptionPublicView> = emptyList(),
@@ -192,6 +193,8 @@ data class PreparedTunnelPlan(
     val resolvedEuTarget: String,
     val resolvedAiTarget: String,
     val resolvedVoiceTarget: String,
+    val autoModeActive: Boolean = false,
+    val autoAiModeActive: Boolean = false,
     val androidSelectedPackages: List<String> = emptyList(),
     val androidExcludedPackages: List<String> = emptyList(),
 )

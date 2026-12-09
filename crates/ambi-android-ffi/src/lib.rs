@@ -16,7 +16,7 @@ use rf_vpn_core::parser::parse_subscription_text;
 use rf_vpn_core::paths::{read_control_file_checked, Paths};
 use rf_vpn_core::scanner::ScannerManager;
 use rf_vpn_core::singbox_gen::{
-    build_selector_plan, generate_singbox_config_android, load_or_create_clash_secret,
+    build_selector_plan_for_paths, generate_singbox_config_android, load_or_create_clash_secret,
     DEFAULT_CLASH_API_PORT, DEFAULT_MIXED_INBOUND_PORT, DEFAULT_TEST_SOCKS_PORT, RuntimePorts,
     SelectorPlan,
 };
@@ -93,6 +93,8 @@ struct PreparedTunnelPlan {
     resolved_eu_target: String,
     resolved_ai_target: String,
     resolved_voice_target: String,
+    auto_mode_active: bool,
+    auto_ai_mode_active: bool,
     android_selected_packages: Vec<String>,
     android_excluded_packages: Vec<String>,
 }
@@ -645,9 +647,18 @@ impl AndroidCore {
         let _g = lock_or_recover(&self.state_lock);
         let state = load_state(&self.paths);
         self.scanner.load_cached_results(&self.paths, &state);
-        let nodes = resolve_nodes_from_state(&self.paths, &state)
-            .map(|(n, _)| build_node_public_views(&n, &state))
+        let resolved_raw = resolve_nodes_from_state(&self.paths, &state)
+            .map(|(n, _)| n)
             .unwrap_or_default();
+        let auto_ai_tag = build_selector_plan_for_paths(&self.paths, &resolved_raw, &state)
+            .ok()
+            .filter(|p| p.ai_auto_mode_active)
+            .and_then(|p| {
+                p.best_ai_tag
+                    .or_else(|| p.auto_ai_tags.first().cloned())
+                    .or(p.best_eu_tag)
+            });
+        let nodes = build_node_public_views(&resolved_raw, &state);
 
         let subs: Vec<SubscriptionPublicView> =
             state.subscriptions.iter().map(sub_public_view).collect();
@@ -673,6 +684,7 @@ impl AndroidCore {
             "selectedAiTag": state.selected_ai_tag,
             "resolvedEuNow": resolved_eu_now,
             "resolvedAiNow": resolved_ai_now,
+            "autoAiTag": auto_ai_tag,
             "androidSelectedPackages": state.android_selected_packages,
             "androidExcludedPackages": state.android_excluded_packages,
             "subscriptions": subs,
@@ -710,11 +722,11 @@ impl AndroidCore {
                     let (nodes, _) = resolve_nodes_from_state(&self.paths, &state)?;
                     let mut gen_state = state.clone();
                     let plan = if scan_only {
-                        match build_selector_plan(&nodes, &gen_state) {
+                        match build_selector_plan_for_paths(&self.paths, &nodes, &gen_state) {
                             Ok(p) => p,
                             Err(_) => {
                                 gen_state.active_scenario = TrafficScenario::Bypass;
-                                build_selector_plan(&nodes, &gen_state)?
+                                build_selector_plan_for_paths(&self.paths, &nodes, &gen_state)?
                             }
                         }
                     } else {
@@ -724,14 +736,15 @@ impl AndroidCore {
                         {
                             return Err("В режиме «Только выбранные» не выбрано ни одного приложения. Выберите приложения во вкладке «Приложения» или включите «Все, кроме исключений».".to_string());
                         }
-                        match build_selector_plan(&nodes, &gen_state) {
+                        match build_selector_plan_for_paths(&self.paths, &nodes, &gen_state) {
                             Ok(p) => {
                                 validate_bypass_plan_available(&nodes, &gen_state, &p)?;
                                 p
                             }
                             Err(e) if gen_state.active_scenario == TrafficScenario::Normal => {
                                 gen_state.active_scenario = TrafficScenario::Bypass;
-                                match build_selector_plan(&nodes, &gen_state) {
+                                match build_selector_plan_for_paths(&self.paths, &nodes, &gen_state)
+                                {
                                     Ok(p) => {
                                         validate_bypass_plan_available(&nodes, &gen_state, &p)?;
                                         p
@@ -827,6 +840,8 @@ impl AndroidCore {
                     resolved_eu_target: plan.eu_target,
                     resolved_ai_target: plan.ai_target,
                     resolved_voice_target: plan.voice_target,
+                    auto_mode_active: plan.auto_mode_active,
+                    auto_ai_mode_active: plan.ai_auto_mode_active,
                     android_selected_packages: state.android_selected_packages,
                     android_excluded_packages: state.android_excluded_packages,
                 };
@@ -845,7 +860,7 @@ impl AndroidCore {
                     s.active_scenario = scenario;
                     if live_ctrl.is_some() {
                         let (nodes, _) = resolve_nodes_from_state(&self.paths, &s)?;
-                        let plan = build_selector_plan(&nodes, &s)?;
+                        let plan = build_selector_plan_for_paths(&self.paths, &nodes, &s)?;
                         validate_bypass_plan_available(&nodes, &s, &plan)?;
                         Some(plan)
                     } else {
@@ -911,7 +926,7 @@ impl AndroidCore {
                         s.selected_bypass_tag = None;
                     }
                     let plan = if live {
-                        let p = build_selector_plan(&nodes, &s)?;
+                        let p = build_selector_plan_for_paths(&self.paths, &nodes, &s)?;
                         validate_bypass_plan_available(&nodes, &s, &p)?;
                         Some(p)
                     } else {
@@ -949,7 +964,7 @@ impl AndroidCore {
                     }
                     s.selected_ai_tag = tag;
                     let plan = if live {
-                        Some(build_selector_plan(&nodes, &s)?)
+                        Some(build_selector_plan_for_paths(&self.paths, &nodes, &s)?)
                     } else {
                         None
                     };

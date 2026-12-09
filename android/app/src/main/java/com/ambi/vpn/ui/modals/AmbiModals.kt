@@ -251,9 +251,9 @@ fun ServerPickerDialog(
         )
 
         val autoSubtitle = when {
-            isAi -> "Лучший сервер для ИИ"
+            isAi -> "Лучший из Топ-5 для ИИ и сервисов"
             scen == TrafficScenarios.BYPASS -> "Автовыбор с обходом блокировок"
-            else -> "Автовыбор с переключением на обход при сбое"
+            else -> "Лучший из Топ-5 + автообход при сбое"
         }
 
         LazyColumn(
@@ -283,7 +283,7 @@ fun ServerPickerDialog(
                         CountryCodeFlag(countryCode = "", isAi = isAi, size = 18.dp)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Автовыбор (лучший пинг)",
+                                text = "Автовыбор (пинг и скорость)",
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = AmbiColors.TextPrimary,
