@@ -159,6 +159,8 @@ fn push_unique(list: &mut Vec<String>, item: String) {
 }
 
 const TOP5_SPEED_POOL_SIZE: usize = 5;
+// Penalize Xray-bridge nodes slightly so direct sing-box outbounds win on comparable metrics (more stable UDP).
+const XRAY_BRIDGE_SCORE_FACTOR: f64 = 0.85;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectorPlan {
@@ -193,26 +195,29 @@ struct ScoredCandidate<'a> {
     tag: &'a str,
     ttfb_ms: u64,
     mbps: f64,
+    needs_xray_bridge: bool,
     score: f64,
 }
 
 /// Ranks the Top-5 lowest-latency candidate nodes that completed a Phase 2 speed test
-/// (`anti_tspu_ok == Some(true)` and positive finite `phase2_mbps`) by balanced latency + speed.
+/// (`anti_tspu_ok == Some(true)` and positive finite `phase2_mbps`) by balanced latency + speed,
+/// giving a small preference factor (`XRAY_BRIDGE_SCORE_FACTOR = 0.85`) to direct sing-box nodes
+/// over Xray-bridge transports when metrics are comparable.
 /// Returns ordered node tags, best first, or empty when no speed-tested candidates exist yet.
 pub fn select_best_top5_tags(
     nodes: &[Node],
     candidates: &[String],
     scan_cache: &HashMap<String, NodeScanMetrics>,
 ) -> Vec<String> {
-    let key_by_tag: HashMap<&str, &str> = nodes
+    let meta_by_tag: HashMap<&str, (&str, bool)> = nodes
         .iter()
-        .map(|n| (n.tag.as_str(), n.key.as_str()))
+        .map(|n| (n.tag.as_str(), (n.key.as_str(), n.needs_xray_bridge)))
         .collect();
 
     let mut top5: Vec<ScoredCandidate<'_>> = candidates
         .iter()
         .filter_map(|tag| {
-            let key = key_by_tag.get(tag.as_str()).copied()?;
+            let (key, needs_xray_bridge) = meta_by_tag.get(tag.as_str()).copied()?;
             let metrics = scan_cache.get(key)?;
             if metrics.anti_tspu_ok != Some(true) {
                 return None;
@@ -226,6 +231,7 @@ pub fn select_best_top5_tags(
                 tag: tag.as_str(),
                 ttfb_ms,
                 mbps,
+                needs_xray_bridge,
                 score: 0.0,
             })
         })
@@ -239,6 +245,7 @@ pub fn select_best_top5_tags(
     top5.sort_by(|a, b| {
         a.ttfb_ms
             .cmp(&b.ttfb_ms)
+            .then_with(|| a.needs_xray_bridge.cmp(&b.needs_xray_bridge))
             .then_with(|| b.mbps.total_cmp(&a.mbps))
     });
     top5.truncate(TOP5_SPEED_POOL_SIZE);
@@ -252,12 +259,18 @@ pub fn select_best_top5_tags(
     for c in &mut top5 {
         let latency_ratio = (min_ttfb / (c.ttfb_ms.max(1) as f64)).clamp(0.0, 1.0);
         let speed_ratio = (c.mbps / max_mbps).clamp(0.0, 1.0);
-        c.score = latency_ratio.powf(0.45) * speed_ratio.powf(0.55);
+        let base_score = latency_ratio.powf(0.45) * speed_ratio.powf(0.55);
+        c.score = if c.needs_xray_bridge {
+            base_score * XRAY_BRIDGE_SCORE_FACTOR
+        } else {
+            base_score
+        };
     }
 
     top5.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
+            .then_with(|| a.needs_xray_bridge.cmp(&b.needs_xray_bridge))
             .then_with(|| a.ttfb_ms.cmp(&b.ttfb_ms))
             .then_with(|| b.mbps.total_cmp(&a.mbps))
     });
@@ -281,24 +294,36 @@ fn sort_tags_by_latency(
     let Some(cache) = scan_cache else {
         return candidates.to_vec();
     };
-    let key_by_tag: HashMap<&str, &str> = nodes
+    let meta_by_tag: HashMap<&str, (&str, bool)> = nodes
         .iter()
-        .map(|n| (n.tag.as_str(), n.key.as_str()))
+        .map(|n| (n.tag.as_str(), (n.key.as_str(), n.needs_xray_bridge)))
         .collect();
-    let mut ordered: Vec<(usize, u64, String)> = candidates
+    let mut ordered: Vec<(usize, u64, bool, String)> = candidates
         .iter()
         .enumerate()
         .map(|(idx, tag)| {
-            let ttfb = key_by_tag
+            let (ttfb, needs_xray) = meta_by_tag
                 .get(tag.as_str())
-                .and_then(|k| cache.get(*k))
-                .and_then(|m| m.ttfb_ms)
-                .unwrap_or(u64::MAX);
-            (idx, ttfb, tag.clone())
+                .copied()
+                .map(|(k, xr)| {
+                    let raw = cache.get(k).and_then(|m| m.ttfb_ms).unwrap_or(u64::MAX);
+                    let eff = if xr && raw != u64::MAX {
+                        ((raw as f64) / XRAY_BRIDGE_SCORE_FACTOR).round() as u64
+                    } else {
+                        raw
+                    };
+                    (eff, xr)
+                })
+                .unwrap_or((u64::MAX, false));
+            (idx, ttfb, needs_xray, tag.clone())
         })
         .collect();
-    ordered.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    ordered.into_iter().map(|(_, _, tag)| tag).collect()
+    ordered.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ordered.into_iter().map(|(_, _, _, tag)| tag).collect()
 }
 
 /// Computes `proxy-eu`, `proxy-ai`, `proxy-voice` outbound lists and targets identically
@@ -1994,5 +2019,46 @@ mod tests {
         )
         .unwrap();
         assert!(has_pkg_rule(gen_voice.config["route"]["rules"].as_array().unwrap()));
+    }
+
+    #[test]
+    fn auto_prefers_direct_singbox_over_xray_bridge_at_comparable_metrics() {
+        let mk_xray = |id: &str, tag: &str| {
+            let mut n = mk_node(id, tag, NodeRole::Eu, false);
+            n.needs_xray_bridge = true;
+            n
+        };
+        let mk_metric = |tag: &str, ttfb_ms: u64, mbps: f64| NodeScanMetrics {
+            tag: tag.into(),
+            key: tag.into(),
+            name: tag.into(),
+            status_text: "OK".into(),
+            ttfb_ms: Some(ttfb_ms),
+            probe_bytes: 131_072,
+            anti_tspu_ok: Some(true),
+            exit_ip: None,
+            country: None,
+            gemini_status: None,
+            openai_status: None,
+            phase2_mbps: Some(mbps),
+        };
+
+        // Case 1: Comparable metrics -> direct sing-box beats Xray bridge even when Xray is slightly faster
+        let nodes = vec![
+            mk_xray("n1", "DE-xray"),
+            mk_node("n2", "NL-direct", NodeRole::Eu, false),
+        ];
+        let mut cache = HashMap::new();
+        cache.insert("DE-xray".into(), mk_metric("DE-xray", 150, 150.0));
+        cache.insert("NL-direct".into(), mk_metric("NL-direct", 155, 140.0));
+        let plan = build_selector_plan_with_cache(&nodes, &AppState::default(), Some(&cache)).unwrap();
+        assert_eq!(plan.best_eu_tag.as_deref(), Some("NL-direct"));
+
+        // Case 2: Direct node is severely throttled -> fast Xray bridge still wins cleanly
+        cache.insert("NL-direct".into(), mk_metric("NL-direct", 150, 25.0));
+        cache.insert("DE-xray".into(), mk_metric("DE-xray", 160, 180.0));
+        let plan_fast_xray =
+            build_selector_plan_with_cache(&nodes, &AppState::default(), Some(&cache)).unwrap();
+        assert_eq!(plan_fast_xray.best_eu_tag.as_deref(), Some("DE-xray"));
     }
 }

@@ -42,7 +42,7 @@
 
 #### 1. Автовыбор узла (баланс задержки и скорости + `urltest` в `sing-box`)
 
-- **Автовыбор из Топ-5 (с v1.0.9):** после замера скорости (*«Пинг и скорость»*) и основной маршрут (`proxy-eu`), и маршрут **«ИИ и сервисы»** (`proxy-ai` среди узлов с рабочим Gemini / OpenAI / `AiUs`), и голосовые `Voice`-узлы берут до **5** самых быстрых по пингу рабочих кандидатов и выбирают лидера по сбалансированной метрике задержки и скорости: `(min_ttfb / ttfb)^0.45 × (mbps / max_mbps)^0.55`. Запасная `urltest`-группа ограничивается этим же Топ-5 пулом, чтобы `sing-box` не уходил на медленные или непроверенные серверы.
+- **Автовыбор из Топ-5 (с v1.0.9 / v1.0.10):** после замера скорости (*«Пинг и скорость»*) и основной маршрут (`proxy-eu`), и маршрут **«ИИ и сервисы»** (`proxy-ai` среди узлов с рабочим Gemini / OpenAI / `AiUs`), и голосовые `Voice`-узлы берут до **5** самых быстрых по пингу рабочих кандидатов и выбирают лидера по сбалансированной метрике задержки и скорости: `(min_ttfb / ttfb)^0.45 × (mbps / max_mbps)^0.55` (с `v1.0.10` узлы через `Xray-мост` получают штраф `×0.85`, чтобы при равных показателях выбирался прямой `sing-box`-узел со стабильным UDP). Запасная `urltest`-группа ограничивается этим же Топ-5 пулом, чтобы `sing-box` не уходил на медленные или непроверенные серверы.
 - Если замеров скорости ещё нет (первый запуск) или сработал fallback, `sing-box` автоматически тестирует активную группу узлов запросом `https://cp.cloudflare.com/generate_204`:
 
 | Параметр `urltest` | Windows | Android | Назначение |
@@ -108,12 +108,12 @@
 
 Скачайте пакеты со страницы [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.9-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
+1. **`Ambi-1.0.10-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
    - устанавливает службу `AmbiService` (запуск TUN без повторного UAC);
    - хранит данные и подписки в `%LOCALAPPDATA%\Ambi`, регистрирует `incy://` и `ambi://`.
-2. **`Ambi-1.0.9-win64-portable.zip`** — портативная версия для Windows:
+2. **`Ambi-1.0.10-win64-portable.zip`** — портативная версия для Windows:
    - содержит `portable.flag`, хранит `data/`, `rules/` и `runtime/` рядом с `Ambi.exe`.
-3. **`Ambi-1.0.9-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
+3. **`Ambi-1.0.10-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
 
 > **Предупреждение Windows SmartScreen:** бинарные файлы Windows не подписаны коммерческим сертификатом EV Code Signing. При первом запуске выберите **«Подробнее» → «Выполнить в любом случае»** и при желании сверьте SHA-256 с файлом `SHA256SUMS.txt` из релиза.
 
@@ -162,7 +162,7 @@ Native split-tunneling and traffic routing client for **Windows** and **Android*
 
 #### 1. Top-5 Latency + Speed Selection & `urltest` inside `sing-box`
 
-- **Top-5 Auto-selection (v1.0.9+):** after speed benchmarking (*Ping & Speed*), Main (`proxy-eu`), AI & Services (`proxy-ai` across Gemini / OpenAI / `AiUs` nodes), and dedicated `Voice` groups rank up to **`5`** lowest-latency working candidates using the composite score `(min_ttfb / ttfb)^0.45 × (mbps / max_mbps)^0.55` and select the balanced winner directly. The backup `urltest` outbound is scoped to that same Top-5 pool so traffic never drifts onto slow or untested servers.
+- **Top-5 Auto-selection (v1.0.9+ / v1.0.10+):** after speed benchmarking (*Ping & Speed*), Main (`proxy-eu`), AI & Services (`proxy-ai` across Gemini / OpenAI / `AiUs` nodes), and dedicated `Voice` groups rank up to **`5`** lowest-latency working candidates using the composite score `(min_ttfb / ttfb)^0.45 × (mbps / max_mbps)^0.55` (since `v1.0.10`, Xray-bridge nodes receive a `×0.85` score factor so direct `sing-box` nodes win at comparable metrics for steadier UDP) and select the balanced winner directly. The backup `urltest` outbound is scoped to that same Top-5 pool so traffic never drifts onto slow or untested servers.
 - Before speed measurements exist (or during fallback), `sing-box` probes active groups against `https://cp.cloudflare.com/generate_204`:
 
 | Parameter | Windows | Android | Purpose |
@@ -220,9 +220,9 @@ When **Auto** is active for Main and/or AI in Normal mode, multi-tier failover r
 
 Download packages from [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.9-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
-2. **`Ambi-1.0.9-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
-3. **`Ambi-1.0.9-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
+1. **`Ambi-1.0.10-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
+2. **`Ambi-1.0.10-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
+3. **`Ambi-1.0.10-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
 
 > **Windows SmartScreen notice:** Windows binaries are not signed with a commercial EV Code Signing certificate. Click **More info → Run anyway** and verify checksums against `SHA256SUMS.txt`.
 
