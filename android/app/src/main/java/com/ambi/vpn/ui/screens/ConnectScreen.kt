@@ -239,11 +239,20 @@ fun ConnectScreen(
             val mainNode: NodePublicView? = findValidNode(snapshot, mainSelTag, activeScenario)
                 ?: findValidNode(snapshot, snapshot.resolvedEuNow, activeScenario)
 
+            val hasStaleScanCache = snapshot.nodes.any { n ->
+                n.role != NodeRoles.DIRECT &&
+                    !n.isReserve &&
+                    nodeScanMetrics(snapshot, n)?.let { m ->
+                        m.phase2Mbps != null && m.measuredViaBridge != n.needsXrayBridge
+                    } == true
+            }
             val mainTitle = if (activeScenario == TrafficScenarios.BYPASS) "Маршрут обхода" else "Основной маршрут"
             val mainName = mainNode?.displayName
                 ?: if (activeScenario == TrafficScenarios.BYPASS) "Автообход (LTE)" else "Автовыбор"
             val mainSubtitle = if (mainNode != null) {
                 buildPingSpeedLabel(snapshot, mainNode) ?: "Основной узел · ${mainNode.protocol.uppercase()}"
+            } else if (hasStaleScanCache) {
+                "Запустите «Пинг и скорость»"
             } else {
                 "Лучший по задержке и скорости"
             }
@@ -320,6 +329,22 @@ fun ConnectScreen(
                             onClick = { onOpenPicker(PickerTarget.AI) },
                         )
                     }
+                }
+            }
+
+            if (hasStaleScanCache && !snapshot.scan.running) {
+                Surface(
+                    shape = RoundedCornerShape(AmbiDimens.RadiusCard),
+                    color = AmbiColors.AmberBg,
+                    border = BorderStroke(1.dp, AmbiColors.AmberBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "Старые замеры скорости не учитываются в v1.0.11 — запустите «Пинг и скорость» во вкладке «Серверы».",
+                        color = AmbiColors.AmberText,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                    )
                 }
             }
 

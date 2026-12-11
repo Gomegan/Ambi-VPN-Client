@@ -3,8 +3,7 @@ use crate::models::{
     RoutePolicy, SubscriptionPriority, TrafficScenario, TunStack,
 };
 use crate::parser::{
-    assign_unique_readable_tags, deduplicate_display_names, parse_subscription_text,
-    populate_node_display_metadata,
+    assign_unique_readable_tags, deduplicate_display_names, populate_node_display_metadata,
 };
 use crate::paths::Paths;
 use crate::singbox_gen::random_hex;
@@ -431,21 +430,33 @@ pub fn atomic_write_with_retry(target: &Path, content: &[u8]) -> Result<(), Stri
 }
 
 pub fn resolve_nodes_from_state(paths: &Paths, state: &AppState) -> Result<(Vec<Node>, bool), String> {
+    let (nodes, using_templates, _) = resolve_nodes_and_report_from_state(paths, state)?;
+    Ok((nodes, using_templates))
+}
+
+pub fn resolve_nodes_and_report_from_state(
+    paths: &Paths,
+    state: &AppState,
+) -> Result<(Vec<Node>, bool, Vec<String>), String> {
     let mut all_nodes: Vec<Node> = Vec::new();
     let mut using_templates = false;
+    let mut unsupported_reasons: Vec<String> = Vec::new();
 
     for sub in &state.subscriptions {
         if sub.raw_content.trim().is_empty() {
             continue;
         }
-        if let Ok(mut parsed) = parse_subscription_text(&sub.raw_content) {
+        if let Ok(mut report) = crate::parser::parse_subscription_text_with_report(&sub.raw_content) {
             let is_res = sub.priority == SubscriptionPriority::Reserve;
-            for node in &mut parsed {
+            for node in &mut report.nodes {
                 node.subscription_id = sub.id.clone();
                 node.subscription_name = sub.name.clone();
                 node.is_reserve = is_res;
             }
-            all_nodes.append(&mut parsed);
+            for reason in report.unsupported_reasons {
+                unsupported_reasons.push(format!("{}: {reason}", sub.name));
+            }
+            all_nodes.append(&mut report.nodes);
         }
     }
 
@@ -458,7 +469,9 @@ pub fn resolve_nodes_from_state(paths: &Paths, state: &AppState) -> Result<(Vec<
                     paths.default_input.display()
                 )
             })?;
-            all_nodes = parse_subscription_text(&raw)?;
+            let report = crate::parser::parse_subscription_text_with_report(&raw)?;
+            all_nodes = report.nodes;
+            unsupported_reasons.extend(report.unsupported_reasons);
             for node in &mut all_nodes {
                 node.subscription_id = "template".to_string();
                 node.subscription_name = "Шаблон".to_string();
@@ -489,7 +502,7 @@ pub fn resolve_nodes_from_state(paths: &Paths, state: &AppState) -> Result<(Vec<
     }
     deduplicate_display_names(&mut all_nodes);
     assign_unique_readable_tags(&mut all_nodes);
-    Ok((all_nodes, using_templates))
+    Ok((all_nodes, using_templates, unsupported_reasons))
 }
 
 pub fn load_scan_cache_at(runtime_dir: &Path) -> HashMap<String, NodeScanMetrics> {
@@ -551,6 +564,7 @@ pub fn build_node_public_views(
                 override_role: ov,
                 protocol: n.protocol.clone(),
                 needs_xray_bridge: n.needs_xray_bridge,
+                bridge_reason: n.bridge_reason.clone(),
             }
         })
         .collect()

@@ -110,6 +110,7 @@ data class NodePublicView(
     val overrideRole: String = RoleOverrides.AUTO,
     val protocol: String = "",
     val needsXrayBridge: Boolean = false,
+    val bridgeReason: String? = null,
 )
 
 @Serializable
@@ -134,6 +135,7 @@ data class NodeScanMetrics(
     @SerialName("gemini_status") val geminiStatus: String? = null,
     @SerialName("openai_status") val openaiStatus: String? = null,
     @SerialName("phase2_mbps") val phase2Mbps: Double? = null,
+    @SerialName("measured_via_bridge") val measuredViaBridge: Boolean? = null,
 )
 
 @Serializable
@@ -162,6 +164,7 @@ data class AppSnapshot(
     val selectedAiTag: String? = null,
     val resolvedEuNow: String? = null,
     val resolvedAiNow: String? = null,
+    val resolvedUdpNow: String? = null,
     val autoAiTag: String? = null,
     val androidSelectedPackages: List<String> = emptyList(),
     val androidExcludedPackages: List<String> = emptyList(),
@@ -186,6 +189,7 @@ data class PreparedTunnelPlan(
     val clashSecret: String,
     val mixedPort: Int,
     val testSocksPort: Int,
+    val testSocksPassword: String = "",
     val xrayBridgePort: Int,
     val mode: String,
     val routePolicy: String,
@@ -193,6 +197,7 @@ data class PreparedTunnelPlan(
     val resolvedEuTarget: String,
     val resolvedAiTarget: String,
     val resolvedVoiceTarget: String,
+    val resolvedUdpTarget: String = "auto-udp",
     val autoModeActive: Boolean = false,
     val autoAiModeActive: Boolean = false,
     val androidSelectedPackages: List<String> = emptyList(),

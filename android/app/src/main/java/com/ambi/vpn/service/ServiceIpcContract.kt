@@ -26,6 +26,8 @@ object ServiceIpcContract {
     const val MSG_START_XRAY = 1
     const val MSG_XRAY_RESULT = 2
     const val MSG_STOP_XRAY = 3
+    const val MSG_PING_XRAY = 4
+    const val MSG_PONG_XRAY = 5
 
     const val BUNDLE_CONFIG_PATH = "config_path"
     const val BUNDLE_LOG_PATH = "log_path"
@@ -33,4 +35,6 @@ object ServiceIpcContract {
     const val BUNDLE_BRIDGE_PORT = "bridge_port"
     const val BUNDLE_OK = "ok"
     const val BUNDLE_ERROR = "error"
+    const val BUNDLE_PING_SEQ = "ping_seq"
+    const val BUNDLE_DOH_SUMMARY = "doh_summary"
 }

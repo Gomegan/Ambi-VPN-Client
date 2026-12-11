@@ -8,6 +8,14 @@ use url::Url;
 enum ParsedItem {
     Node(Box<Node>),
     Placeholder(String),
+    Unsupported(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedSubscriptionReport {
+    pub nodes: Vec<Node>,
+    pub placeholder_count: usize,
+    pub unsupported_reasons: Vec<String>,
 }
 
 pub fn is_placeholder_endpoint(server: &str, port: u16) -> bool {
@@ -59,6 +67,10 @@ fn sanitize_placeholder_label(raw: &str) -> String {
 }
 
 pub fn parse_subscription_text(raw: &str) -> Result<Vec<Node>, String> {
+    Ok(parse_subscription_text_with_report(raw)?.nodes)
+}
+
+pub fn parse_subscription_text_with_report(raw: &str) -> Result<ParsedSubscriptionReport, String> {
     let trimmed = raw.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
         return Err("Входной файл/текст пуст".to_string());
@@ -81,6 +93,7 @@ pub fn parse_subscription_text(raw: &str) -> Result<Vec<Node>, String> {
 
     let mut nodes: Vec<Node> = Vec::new();
     let mut placeholders: Vec<String> = Vec::new();
+    let mut unsupported_reasons: Vec<String> = Vec::new();
     let mut remaining_lines = String::new();
 
     let w_trimmed = working.trim();
@@ -90,6 +103,7 @@ pub fn parse_subscription_text(raw: &str) -> Result<Vec<Node>, String> {
                 match item {
                     ParsedItem::Node(node) => nodes.push(*node),
                     ParsedItem::Placeholder(label) => placeholders.push(label),
+                    ParsedItem::Unsupported(reason) => unsupported_reasons.push(reason),
                 }
             }
         } else {
@@ -103,6 +117,7 @@ pub fn parse_subscription_text(raw: &str) -> Result<Vec<Node>, String> {
                     match item {
                         ParsedItem::Node(node) => nodes.push(*node),
                         ParsedItem::Placeholder(label) => placeholders.push(label),
+                        ParsedItem::Unsupported(reason) => unsupported_reasons.push(reason),
                     }
                 }
             }
@@ -127,7 +142,18 @@ pub fn parse_subscription_text(raw: &str) -> Result<Vec<Node>, String> {
         match parse_uri_line(line, nodes.len()) {
             Some(ParsedItem::Node(node)) => nodes.push(*node),
             Some(ParsedItem::Placeholder(label)) => placeholders.push(label),
-            None => {}
+            Some(ParsedItem::Unsupported(reason)) => unsupported_reasons.push(reason),
+            None => {
+                if let Some((scheme, _)) = line.split_once("://") {
+                    let sch = scheme.trim().to_ascii_lowercase();
+                    if !sch.is_empty()
+                        && sch.len() <= 24
+                        && !sch.starts_with("http")
+                    {
+                        unsupported_reasons.push(format!("неподдерживаемая ссылка: {sch}://"));
+                    }
+                }
+            }
         }
     }
 
@@ -142,11 +168,20 @@ pub fn parse_subscription_text(raw: &str) -> Result<Vec<Node>, String> {
                     .to_string(),
             );
         }
+        if let Some(first_unsup) = unsupported_reasons.first() {
+            return Err(format!(
+                "Не удалось распознать ни одного прокси-узла ({first_unsup})"
+            ));
+        }
         return Err("Не удалось распознать ни одного прокси-узла".to_string());
     }
 
     assign_unique_readable_tags(&mut nodes);
-    Ok(nodes)
+    Ok(ParsedSubscriptionReport {
+        nodes,
+        placeholder_count: placeholders.len(),
+        unsupported_reasons,
+    })
 }
 
 pub fn assign_unique_readable_tags(nodes: &mut [Node]) {
@@ -919,11 +954,12 @@ fn make_parsed_node(
     server: String,
     port: u16,
     protocol: String,
-    needs_xray_bridge: bool,
+    bridge_reason: Option<String>,
     backend: NodeBackend,
 ) -> Box<Node> {
     let role = classify_role(&name, &protocol);
     let key = format!("{server}:{port}:{name}");
+    let needs_xray_bridge = bridge_reason.is_some();
     let mut node = Node {
         id: format!("node-{index}"),
         key,
@@ -941,6 +977,7 @@ fn make_parsed_node(
         role,
         protocol,
         needs_xray_bridge,
+        bridge_reason,
         backend,
     };
     populate_node_display_metadata(&mut node);
@@ -968,7 +1005,6 @@ fn parse_xray_outbound_obj(
         return None;
     }
 
-    let (server, port) = extract_xray_server_port(outbound, &proto_low)?;
     let ob_remarks = outbound
         .get("remarks")
         .and_then(|v| v.as_str())
@@ -985,29 +1021,55 @@ fn parse_xray_outbound_obj(
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("xray-node-{index}"));
 
+    if !matches!(
+        proto_low.as_str(),
+        "vless" | "vmess" | "trojan" | "shadowsocks" | "hysteria" | "hysteria2" | "socks"
+    ) {
+        return Some(ParsedItem::Unsupported(format!(
+            "{remarks}: неподдерживаемый Xray-протокол {proto_low}"
+        )));
+    }
+
+    let Some((server, port)) = crate::xray_convert::extract_xray_server_port(outbound, &proto_low) else {
+        return Some(ParsedItem::Unsupported(format!(
+            "{remarks}: некорректный адрес/порт ({proto_low})"
+        )));
+    };
+
     if is_placeholder_endpoint(&server, port) {
         return Some(ParsedItem::Placeholder(remarks));
     }
 
-    let stream = outbound.get("streamSettings");
-    let has_finalmask = stream.and_then(|s| s.get("finalmask")).is_some();
-    let net_type = stream
-        .and_then(|s| s.get("network"))
-        .and_then(|n| n.as_str())
-        .unwrap_or("tcp");
-    let is_xray_only_transport = net_type == "xhttp" || net_type == "splithttp";
-    let needs_xray_bridge = has_finalmask || is_xray_only_transport || proto_low == "vless";
+    let node_tag = format!("node-{index}");
+    let normalized_proto = if proto_low == "hysteria" {
+        "hysteria2".to_string()
+    } else {
+        proto_low.clone()
+    };
+    let bridge_reason = match crate::xray_convert::xray_outbound_to_singbox(
+        outbound,
+        &node_tag,
+        &crate::xray_convert::ConvertOptions::default(),
+    ) {
+        crate::xray_convert::ConvertOutcome::Native { outbound: sb } => {
+            (None, NodeBackend::SingBox(sb))
+        }
+        crate::xray_convert::ConvertOutcome::Bridge { reason } => (
+            Some(reason),
+            NodeBackend::XrayJson {
+                outbound: outbound.clone(),
+            },
+        ),
+    };
 
     Some(ParsedItem::Node(make_parsed_node(
         index,
         remarks,
         server,
         port,
-        proto_low,
-        needs_xray_bridge,
-        NodeBackend::XrayJson {
-            outbound: outbound.clone(),
-        },
+        normalized_proto,
+        bridge_reason.0,
+        bridge_reason.1,
     )))
 }
 
@@ -1056,7 +1118,7 @@ fn parse_singbox_outbound_obj(
         server,
         port,
         proto_low,
-        false,
+        None,
         NodeBackend::SingBox(sb_obj),
     )))
 }
@@ -1181,25 +1243,6 @@ fn parse_json_config_value(val: Value, start_index: usize) -> Vec<ParsedItem> {
         _ => {}
     }
     out
-}
-
-fn extract_xray_server_port(outbound: &Value, protocol: &str) -> Option<(String, u16)> {
-    let settings = outbound.get("settings")?;
-    match protocol {
-        "vless" | "vmess" => {
-            let vnext = settings.get("vnext")?.as_array()?.first()?;
-            let addr = vnext.get("address")?.as_str()?.to_string();
-            let port = vnext.get("port")?.as_u64()? as u16;
-            Some((addr, port))
-        }
-        "trojan" | "shadowsocks" | "socks" => {
-            let srv = settings.get("servers")?.as_array()?.first()?;
-            let addr = srv.get("address")?.as_str()?.to_string();
-            let port = srv.get("port")?.as_u64()? as u16;
-            Some((addr, port))
-        }
-        _ => None,
-    }
 }
 
 fn parse_vmess_uri(line: &str, index: usize) -> Option<ParsedItem> {
@@ -1344,7 +1387,7 @@ fn parse_vmess_uri(line: &str, index: usize) -> Option<ParsedItem> {
         host,
         port,
         "vmess".to_string(),
-        false,
+        None,
         NodeBackend::SingBox(sb),
     )))
 }
@@ -1430,7 +1473,7 @@ fn parse_ss_uri(line: &str, index: usize) -> Option<ParsedItem> {
         host,
         port,
         "shadowsocks".to_string(),
-        false,
+        None,
         NodeBackend::SingBox(sb),
     )))
 }
@@ -1524,13 +1567,18 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                     },
                     "streamSettings": stream
                 });
+                let bridge_reason = if net_type == "xhttp" || net_type == "splithttp" {
+                    "xhttp_transport".to_string()
+                } else {
+                    "uri_fragment".to_string()
+                };
                 return Some(ParsedItem::Node(make_parsed_node(
                     index,
                     name,
                     host,
                     port,
                     "vless".to_string(),
-                    true,
+                    Some(bridge_reason),
                     NodeBackend::XrayJson { outbound },
                 )));
             }
@@ -1602,7 +1650,7 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                 host,
                 port,
                 "vless".to_string(),
-                false,
+                None,
                 NodeBackend::SingBox(sb),
             )))
         }
@@ -1631,7 +1679,7 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                 host,
                 port,
                 "trojan".to_string(),
-                false,
+                None,
                 NodeBackend::SingBox(sb),
             )))
         }
@@ -1669,7 +1717,7 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                 host,
                 port,
                 "hysteria2".to_string(),
-                false,
+                None,
                 NodeBackend::SingBox(sb),
             )))
         }
@@ -1929,5 +1977,81 @@ vless://66666666-6666-4666-8666-666666666666@al.example.invalid:443?security=tls
         assert_eq!(nodes[1].protocol, "shadowsocks");
         assert_eq!(nodes[1].country_code, "SE");
         assert_eq!(nodes[1].port, 9443);
+    }
+
+    #[test]
+    fn parses_xray_json_profiles_via_allowlist_and_tracks_unsupported() {
+        let sub_json = serde_json::json!([
+            {
+                "remarks": "🇳🇱 Netherlands",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": { "vnext": [{ "address": "nl.example.invalid", "port": 443, "users": [{ "id": "11111111-1111-4111-8111-111111111111", "flow": "xtls-rprx-vision" }] }] },
+                        "streamSettings": { "network": "tcp", "security": "reality", "realitySettings": { "serverName": "dl.google.com", "publicKey": "PK_NL", "shortId": "aa" } }
+                    }
+                ]
+            },
+            {
+                "remarks": "🇩🇪 DE-XHTTP",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "vless",
+                        "settings": { "vnext": [{ "address": "de.example.invalid", "port": 443, "users": [{ "id": "11111111-1111-4111-8111-111111111111" }] }] },
+                        "streamSettings": { "network": "xhttp", "security": "reality", "realitySettings": { "publicKey": "PK_DE" } }
+                    }
+                ]
+            },
+            {
+                "remarks": "🇫🇮 FI-HY2",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "hysteria",
+                        "settings": { "version": 2, "address": "fi-hy2.example.invalid", "port": 8443 },
+                        "streamSettings": {
+                            "network": "hysteria",
+                            "security": "tls",
+                            "tlsSettings": { "serverName": "fi-hy2.example.invalid" },
+                            "hysteriaSettings": { "version": 2, "auth": "hy2-auth" },
+                            "finalmask": {
+                                "udp": [{ "type": "salamander", "settings": { "password": "sal" } }],
+                                "quicParams": { "congestion": "bbr" }
+                            }
+                        }
+                    }
+                ]
+            },
+            {
+                "remarks": "❓ Legacy-WG",
+                "outbounds": [
+                    { "tag": "proxy", "protocol": "wireguard", "settings": {} }
+                ]
+            }
+        ])
+        .to_string();
+
+        let report = parse_subscription_text_with_report(&sub_json).expect("should parse mixed Xray subscription");
+        assert_eq!(report.nodes.len(), 3);
+        assert_eq!(report.unsupported_reasons.len(), 1);
+        assert!(report.unsupported_reasons[0].contains("wireguard"));
+
+        // NL VLESS TCP+REALITY converted natively to sing-box
+        assert!(!report.nodes[0].needs_xray_bridge);
+        assert_eq!(report.nodes[0].bridge_reason, None);
+        assert!(matches!(report.nodes[0].backend, NodeBackend::SingBox(_)));
+
+        // DE VLESS XHTTP stays on Xray bridge with explicit reason
+        assert!(report.nodes[1].needs_xray_bridge);
+        assert_eq!(report.nodes[1].bridge_reason.as_deref(), Some("xhttp_transport"));
+        assert!(matches!(report.nodes[1].backend, NodeBackend::XrayJson { .. }));
+
+        // FI Hysteria2 v2 converts natively with normalized protocol & Voice role
+        assert!(!report.nodes[2].needs_xray_bridge);
+        assert_eq!(report.nodes[2].protocol, "hysteria2");
+        assert_eq!(report.nodes[2].role, NodeRole::Voice);
+        assert_eq!(report.nodes[2].port, 8443);
     }
 }

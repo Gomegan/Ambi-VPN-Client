@@ -334,13 +334,21 @@
     const nodes = snap.nodes || [];
     const findNode = (tag) => (tag ? nodes.find((n) => n.tag === tag) : null);
 
+    const hasStaleScanCache = nodes.some((n) => {
+      if (n.role === "direct" || n.isReserve) return false;
+      const m = nodeMetrics(n);
+      return m && m.phase2_mbps != null && m.measured_via_bridge !== n.needsXrayBridge;
+    });
+
     // Main route card
     const pinnedMainTag = snap.selected_bypass_tag || snap.selected_main_tag;
     const activeMain =
       findNode(pinnedMainTag) || findNode(snap.resolved_eu_now);
     let mainName = "Автовыбор";
     let mainCc = "EU";
-    let mainMeta = "Лучший по задержке и скорости · автообход";
+    let mainMeta = hasStaleScanCache
+      ? "Нужен повторный замер «Пинг и скорость»"
+      : "Лучший по задержке и скорости · автообход";
     if (activeMain) {
       mainName = activeMain.displayName;
       mainCc = activeMain.countryCode;

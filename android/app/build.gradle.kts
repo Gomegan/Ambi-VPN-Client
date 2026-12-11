@@ -15,8 +15,8 @@ android {
         applicationId = "com.ambi.vpn"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.0.10"
+        versionCode = 9
+        versionName = "1.0.11"
 
         ndk {
             abiFilters += "arm64-v8a"

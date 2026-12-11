@@ -3,7 +3,7 @@ RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 
 !ifndef VERSION
-  !define VERSION "1.0.10"
+  !define VERSION "1.0.11"
 !endif
 !ifndef STAGING_DIR
   !define STAGING_DIR "..\dist-release\staging-common"

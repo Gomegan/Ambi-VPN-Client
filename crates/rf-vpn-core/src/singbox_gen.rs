@@ -170,16 +170,20 @@ pub struct SelectorPlan {
     pub best_ai_tag: Option<String>,
     pub has_auto_eu: bool,
     pub has_auto_ai: bool,
+    pub has_auto_udp: bool,
     pub has_auto_bypass: bool,
     pub auto_eu_tags: Vec<String>,
     pub auto_ai_tags: Vec<String>,
+    pub auto_udp_tags: Vec<String>,
     pub auto_bypass_tags: Vec<String>,
     pub eu_target: String,
     pub ai_target: String,
     pub voice_target: String,
+    pub udp_target: String,
     pub eu_outbounds: Vec<String>,
     pub ai_outbounds: Vec<String>,
     pub voice_outbounds: Vec<String>,
+    pub udp_outbounds: Vec<String>,
 }
 
 pub fn is_gemini_ok_status(status: Option<&str>) -> bool {
@@ -219,6 +223,10 @@ pub fn select_best_top5_tags(
         .filter_map(|tag| {
             let (key, needs_xray_bridge) = meta_by_tag.get(tag.as_str()).copied()?;
             let metrics = scan_cache.get(key)?;
+            // Never mix Xray-bridge and native sing-box measurements across path changes.
+            if metrics.measured_via_bridge != Some(needs_xray_bridge) {
+                return None;
+            }
             if metrics.anti_tspu_ok != Some(true) {
                 return None;
             }
@@ -545,6 +553,106 @@ pub fn build_selector_plan_with_cache(
         push_unique(&mut voice_outbounds, t.clone());
     }
 
+    let node_by_tag: HashMap<&str, &Node> = nodes
+        .iter()
+        .map(|n| (n.tag.as_str(), n))
+        .collect();
+    let udp_base_pool = if !primary_regular_non_tiktok_tags.is_empty() {
+        &primary_regular_non_tiktok_tags
+    } else if !primary_non_bypass_tags.is_empty() {
+        &primary_non_bypass_tags
+    } else {
+        &non_bypass_active_tags
+    };
+    let udp_protocol_tier = |n: &Node| -> u8 {
+        if !n.needs_xray_bridge
+            && matches!(
+                n.protocol.as_str(),
+                "hysteria2" | "hysteria" | "tuic" | "shadowsocks"
+            )
+        {
+            0
+        } else if !n.needs_xray_bridge {
+            1
+        } else {
+            2
+        }
+    };
+    let has_alive_udp = scan_cache.is_some_and(|cache| {
+        udp_base_pool.iter().any(|tag| {
+            node_by_tag
+                .get(tag.as_str())
+                .and_then(|n| {
+                    cache
+                        .get(&n.key)
+                        .filter(|m| m.measured_via_bridge == Some(n.needs_xray_bridge))
+                })
+                .is_some_and(|m| m.anti_tspu_ok == Some(true))
+        })
+    });
+    let mut udp_ranked: Vec<(u8, u8, u64, usize, String)> = udp_base_pool
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, tag)| {
+            let node = node_by_tag.get(tag.as_str()).copied()?;
+            let metric = scan_cache.and_then(|c| {
+                c.get(&node.key)
+                    .filter(|m| m.measured_via_bridge == Some(node.needs_xray_bridge))
+            });
+            let alive_rank = match metric.and_then(|m| m.anti_tspu_ok) {
+                Some(true) => 0u8,
+                None => {
+                    if has_alive_udp {
+                        return None;
+                    }
+                    1u8
+                }
+                Some(false) => {
+                    if has_alive_udp {
+                        return None;
+                    }
+                    2u8
+                }
+            };
+            let ttfb = metric.and_then(|m| m.ttfb_ms).unwrap_or(u64::MAX);
+            Some((udp_protocol_tier(node), alive_rank, ttfb, idx, tag.clone()))
+        })
+        .collect();
+    udp_ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let mut auto_udp_tags: Vec<String> = Vec::new();
+    let mut non_tier0_udp = 0usize;
+    for (tier, _, _, _, tag) in udp_ranked {
+        if tier == 0 {
+            auto_udp_tags.push(tag);
+        } else if non_tier0_udp < TOP5_SPEED_POOL_SIZE {
+            auto_udp_tags.push(tag);
+            non_tier0_udp += 1;
+        }
+    }
+    let has_auto_udp = !auto_udp_tags.is_empty();
+    let mut udp_outbounds = Vec::new();
+    if has_auto_udp {
+        udp_outbounds.push("auto-udp".to_string());
+    }
+    for t in &auto_udp_tags {
+        push_unique(&mut udp_outbounds, t.clone());
+    }
+    push_unique(&mut udp_outbounds, "proxy-eu".to_string());
+    if has_auto_bypass {
+        push_unique(&mut udp_outbounds, "auto-bypass".to_string());
+    }
+    for t in &all_bypass_tags {
+        push_unique(&mut udp_outbounds, t.clone());
+    }
+    for t in &all_active_tags {
+        push_unique(&mut udp_outbounds, t.clone());
+    }
+
     let scored_top5 = if has_auto_eu {
         scan_cache
             .map(|cache| select_best_top5_tags(nodes, &eu_urltest_tags, cache))
@@ -611,31 +719,42 @@ pub fn build_selector_plan_with_cache(
     let ai_auto_mode_active =
         state.active_scenario == TrafficScenario::Normal && manual_ai_tag.is_none();
 
-    let fallback_normal_eu: Option<String> = if let Some(ref best) = best_eu_tag {
-        Some(best.clone())
-    } else if has_auto_eu {
+    let fallback_normal_eu: Option<String> = if has_auto_eu {
         Some("auto-eu".to_string())
+    } else if let Some(ref best) = best_eu_tag {
+        Some(best.clone())
     } else {
         non_bypass_active_tags.first().cloned()
     };
 
-    let fallback_normal_ai: String = if let Some(ref best) = best_ai_tag {
-        best.clone()
-    } else if has_auto_ai {
+    let fallback_normal_ai: String = if has_auto_ai {
         "auto-ai".to_string()
+    } else if let Some(ref best) = best_ai_tag {
+        best.clone()
     } else {
         "proxy-eu".to_string()
     };
 
-    let (eu_target, ai_target, voice_target) = match state.active_scenario {
+    let fallback_normal_udp: String = if has_auto_udp {
+        "auto-udp".to_string()
+    } else {
+        "proxy-eu".to_string()
+    };
+
+    let (eu_target, ai_target, voice_target, udp_target) = match state.active_scenario {
         TrafficScenario::Normal => {
             let Some(norm_fallback) = fallback_normal_eu.clone() else {
                 return Err("Нет ни одного обычного (не-Обход) сервера. Переключите сценарий на «Обход блокировок» или добавьте обычный сервер.".to_string());
             };
+            let udp = if let Some(ref manual) = manual_main_tag {
+                manual.clone()
+            } else {
+                fallback_normal_udp
+            };
             let eu = manual_main_tag.unwrap_or(norm_fallback);
             let ai = manual_ai_tag.unwrap_or(fallback_normal_ai);
             let voice = best_voice_tag.unwrap_or_else(|| "proxy-eu".to_string());
-            (eu, ai, voice)
+            (eu, ai, voice, udp)
         }
         TrafficScenario::Bypass => {
             let manual_bypass = state
@@ -663,9 +782,17 @@ pub fn build_selector_plan_with_cache(
                 } else {
                     "proxy-eu".to_string()
                 };
-                (tag, ai_route, voice_route)
+                let udp_route = if udp_outbounds.iter().any(|x| x == &tag) {
+                    tag.clone()
+                } else if has_auto_bypass {
+                    "auto-bypass".to_string()
+                } else {
+                    "proxy-eu".to_string()
+                };
+                (tag, ai_route, voice_route, udp_route)
             } else if has_auto_bypass {
                 (
+                    "auto-bypass".to_string(),
                     "auto-bypass".to_string(),
                     "auto-bypass".to_string(),
                     "auto-bypass".to_string(),
@@ -673,7 +800,12 @@ pub fn build_selector_plan_with_cache(
             } else {
                 let fb = fallback_normal_eu.unwrap_or_else(|| eu_outbounds[0].clone());
                 // Never auto-switch onto Reserve without explicit user action
-                (fb, "proxy-eu".to_string(), "proxy-eu".to_string())
+                (
+                    fb,
+                    "proxy-eu".to_string(),
+                    "proxy-eu".to_string(),
+                    "proxy-eu".to_string(),
+                )
             }
         }
     };
@@ -685,16 +817,20 @@ pub fn build_selector_plan_with_cache(
         best_ai_tag,
         has_auto_eu,
         has_auto_ai,
+        has_auto_udp,
         has_auto_bypass,
         auto_eu_tags: effective_auto_eu_tags,
         auto_ai_tags: effective_auto_ai_tags,
+        auto_udp_tags,
         auto_bypass_tags: bypass_urltest_tags,
         eu_target,
         ai_target,
         voice_target,
+        udp_target,
         eu_outbounds,
         ai_outbounds,
         voice_outbounds,
+        udp_outbounds,
     })
 }
 
@@ -862,7 +998,10 @@ fn generate_singbox_config_inner(
             }
             v
         } else {
-            continue;
+            return Err(format!(
+                "Внутренний бэкенд узла '{}' ({}) несовместим с прямым запуском sing-box",
+                node.display_name, node.tag
+            ));
         };
 
         outbounds.push(outbound_val);
@@ -873,7 +1012,7 @@ fn generate_singbox_config_inner(
     let plan = build_selector_plan_with_cache(nodes, state, Some(&scan_cache))?;
 
     let (urltest_interval, urltest_idle_timeout) = match target {
-        ConfigTarget::Android => ("25m", "35m"),
+        ConfigTarget::Android => ("5m", "15m"),
         ConfigTarget::Desktop { .. } => ("3m", "10m"),
     };
 
@@ -884,9 +1023,9 @@ fn generate_singbox_config_inner(
             "outbounds": plan.auto_eu_tags,
             "url": "https://cp.cloudflare.com/generate_204",
             "interval": urltest_interval,
-            "tolerance": 80,
+            "tolerance": 150,
             "idle_timeout": urltest_idle_timeout,
-            "interrupt_exist_connections": true
+            "interrupt_exist_connections": false
         }));
     }
 
@@ -897,9 +1036,22 @@ fn generate_singbox_config_inner(
             "outbounds": plan.auto_ai_tags,
             "url": "https://cp.cloudflare.com/generate_204",
             "interval": urltest_interval,
-            "tolerance": 80,
+            "tolerance": 150,
             "idle_timeout": urltest_idle_timeout,
-            "interrupt_exist_connections": true
+            "interrupt_exist_connections": false
+        }));
+    }
+
+    if plan.has_auto_udp {
+        outbounds.push(json!({
+            "type": "urltest",
+            "tag": "auto-udp",
+            "outbounds": plan.auto_udp_tags,
+            "url": "https://cp.cloudflare.com/generate_204",
+            "interval": urltest_interval,
+            "tolerance": 150,
+            "idle_timeout": urltest_idle_timeout,
+            "interrupt_exist_connections": false
         }));
     }
 
@@ -921,7 +1073,7 @@ fn generate_singbox_config_inner(
         "tag": "proxy-eu",
         "outbounds": plan.eu_outbounds,
         "default": plan.eu_target,
-        "interrupt_exist_connections": true
+        "interrupt_exist_connections": false
     }));
 
     outbounds.push(json!({
@@ -938,6 +1090,14 @@ fn generate_singbox_config_inner(
         "outbounds": plan.voice_outbounds,
         "default": plan.voice_target,
         "interrupt_exist_connections": true
+    }));
+
+    outbounds.push(json!({
+        "type": "selector",
+        "tag": "proxy-udp",
+        "outbounds": plan.udp_outbounds,
+        "default": plan.udp_target,
+        "interrupt_exist_connections": false
     }));
 
     if let Some(iface) = desktop_bind_iface {
@@ -1307,6 +1467,19 @@ fn generate_singbox_config_inner(
         }
     }
 
+    // Reject browser HTTP/3 QUIC on UDP/443 across all proxied traffic so browsers fall back to
+    // clean TCP/HTTP2 rather than queueing QUIC-over-TCP inside VLESS/Trojan streams.
+    rules.push(json!({
+        "network": ["udp"],
+        "port": [443],
+        "action": "reject"
+    }));
+    // Route all remaining proxied UDP (games, VoIP, STUN/TURN) through UDP-optimized selector.
+    rules.push(json!({
+        "network": ["udp"],
+        "outbound": "proxy-udp"
+    }));
+
     let path_str = |p: &Path| p.to_string_lossy().replace('\\', "/");
 
     let mut rule_set_entries = vec![
@@ -1427,6 +1600,7 @@ mod tests {
             role,
             protocol: "vless".into(),
             needs_xray_bridge: false,
+            bridge_reason: None,
             backend: NodeBackend::SingBox(json!({
                 "type": "vless",
                 "tag": tag,
@@ -1470,8 +1644,8 @@ mod tests {
         let auto_eu = outbounds.iter().find(|o| o["tag"] == "auto-eu").unwrap();
         assert_eq!(auto_eu["interval"], "3m");
         assert_eq!(auto_eu["idle_timeout"], "10m");
-        assert_eq!(auto_eu["tolerance"], 80);
-        assert_eq!(auto_eu["interrupt_exist_connections"], true);
+        assert_eq!(auto_eu["tolerance"], 150);
+        assert_eq!(auto_eu["interrupt_exist_connections"], false);
         let auto_list: Vec<&str> = auto_eu["outbounds"]
             .as_array()
             .unwrap()
@@ -1500,7 +1674,9 @@ mod tests {
 
         let proxy_eu = outbounds.iter().find(|o| o["tag"] == "proxy-eu").unwrap();
         assert_eq!(proxy_eu["default"], "auto-eu");
-        assert_eq!(proxy_eu["interrupt_exist_connections"], true);
+        assert_eq!(proxy_eu["interrupt_exist_connections"], false);
+        let proxy_udp = outbounds.iter().find(|o| o["tag"] == "proxy-udp").unwrap();
+        assert_eq!(proxy_udp["interrupt_exist_connections"], false);
         let eu_sel: Vec<&str> = proxy_eu["outbounds"]
             .as_array()
             .unwrap()
@@ -1519,6 +1695,7 @@ mod tests {
         assert_eq!(plan_bypass.eu_target, "auto-bypass");
         assert_eq!(plan_bypass.ai_target, "auto-bypass");
         assert_eq!(plan_bypass.voice_target, "auto-bypass");
+        assert_eq!(plan_bypass.udp_target, "auto-bypass");
 
         let rules = gen.config["route"]["rules"].as_array().unwrap();
         let quic_idx = rules
@@ -1817,10 +1994,17 @@ mod tests {
             clash_port: 19097,
             xray_bridge_port: 20170,
         };
+        let xray_routes = vec![XrayBridgeRoute {
+            node_id: "n3".to_string(),
+            outbound_tag: "xray-NL-xhttp".to_string(),
+            username: "xuser-0".to_string(),
+            password: "secret".to_string(),
+            port: 20170,
+        }];
         let gen = generate_singbox_config_android(
             Path::new("/nonexistent/android/files"),
             &nodes,
-            &[],
+            &xray_routes,
             &AppState::default(),
             AppMode::Tun,
             ports,
@@ -1834,8 +2018,10 @@ mod tests {
             .iter()
             .find(|o| o["tag"] == "auto-eu")
             .unwrap();
-        assert_eq!(auto_eu["interval"], "25m");
-        assert_eq!(auto_eu["idle_timeout"], "35m");
+        assert_eq!(auto_eu["interval"], "5m");
+        assert_eq!(auto_eu["idle_timeout"], "15m");
+        assert_eq!(auto_eu["tolerance"], 150);
+        assert_eq!(auto_eu["interrupt_exist_connections"], false);
         // sing-box enforces interval <= idle_timeout on urltest outbounds
         let parse_mins = |s: &str| s.trim_end_matches('m').parse::<u32>().unwrap();
         assert!(
@@ -1875,6 +2061,7 @@ mod tests {
             gemini_status: None,
             openai_status: None,
             phase2_mbps: Some(mbps),
+            measured_via_bridge: Some(false),
         };
 
         let nodes = vec![
@@ -1906,7 +2093,7 @@ mod tests {
         let plan = build_selector_plan_with_cache(&nodes, &AppState::default(), Some(&cache)).unwrap();
         assert!(plan.auto_mode_active);
         assert_eq!(plan.best_eu_tag.as_deref(), Some("SE-balanced"));
-        assert_eq!(plan.eu_target, "SE-balanced");
+        assert_eq!(plan.eu_target, "auto-eu");
         assert_eq!(plan.auto_eu_tags.len(), 5);
         assert_eq!(plan.auto_eu_tags[0], "SE-balanced");
         assert!(!plan.auto_eu_tags.contains(&"FR-6th-ultra-fast".to_string()));
@@ -1931,6 +2118,7 @@ mod tests {
                 gemini_status: gemini.map(str::to_string),
                 openai_status: Some("ОК".into()),
                 phase2_mbps: Some(mbps),
+                measured_via_bridge: Some(false),
             }
         };
 
@@ -1961,11 +2149,11 @@ mod tests {
 
         let plan = build_selector_plan_with_cache(&nodes, &AppState::default(), Some(&cache)).unwrap();
         assert_eq!(plan.best_eu_tag.as_deref(), Some("SE-fast-no-ai"));
-        assert_eq!(plan.eu_target, "SE-fast-no-ai");
+        assert_eq!(plan.eu_target, "auto-eu");
         assert!(plan.ai_auto_mode_active);
         assert!(plan.has_auto_ai);
         assert_eq!(plan.best_ai_tag.as_deref(), Some("FR-gem-balanced"));
-        assert_eq!(plan.ai_target, "FR-gem-balanced");
+        assert_eq!(plan.ai_target, "auto-ai");
         assert_eq!(plan.auto_ai_tags.len(), 5);
         assert_eq!(plan.auto_ai_tags[0], "FR-gem-balanced");
         assert!(!plan.auto_ai_tags.contains(&"SE-fast-no-ai".to_string()));
@@ -2041,6 +2229,7 @@ mod tests {
             gemini_status: None,
             openai_status: None,
             phase2_mbps: Some(mbps),
+            measured_via_bridge: Some(tag.contains("xray")),
         };
 
         // Case 1: Comparable metrics -> direct sing-box beats Xray bridge even when Xray is slightly faster
@@ -2060,5 +2249,228 @@ mod tests {
         let plan_fast_xray =
             build_selector_plan_with_cache(&nodes, &AppState::default(), Some(&cache)).unwrap();
         assert_eq!(plan_fast_xray.best_eu_tag.as_deref(), Some("DE-xray"));
+
+        // Case 3: Cross-path or legacy None metrics must be ignored cleanly
+        let mut legacy_cache = HashMap::new();
+        let mut mismatched = mk_metric("NL-direct", 100, 300.0);
+        mismatched.measured_via_bridge = None;
+        legacy_cache.insert("NL-direct".into(), mismatched);
+        let plan_legacy =
+            build_selector_plan_with_cache(&nodes, &AppState::default(), Some(&legacy_cache)).unwrap();
+        assert_eq!(plan_legacy.best_eu_tag, None);
+    }
+
+    #[test]
+    fn auto_udp_prioritizes_hysteria2_then_native_then_bridged_and_rejects_udp443() {
+        let mut hy = mk_node("n1", "VOICE-hy2", NodeRole::Voice, false);
+        hy.protocol = "hysteria2".into();
+        let mut native_vless = mk_node("n2", "DE-vless", NodeRole::Eu, false);
+        native_vless.protocol = "vless".into();
+        let mut bridged = mk_node("n3", "NL-xhttp", NodeRole::Eu, false);
+        bridged.needs_xray_bridge = true;
+
+        let nodes = vec![bridged, native_vless, hy];
+        let plan = build_selector_plan(&nodes, &AppState::default()).unwrap();
+        assert!(plan.has_auto_udp);
+        assert_eq!(plan.udp_target, "auto-udp");
+        assert_eq!(
+            plan.auto_udp_tags,
+            vec!["VOICE-hy2", "DE-vless", "NL-xhttp"]
+        );
+        assert!(plan.udp_outbounds.contains(&"DE-vless".to_string()));
+        assert!(plan.udp_outbounds.contains(&"proxy-eu".to_string()));
+
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            test_socks_port: 17899,
+            clash_port: 19097,
+            xray_bridge_port: 20170,
+        };
+        let xray_routes = vec![XrayBridgeRoute {
+            node_id: "n3".to_string(),
+            outbound_tag: "xray-NL-xhttp".to_string(),
+            username: "xuser-0".to_string(),
+            password: "secret".to_string(),
+            port: 20170,
+        }];
+        let gen = generate_singbox_config_android(
+            Path::new("/nonexistent/android/files"),
+            &nodes,
+            &xray_routes,
+            &AppState::default(),
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+        let rules = gen.config["route"]["rules"].as_array().unwrap();
+        let udp443_rej_idx = rules
+            .iter()
+            .position(|r| {
+                r["network"] == json!(["udp"])
+                    && r["port"] == json!([443])
+                    && r["action"] == "reject"
+                    && r.get("rule_set").is_none()
+                    && r.get("domain_suffix").is_none()
+            })
+            .expect("global proxied udp/443 reject rule missing");
+        let udp_proxy_idx = rules
+            .iter()
+            .position(|r| r["network"] == json!(["udp"]) && r["outbound"] == "proxy-udp")
+            .expect("proxy-udp rule missing");
+        assert!(udp443_rej_idx < udp_proxy_idx);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_binaries_validate_converted_singbox_and_xray_configs() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let singbox_exe = repo_root.join("bin").join("sing-box.exe");
+        let xray_exe = repo_root.join("bin").join("xray.exe");
+        if !singbox_exe.is_file() || !xray_exe.is_file() {
+            return;
+        }
+
+        let sub_json = json!([
+            {
+                "remarks": "NL-Reality",
+                "outbounds": [{
+                    "tag": "proxy",
+                    "protocol": "vless",
+                    "settings": { "vnext": [{ "address": "nl1.example.invalid", "port": 443, "users": [{ "id": "11111111-1111-4111-8111-111111111111", "flow": "xtls-rprx-vision" }] }] },
+                    "streamSettings": { "network": "tcp", "security": "reality", "realitySettings": { "serverName": "dl.google.com", "publicKey": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "shortId": "abcd" } }
+                }]
+            },
+            {
+                "remarks": "DE-WS-Frag",
+                "outbounds": [{
+                    "tag": "proxy",
+                    "protocol": "vless",
+                    "settings": { "vnext": [{ "address": "de-ws.example.invalid", "port": 443, "users": [{ "id": "22222222-2222-4222-8222-222222222222" }] }] },
+                    "streamSettings": {
+                        "network": "ws",
+                        "security": "tls",
+                        "tlsSettings": { "serverName": "de-ws.example.invalid", "alpn": ["h2"] },
+                        "wsSettings": { "path": "/ws", "headers": { "Host": "de-ws.example.invalid" } },
+                        "finalmask": { "tcp": [{ "type": "fragment", "settings": { "packets": "tlshello" } }] }
+                    }
+                }]
+            },
+            {
+                "remarks": "FR-gRPC",
+                "outbounds": [{
+                    "tag": "proxy",
+                    "protocol": "trojan",
+                    "settings": { "servers": [{ "address": "fr.example.invalid", "port": 443, "password": "pw" }] },
+                    "streamSettings": {
+                        "network": "grpc",
+                        "security": "tls",
+                        "tlsSettings": { "serverName": "fr.example.invalid" },
+                        "grpcSettings": { "serviceName": "svc" }
+                    }
+                }]
+            },
+            {
+                "remarks": "FI-HY2",
+                "outbounds": [{
+                    "tag": "proxy",
+                    "protocol": "hysteria",
+                    "settings": { "version": 2, "address": "fi.example.invalid", "port": 8443 },
+                    "streamSettings": {
+                        "network": "hysteria",
+                        "security": "tls",
+                        "tlsSettings": { "serverName": "fi.example.invalid" },
+                        "hysteriaSettings": { "version": 2, "auth": "secret-auth" },
+                        "finalmask": { "udp": [{ "type": "salamander", "settings": { "password": "sal" } }] }
+                    }
+                }]
+            },
+            {
+                "remarks": "PL-XHTTP-Bridge",
+                "outbounds": [{
+                    "tag": "proxy",
+                    "protocol": "vless",
+                    "settings": { "vnext": [{ "address": "pl.example.invalid", "port": 443, "users": [{ "id": "33333333-3333-4333-8333-333333333333", "encryption": "none" }] }] },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "reality",
+                        "realitySettings": { "serverName": "dl.google.com", "publicKey": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" },
+                        "xhttpSettings": { "path": "/" }
+                    }
+                }]
+            }
+        ])
+        .to_string();
+
+        let nodes = crate::parser::parse_subscription_text(&sub_json).expect("sample sub must parse");
+        let (xray_cfg, xray_routes) =
+            crate::xray_gen::generate_xray_config(&nodes, 20170, "77.88.8.8")
+                .expect("xhttp bridge must generate xray config");
+
+        let tmp = std::env::temp_dir().join(format!("ambi_bin_chk_{}", random_hex(4)));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let rules_dir = tmp.join("rules");
+        let runtime_dir = tmp.join("runtime");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+
+        let paths = crate::paths::Paths::from_data_root(&tmp).unwrap();
+        crate::store::ensure_user_rule_files_exist(&paths);
+        for srs in ["geosite-category-ru.srs", "geoip-ru.srs"] {
+            let src = repo_root.join("rules").join(srs);
+            if src.is_file() {
+                let _ = std::fs::copy(src, rules_dir.join(srs));
+            }
+        }
+
+        let sb_gen = generate_singbox_config(
+            &tmp,
+            &nodes,
+            &xray_routes,
+            &AppState::default(),
+            AppMode::Proxy,
+            RuntimePorts {
+                mixed_port: 17808,
+                test_socks_port: 17899,
+                clash_port: 19097,
+                xray_bridge_port: 20170,
+            },
+            "secret1234567890".into(),
+        )
+        .unwrap();
+
+        let sb_path = runtime_dir.join("sing-box.json");
+        let xr_path = runtime_dir.join("xray.json");
+        std::fs::write(&sb_path, serde_json::to_vec_pretty(&sb_gen.config).unwrap()).unwrap();
+        std::fs::write(&xr_path, serde_json::to_vec_pretty(&xray_cfg).unwrap()).unwrap();
+
+        let sb_out = std::process::Command::new(&singbox_exe)
+            .args(["check", "-c"])
+            .arg(&sb_path)
+            .output()
+            .expect("run sing-box check");
+        assert!(
+            sb_out.status.success(),
+            "sing-box check failed: {}{}",
+            String::from_utf8_lossy(&sb_out.stdout),
+            String::from_utf8_lossy(&sb_out.stderr)
+        );
+
+        let xr_out = std::process::Command::new(&xray_exe)
+            .args(["run", "-test", "-c"])
+            .arg(&xr_path)
+            .output()
+            .expect("run xray -test");
+        assert!(
+            xr_out.status.success(),
+            "xray -test failed: {}{}",
+            String::from_utf8_lossy(&xr_out.stdout),
+            String::from_utf8_lossy(&xr_out.stderr)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

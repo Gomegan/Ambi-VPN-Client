@@ -28,4 +28,7 @@ object NativeXray {
 
     @JvmStatic
     external fun nativeVersion(): String
+
+    @JvmStatic
+    external fun nativeGetDohSummary(): String
 }

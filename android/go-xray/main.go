@@ -36,13 +36,19 @@ static void log_android(int prio, const char *msg) {
 import "C"
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -62,7 +68,32 @@ var (
 	dnsMu           sync.RWMutex
 	activeDnsList   = []string{"77.88.8.8", "8.8.8.8", "1.1.1.1"}
 	activeNetHandle uint64
+	lastDohSummary  = "не проверялся"
 )
+
+var unexpectedSinkholeCidrs = []string{
+	"0.0.0.0/8",
+	"10.0.0.0/8",
+	"100.64.0.0/10",
+	"127.0.0.0/8",
+	"169.254.0.0/16",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+}
+
+type dohEndpoint struct {
+	Label     string
+	URL       string
+	IsRussian bool
+}
+
+var defaultDohEndpoints = []dohEndpoint{
+	{Label: "cf", URL: "https+local://1.1.1.1/dns-query", IsRussian: false},
+	{Label: "google", URL: "https+local://8.8.8.8/dns-query", IsRussian: false},
+	{Label: "quad9", URL: "https+local://9.9.9.9/dns-query", IsRussian: false},
+	{Label: "yandex", URL: "https+local://77.88.8.8/dns-query", IsRussian: true},
+	{Label: "yandex2", URL: "https+local://77.88.8.1/dns-query", IsRussian: true},
+}
 
 func getActiveNetHandle() uint64 {
 	dnsMu.RLock()
@@ -106,28 +137,23 @@ func init() {
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			servers := getActiveDnsList()
+			dialProto := "udp"
+			if strings.HasPrefix(network, "tcp") {
+				dialProto = "tcp"
+			}
 			var lastErr error
 			for _, host := range servers {
-				dialCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				dialCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 				d := &net.Dialer{
-					Timeout: 1500 * time.Millisecond,
+					Timeout: 1200 * time.Millisecond,
 					Control: bindNonLoopbackControl,
 				}
-				conn, err := d.DialContext(dialCtx, network, net.JoinHostPort(host, "53"))
+				conn, err := d.DialContext(dialCtx, dialProto, net.JoinHostPort(host, "53"))
 				cancel()
 				if err == nil {
 					return conn, nil
 				}
 				lastErr = err
-				if strings.HasPrefix(network, "udp") {
-					tcpCtx, tcpCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-					connTcp, errTcp := d.DialContext(tcpCtx, "tcp", net.JoinHostPort(host, "53"))
-					tcpCancel()
-					if errTcp == nil {
-						return connTcp, nil
-					}
-					lastErr = errTcp
-				}
 			}
 			if lastErr != nil {
 				return nil, lastErr
@@ -195,37 +221,301 @@ func applyAndroidResolver(fallbackDnsCsv string, netHandle uint64) []string {
 	return list
 }
 
-func buildXrayDnsServers(dnsList []string) []string {
-	seen := make(map[string]struct{}, 8)
-	servers := make([]string, 0, 8)
-	add := func(s string) {
-		if _, ok := seen[s]; !ok {
-			seen[s] = struct{}{}
-			servers = append(servers, s)
+func buildDnsAQuery(domain string) []byte {
+	var buf bytes.Buffer
+	// Header: ID=0x1234, Flags=0x0100 (RD=1), QDCOUNT=1
+	buf.Write([]byte{0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
+	for _, label := range strings.Split(strings.TrimSuffix(domain, "."), ".") {
+		if len(label) == 0 || len(label) > 63 {
+			continue
+		}
+		buf.WriteByte(byte(len(label)))
+		buf.WriteString(label)
+	}
+	buf.WriteByte(0)
+	// QTYPE=A (1), QCLASS=IN (1)
+	buf.Write([]byte{0x00, 0x01, 0x00, 0x01})
+	return buf.Bytes()
+}
+
+func skipDnsName(pkt []byte, offset int) (int, bool) {
+	n := len(pkt)
+	for jumps := 0; jumps < 32; jumps++ {
+		if offset >= n {
+			return 0, false
+		}
+		l := int(pkt[offset])
+		if l == 0 {
+			return offset + 1, true
+		}
+		if (l & 0xC0) == 0xC0 {
+			if offset+1 >= n {
+				return 0, false
+			}
+			return offset + 2, true
+		}
+		if (l & 0xC0) != 0 {
+			return 0, false
+		}
+		offset += 1 + l
+	}
+	return 0, false
+}
+
+func isNonSinkholePublicIPv4(raw [4]byte) bool {
+	addr := netip.AddrFrom4(raw)
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsMulticast() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() {
+		return false
+	}
+	// Reject CGNAT 100.64.0.0/10 used by ISP sinkholes
+	if raw[0] == 100 && raw[1] >= 64 && raw[1] <= 127 {
+		return false
+	}
+	return true
+}
+
+func hasValidPublicIPv4Answer(pkt []byte) bool {
+	if len(pkt) < 12 {
+		return false
+	}
+	if (pkt[3] & 0x0F) != 0 {
+		return false
+	}
+	qd := int(binary.BigEndian.Uint16(pkt[4:6]))
+	an := int(binary.BigEndian.Uint16(pkt[6:8]))
+	if an == 0 {
+		return false
+	}
+	off := 12
+	for i := 0; i < qd; i++ {
+		nextOff, ok := skipDnsName(pkt, off)
+		if !ok || nextOff+4 > len(pkt) {
+			return false
+		}
+		off = nextOff + 4
+	}
+	for i := 0; i < an; i++ {
+		nextOff, ok := skipDnsName(pkt, off)
+		if !ok || nextOff+10 > len(pkt) {
+			return false
+		}
+		rrType := binary.BigEndian.Uint16(pkt[nextOff : nextOff+2])
+		rrClass := binary.BigEndian.Uint16(pkt[nextOff+2 : nextOff+4])
+		rdLen := int(binary.BigEndian.Uint16(pkt[nextOff+8 : nextOff+10]))
+		rdataOff := nextOff + 10
+		if rdataOff+rdLen > len(pkt) {
+			return false
+		}
+		if rrType == 1 && rrClass == 1 && rdLen == 4 {
+			var ip4 [4]byte
+			copy(ip4[:], pkt[rdataOff:rdataOff+4])
+			if isNonSinkholePublicIPv4(ip4) {
+				return true
+			}
+		}
+		off = rdataOff + rdLen
+	}
+	return false
+}
+
+func dohLookupA(ctx context.Context, rawUrl string, domain string, netHandle uint64) (time.Duration, error) {
+	httpUrl := strings.Replace(rawUrl, "https+local://", "https://", 1)
+	queryPkt := buildDnsAQuery(domain)
+	dialer := &net.Dialer{
+		Timeout: 1800 * time.Millisecond,
+		Control: func(_, address string, c syscall.RawConn) error {
+			if netHandle == 0 || isLoopbackTarget(address) {
+				return nil
+			}
+			_ = c.Control(func(fd uintptr) {
+				_ = C.bind_fd_to_net(C.uint64_t(netHandle), C.int(fd))
+			})
+			return nil
+		},
+	}
+	transport := &http.Transport{
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   1800 * time.Millisecond,
+		ResponseHeaderTimeout: 2000 * time.Millisecond,
+		DisableKeepAlives:     true,
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{Transport: transport}
+	start := time.Now()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, httpUrl, bytes.NewReader(queryPkt))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/dns-message")
+	req.Header.Set("Accept", "application/dns-message")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return 0, err
+	}
+	if !hasValidPublicIPv4Answer(body) {
+		return 0, errors.New("invalid or sinkholed DNS answer")
+	}
+	return time.Since(start), nil
+}
+
+type dohProbeItem struct {
+	ep    dohEndpoint
+	idx   int
+	ok    bool
+	rttMs int64
+	note  string
+}
+
+func orderDohResults(items []dohProbeItem) ([]dohProbeItem, string) {
+	sorted := make([]dohProbeItem, len(items))
+	copy(sorted, items)
+	// Prefer working foreign DoH by RTT first (to avoid sending foreign VPN server domains to RU
+	// resolvers when foreign DoH works), then working RU DoH by RTT, then failed endpoints last.
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].ok != sorted[j].ok {
+			return sorted[i].ok
+		}
+		if sorted[i].ok {
+			if sorted[i].ep.IsRussian != sorted[j].ep.IsRussian {
+				return !sorted[i].ep.IsRussian
+			}
+			if sorted[i].rttMs != sorted[j].rttMs {
+				return sorted[i].rttMs < sorted[j].rttMs
+			}
+		}
+		return sorted[i].idx < sorted[j].idx
+	})
+	parts := make([]string, 0, len(sorted))
+	for _, it := range sorted {
+		parts = append(parts, fmt.Sprintf("%s:%s", it.ep.Label, it.note))
+	}
+	return sorted, strings.Join(parts, ", ")
+}
+
+func probeDoH(netHandle uint64) ([]dohProbeItem, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+
+	items := make([]dohProbeItem, len(defaultDohEndpoints))
+	var wg sync.WaitGroup
+	for i, ep := range defaultDohEndpoints {
+		wg.Add(1)
+		go func(idx int, cand dohEndpoint) {
+			defer wg.Done()
+			rtt, err := dohLookupA(ctx, cand.URL, "cp.cloudflare.com", netHandle)
+			if err == nil {
+				ms := rtt.Milliseconds()
+				if ms < 1 {
+					ms = 1
+				}
+				items[idx] = dohProbeItem{
+					ep:    cand,
+					idx:   idx,
+					ok:    true,
+					rttMs: ms,
+					note:  fmt.Sprintf("%dms", ms),
+				}
+			} else {
+				note := "fail"
+				if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+					note = "timeout"
+				}
+				items[idx] = dohProbeItem{
+					ep:   cand,
+					idx:  idx,
+					ok:   false,
+					note: note,
+				}
+			}
+		}(i, ep)
+	}
+	wg.Wait()
+
+	ordered, summary := orderDohResults(items)
+	dnsMu.Lock()
+	lastDohSummary = summary
+	dnsMu.Unlock()
+
+	logMsg := "[DoH probe] " + summary
+	c := C.CString(logMsg)
+	C.log_android(4, c)
+	C.free(unsafe.Pointer(c))
+	return ordered, summary
+}
+
+func buildXrayDnsServers(dnsList []string, orderedDoh []dohProbeItem) []map[string]any {
+	seen := make(map[string]struct{}, 12)
+	servers := make([]map[string]any, 0, 12)
+
+	addDoh := func(ep dohEndpoint) {
+		if _, ok := seen[ep.URL]; ok {
+			return
+		}
+		seen[ep.URL] = struct{}{}
+		servers = append(servers, map[string]any{
+			"address":       ep.URL,
+			"timeoutMs":     1500,
+			"unexpectedIPs": unexpectedSinkholeCidrs,
+		})
+	}
+
+	if len(orderedDoh) == 0 {
+		for _, ep := range defaultDohEndpoints {
+			addDoh(ep)
+		}
+	} else {
+		for _, it := range orderedDoh {
+			if it.ok {
+				addDoh(it.ep)
+			}
 		}
 	}
 
-	// Local-mode encrypted DoH bypasses Xray's routing dispatcher (zero recursion)
-	// and avoids ISP UDP :53 poisoning on cellular networks.
-	add("https+local://8.8.8.8/dns-query")
-	add("https+local://1.1.1.1/dns-query")
+	// Plain UDP fallback (avoid unsupported udp+local:// and carrier-blocked tcp+local://);
+	// routed outbounds via routing rule `inboundTag: ["dns-internal"] -> "direct"` bound to physical net.
+	addUdpFallback := func(ipStr string) {
+		key := "udp:" + ipStr + ":53"
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		servers = append(servers, map[string]any{
+			"address":       ipStr,
+			"port":          53,
+			"timeoutMs":     1500,
+			"unexpectedIPs": unexpectedSinkholeCidrs,
+		})
+	}
 
-	// Include direct TCP local DNS for custom Russian DNS / whitelists.
 	for _, raw := range dnsList {
 		ip, err := netip.ParseAddr(strings.TrimSpace(raw))
 		if err == nil && ip.Is4() && ip.String() != "8.8.8.8" && ip.String() != "1.1.1.1" {
-			add("tcp+local://" + net.JoinHostPort(ip.String(), "53"))
-			break
+			addUdpFallback(ip.String())
 		}
 	}
-	add("tcp+local://77.88.8.8:53")
+	addUdpFallback("77.88.8.8")
 
-	// Fallback to Go's net.DefaultResolver (carrier IPv4/IPv6 DNS + UDP/TCP).
-	add("localhost")
+	// Keep failed DoH entries at the very tail after UDP fallbacks in case DoH recovers mid-session.
+	for _, it := range orderedDoh {
+		if !it.ok {
+			addDoh(it.ep)
+		}
+	}
 	return servers
 }
 
-func injectRuntimeOverrides(cfgJson string, logPath string, dnsList []string) string {
+func injectRuntimeOverrides(cfgJson string, logPath string, dnsList []string, orderedDoh []dohProbeItem) string {
 	cleanPath := strings.TrimSpace(logPath)
 	if cleanPath != "" {
 		if f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
@@ -253,9 +543,43 @@ func injectRuntimeOverrides(cfgJson string, logPath string, dnsList []string) st
 	}
 	dnsMap["tag"] = "dns-internal"
 	dnsMap["queryStrategy"] = "UseIPv4"
-	dnsMap["enableParallelQuery"] = true
-	dnsMap["servers"] = buildXrayDnsServers(dnsList)
+	dnsMap["disableCache"] = false
+	dnsMap["serveStale"] = true
+	dnsMap["serveExpiredTTL"] = 86400
+	dnsMap["enableParallelQuery"] = false
+	dnsMap["servers"] = buildXrayDnsServers(dnsList, orderedDoh)
 	root["dns"] = dnsMap
+
+	// Ensure dns-internal UDP queries always exit via direct freedom outbound (not Xray proxy outbounds).
+	routingMap, ok := root["routing"].(map[string]any)
+	if !ok || routingMap == nil {
+		routingMap = make(map[string]any)
+	}
+	rawRules, _ := routingMap["rules"].([]any)
+	hasDnsDirectRule := false
+	for _, r := range rawRules {
+		rm, ok := r.(map[string]any)
+		if !ok {
+			continue
+		}
+		if tags, ok := rm["inboundTag"].([]any); ok {
+			for _, t := range tags {
+				if t == "dns-internal" && rm["outboundTag"] == "direct" {
+					hasDnsDirectRule = true
+					break
+				}
+			}
+		}
+	}
+	if !hasDnsDirectRule {
+		dnsRule := map[string]any{
+			"type":        "field",
+			"inboundTag":  []string{"dns-internal"},
+			"outboundTag": "direct",
+		}
+		routingMap["rules"] = append([]any{dnsRule}, rawRules...)
+		root["routing"] = routingMap
+	}
 
 	encoded, err := json.Marshal(root)
 	if err != nil {
@@ -310,7 +634,8 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeStart(
 
 	stopActiveXray()
 	dnsList := applyAndroidResolver(fallbackDns, netHandle)
-	patchedCfg := injectRuntimeOverrides(cfgJson, logPath, dnsList)
+	orderedDoh, _ := probeDoH(netHandle)
+	patchedCfg := injectRuntimeOverrides(cfgJson, logPath, dnsList, orderedDoh)
 
 	cfg, err := coreserial.LoadJSONConfig(strings.NewReader(patchedCfg))
 	if err != nil {
@@ -376,6 +701,14 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeIsRunning(env *C.JNIEnv, clazz C.
 //export Java_com_ambi_vpn_engine_NativeXray_nativeVersion
 func Java_com_ambi_vpn_engine_NativeXray_nativeVersion(env *C.JNIEnv, clazz C.jclass) C.jstring {
 	return jString(env, core.Version())
+}
+
+//export Java_com_ambi_vpn_engine_NativeXray_nativeGetDohSummary
+func Java_com_ambi_vpn_engine_NativeXray_nativeGetDohSummary(env *C.JNIEnv, clazz C.jclass) C.jstring {
+	dnsMu.RLock()
+	s := lastDohSummary
+	dnsMu.RUnlock()
+	return jString(env, s)
 }
 
 func main() {}

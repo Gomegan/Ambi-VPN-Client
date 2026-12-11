@@ -14,7 +14,7 @@ use rf_vpn_core::backup::{
 };
 use rf_vpn_core::clash_api::{
     apply_selector_plan_via_clash, close_connections_by_chains, close_connections_for_domain,
-    get_proxies_state, probe_proxy_group_delay, select_proxy_group,
+    get_connections, get_proxies_state, probe_proxy_group_delay, select_proxy_group,
 };
 use rf_vpn_core::conflicts::{detect_tun_conflicts, resolve_conflicts_system, ConflictReport};
 use rf_vpn_core::geo_update::{read_geo_rules_updated_at, update_rf_geo_databases};
@@ -29,15 +29,15 @@ use rf_vpn_core::runner::{
     start_background_from_state_with_conflict_plan, stop_active, zashboard_url, CoreVersions,
     Paths,
 };
-use rf_vpn_core::scanner::ScannerManager;
+use rf_vpn_core::scanner::{probe_node_128kb, ScannerManager};
 use rf_vpn_core::service_ipc::{
     is_service_available, try_service_resolve_conflicts, ServiceResolveOutcome,
 };
 use rf_vpn_core::singbox_gen::{build_selector_plan_for_paths, random_hex, SelectorPlan};
 use rf_vpn_core::store::{
     add_user_rule_domain, build_node_public_views, load_state, read_user_rule_domains,
-    remove_user_rule_domain, reset_user_rule_files_to_defaults, resolve_nodes_from_state,
-    save_state,
+    remove_user_rule_domain, reset_user_rule_files_to_defaults,
+    resolve_nodes_and_report_from_state, resolve_nodes_from_state, save_state,
 };
 use rf_vpn_core::subscriptions::{
     apply_fetched_userinfo, clean_host_fallback, fetch_subscription_with_fallback,
@@ -106,6 +106,7 @@ pub struct SubscriptionPublicView {
 pub struct ResolvedRoutesCache {
     pub eu_now: Option<String>,
     pub ai_now: Option<String>,
+    pub udp_now: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -133,6 +134,7 @@ pub struct AppSnapshot {
     pub selected_ai_tag: Option<String>,
     pub resolved_eu_now: Option<String>,
     pub resolved_ai_now: Option<String>,
+    pub resolved_udp_now: Option<String>,
     pub auto_ai_tag: Option<String>,
     pub direct_dns: String,
     pub device_hwid: String,
@@ -325,6 +327,7 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
         selected_ai_tag: st.selected_ai_tag.clone(),
         resolved_eu_now: if ctrl.is_some() { resolved.eu_now } else { None },
         resolved_ai_now: if ctrl.is_some() { resolved.ai_now } else { None },
+        resolved_udp_now: if ctrl.is_some() { resolved.udp_now } else { None },
         auto_ai_tag,
         direct_dns: st.direct_dns.clone(),
         device_hwid: st.device_hwid.clone(),
@@ -395,6 +398,7 @@ pub async fn refresh_clash_resolved_routes(shared: &SharedApp, ctrl: &ControlInf
     let cache = ResolvedRoutesCache {
         eu_now: resolve_chain("proxy-eu"),
         ai_now: resolve_chain("proxy-ai"),
+        udp_now: resolve_chain("proxy-udp"),
     };
     *lock_or_recover(&shared.resolved_routes) = cache;
 }
@@ -637,6 +641,11 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
     let ctrl_c = ctrl.clone();
     let sh = Arc::clone(shared);
     tokio::spawn(async move {
+        let mut demoted_until: std::collections::HashMap<String, Instant> =
+            std::collections::HashMap::new();
+        let mut conn_progress: std::collections::HashMap<String, (u64, Instant)> =
+            std::collections::HashMap::new();
+        let mut last_128kb_probe: Option<Instant> = None;
         tokio::time::sleep(Duration::from_millis(2500)).await;
         while !cancel.load(Ordering::Relaxed) && !sh.exit_requested.load(Ordering::Relaxed) {
             let should_check = {
@@ -655,6 +664,7 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                     let has_auto_bypass = proxies.contains_key("auto-bypass");
                     let has_auto_eu = proxies.contains_key("auto-eu");
                     let has_auto_ai = proxies.contains_key("auto-ai");
+                    let has_auto_udp = proxies.contains_key("auto-udp");
                     if let Some(plan) = plan_opt {
                         if plan.auto_mode_active && has_auto_bypass {
                             let in_failover = sh.auto_failover_bypass.load(Ordering::Relaxed);
@@ -721,9 +731,17 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                                 )
                                                 .await;
                                             }
+                                            if proxies.contains_key("proxy-udp") {
+                                                let _ = select_proxy_group(
+                                                    &ctrl_c,
+                                                    "proxy-udp",
+                                                    "auto-bypass",
+                                                )
+                                                .await;
+                                            }
                                             let _ = close_connections_by_chains(
                                                 &ctrl_c,
-                                                &["proxy-eu", "proxy-ai", "proxy-voice"],
+                                                &["proxy-eu", "proxy-ai", "proxy-voice", "proxy-udp"],
                                             )
                                             .await;
                                             sh.auto_failover_bypass.store(true, Ordering::SeqCst);
@@ -778,9 +796,17 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                             )
                                             .await;
                                         }
+                                        if proxies.contains_key("proxy-udp") {
+                                            let _ = select_proxy_group(
+                                                &ctrl_c,
+                                                "proxy-udp",
+                                                &plan.udp_target,
+                                            )
+                                            .await;
+                                        }
                                         let _ = close_connections_by_chains(
                                             &ctrl_c,
-                                            &["proxy-eu", "proxy-ai", "proxy-voice"],
+                                            &["proxy-eu", "proxy-ai", "proxy-voice", "proxy-udp"],
                                         )
                                         .await;
                                         sh.auto_failover_bypass.store(false, Ordering::SeqCst);
@@ -788,6 +814,150 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                     }
                                 }
                             }
+                        }
+
+                        // Periodic (15m) + reactive 128 KB anti-TSPU probe with 30m selector demotion
+                        if plan.auto_mode_active
+                            && !sh.auto_failover_bypass.load(Ordering::Relaxed)
+                            && ctrl_c.test_socks_port > 0
+                        {
+                            let now = Instant::now();
+                            demoted_until.retain(|_, exp| *exp > now);
+                            let conns_opt = get_connections(&ctrl_c).await.ok();
+                            if let Some(ref conns) = conns_opt {
+                                let live_ids: std::collections::HashSet<&str> =
+                                    conns.iter().map(|c| c.id.as_str()).collect();
+                                conn_progress.retain(|id, _| live_ids.contains(id.as_str()));
+                            }
+                            let mut trigger_128kb = last_128kb_probe
+                                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(900));
+                            if !trigger_128kb
+                                && last_128kb_probe
+                                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(180))
+                            {
+                                if let Some(ref conns) = conns_opt {
+                                    let mut early_stalls = 0usize;
+                                    for c in conns {
+                                        if (16_384..65_536).contains(&c.download) {
+                                            let entry = conn_progress
+                                                .entry(c.id.clone())
+                                                .or_insert((c.download, now));
+                                            if c.download > entry.0 {
+                                                *entry = (c.download, now);
+                                            } else if now.saturating_duration_since(entry.1) >= Duration::from_secs(5) {
+                                                early_stalls += 1;
+                                            }
+                                        }
+                                    }
+                                    if early_stalls >= 2 {
+                                        trigger_128kb = true;
+                                    }
+                                }
+                            }
+
+                            if trigger_128kb {
+                                last_128kb_probe = Some(now);
+                                let check_pairs = [
+                                    ("proxy-eu", "auto-eu", plan.auto_eu_tags.clone()),
+                                    ("proxy-udp", "auto-udp", plan.auto_udp_tags.clone()),
+                                ];
+                                for (sel_name, auto_name, pool) in check_pairs {
+                                    let Some(sel_entry) = proxies.get(sel_name) else {
+                                        continue;
+                                    };
+                                    if sel_entry.now.as_deref() == Some("auto-bypass") {
+                                        continue;
+                                    }
+                                    // Resolve active leaf node
+                                    let mut cur_leaf = sel_entry.now.clone().unwrap_or_default();
+                                    for _ in 0..3 {
+                                        if let Some(sub) = proxies.get(&cur_leaf) {
+                                            if let Some(ref inner) = sub.now {
+                                                cur_leaf = inner.clone();
+                                                continue;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    if cur_leaf.is_empty()
+                                        || cur_leaf == "direct"
+                                        || cur_leaf == "auto-bypass"
+                                    {
+                                        continue;
+                                    }
+                                    let (ok_first, _, _, _) = probe_node_128kb(
+                                        &cur_leaf,
+                                        &ctrl_c.test_socks_password,
+                                        ctrl_c.test_socks_port,
+                                        10,
+                                    )
+                                    .await;
+                                    if !ok_first {
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                        if cancel.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        let (ok_second, _, _, _) = probe_node_128kb(
+                                            &cur_leaf,
+                                            &ctrl_c.test_socks_password,
+                                            ctrl_c.test_socks_port,
+                                            10,
+                                        )
+                                        .await;
+                                        if !ok_second {
+                                            demoted_until.insert(
+                                                cur_leaf.clone(),
+                                                Instant::now() + Duration::from_secs(1800),
+                                            );
+                                            let next_cand = pool
+                                                .iter()
+                                                .find(|t| {
+                                                    *t != &cur_leaf
+                                                        && !demoted_until.contains_key(*t)
+                                                        && sel_entry.all.iter().any(|a| a == *t)
+                                                })
+                                                .cloned();
+                                            if let Some(cand) = next_cand {
+                                                if probe_proxy_group_delay(&ctrl_c, &cand, 4000).await
+                                                    && select_proxy_group(&ctrl_c, sel_name, &cand)
+                                                        .await
+                                                        .is_ok()
+                                                {
+                                                    let _ = close_connections_by_chains(
+                                                        &ctrl_c,
+                                                        &[cur_leaf.as_str()],
+                                                    )
+                                                    .await;
+                                                    refresh_clash_resolved_routes(&sh, &ctrl_c).await;
+                                                }
+                                            }
+                                        }
+                                    } else if sel_entry.now.as_deref() != Some(auto_name)
+                                        && proxies.contains_key(auto_name)
+                                    {
+                                        let has_active_udp = sel_name == "proxy-udp"
+                                            && conns_opt.as_ref().is_some_and(|conns| {
+                                                conns.iter().any(|c| {
+                                                    c.metadata.network.eq_ignore_ascii_case("udp")
+                                                        && c.chains.iter().any(|ch| ch == "proxy-udp")
+                                                })
+                                            });
+                                        let auto_leaf = proxies
+                                            .get(auto_name)
+                                            .and_then(|e| e.now.as_deref())
+                                            .unwrap_or("");
+                                        if !has_active_udp
+                                            && !demoted_until.contains_key(auto_leaf)
+                                            && select_proxy_group(&ctrl_c, sel_name, auto_name)
+                                                .await
+                                                .is_ok()
+                                        {
+                                            refresh_clash_resolved_routes(&sh, &ctrl_c).await;
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = has_auto_udp;
                         }
 
                         // Independent health check for Auto AI (`proxy-ai`) when not in BS failover
@@ -1923,7 +2093,97 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
         let _g = shared.lock_state();
         load_state(paths)
     };
+    let (resolved_nodes, _, unsupported_reasons) =
+        resolve_nodes_and_report_from_state(paths, &st)
+            .unwrap_or_else(|_| (Vec::new(), false, Vec::new()));
     let ctrl = check_live_control(paths);
+    let node_by_tag: std::collections::HashMap<&str, &Node> =
+        resolved_nodes.iter().map(|n| (n.tag.as_str(), n)).collect();
+    let describe_node = |tag: &str| -> String {
+        if let Some(n) = node_by_tag.get(tag) {
+            if n.needs_xray_bridge {
+                format!(
+                    "{tag} [{} · Xray-мост: {}]",
+                    n.protocol,
+                    n.bridge_reason.as_deref().unwrap_or("bridge")
+                )
+            } else {
+                format!("{tag} [{} · sing-box]", n.protocol)
+            }
+        } else {
+            tag.to_string()
+        }
+    };
+
+    let mut live_lines = Vec::new();
+    let native_cnt = resolved_nodes.iter().filter(|n| !n.needs_xray_bridge).count();
+    let bridge_cnt = resolved_nodes.iter().filter(|n| n.needs_xray_bridge).count();
+    live_lines.push(format!(
+        "Узлов: {} (sing-box: {native_cnt}, Xray-мост: {bridge_cnt}, не распознано: {})",
+        resolved_nodes.len(),
+        unsupported_reasons.len()
+    ));
+    if !unsupported_reasons.is_empty() {
+        let preview: Vec<&str> = unsupported_reasons.iter().take(4).map(String::as_str).collect();
+        live_lines.push(format!("Пропущено при парсинге: {}", preview.join("; ")));
+    }
+    if let (Some(ref c), Ok(handle)) = (&ctrl, tokio::runtime::Handle::try_current()) {
+        if let Ok(proxies) = handle.block_on(get_proxies_state(c)) {
+            let resolve_p = |g: &str| -> Option<String> {
+                let mut cur = proxies.get(g)?.now.clone()?;
+                for _ in 0..3 {
+                    if let Some(sub) = proxies.get(&cur) {
+                        if let Some(ref inner) = sub.now {
+                            cur = inner.clone();
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                Some(cur)
+            };
+            if let Some(eu) = resolve_p("proxy-eu") {
+                let sel = proxies.get("proxy-eu").and_then(|e| e.now.as_deref()).unwrap_or("—");
+                live_lines.push(format!("proxy-eu ({sel}) -> {}", describe_node(&eu)));
+            }
+            if let Some(aeu) = proxies.get("auto-eu").and_then(|e| e.now.as_deref()) {
+                live_lines.push(format!("auto-eu -> now: {}", describe_node(aeu)));
+            }
+            if let Some(udp) = resolve_p("proxy-udp") {
+                let sel = proxies.get("proxy-udp").and_then(|e| e.now.as_deref()).unwrap_or("—");
+                live_lines.push(format!("proxy-udp ({sel}) -> {}", describe_node(&udp)));
+            }
+            if let Some(audp) = proxies.get("auto-udp").and_then(|e| e.now.as_deref()) {
+                live_lines.push(format!("auto-udp -> now: {}", describe_node(audp)));
+            }
+        }
+        if let Ok(conns) = handle.block_on(get_connections(c)) {
+            let udp_cnt = conns
+                .iter()
+                .filter(|x| x.metadata.network.eq_ignore_ascii_case("udp"))
+                .count();
+            let br_cnt = conns
+                .iter()
+                .filter(|x| {
+                    x.chains.iter().any(|ch| {
+                        node_by_tag
+                            .get(ch.as_str())
+                            .is_some_and(|n| n.needs_xray_bridge)
+                    })
+                })
+                .count();
+            live_lines.push(format!(
+                "Соединения: всего {}, UDP: {udp_cnt}, через Xray-мост: {br_cnt}",
+                conns.len()
+            ));
+        }
+    }
+    let extra_block = if live_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", live_lines.join("\n"))
+    };
+
     let adapter = detect_physical_nic()
         .map(|n| format!("{} ({})", n.alias, n.description))
         .unwrap_or_else(|_| "Не определён".to_string());
@@ -1955,7 +2215,8 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
          Адаптер: {adapter}\n\
          Папка данных: {}\n\
          PID раннера: {}\n\
-         Xray-мост: {}\n\n\
+         Xray-мост: {}\n\
+         {extra_block}\n\
          === runner.log ===\n{}\n\n\
          === sing-box.log ===\n{}\n\n\
          === xray.log ===\n{}\n",

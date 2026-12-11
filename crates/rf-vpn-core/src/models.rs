@@ -159,6 +159,8 @@ pub struct Node {
     pub role: NodeRole,
     pub protocol: String,
     pub needs_xray_bridge: bool,
+    #[serde(default)]
+    pub bridge_reason: Option<String>,
     pub backend: NodeBackend,
 }
 
@@ -182,6 +184,8 @@ pub struct NodePublicView {
     pub override_role: RoleOverride,
     pub protocol: String,
     pub needs_xray_bridge: bool,
+    #[serde(default)]
+    pub bridge_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +312,8 @@ pub struct NodeScanMetrics {
     pub gemini_status: Option<String>,
     pub openai_status: Option<String>,
     pub phase2_mbps: Option<f64>,
+    #[serde(default)]
+    pub measured_via_bridge: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

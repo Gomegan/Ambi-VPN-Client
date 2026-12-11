@@ -358,6 +358,7 @@ impl ScannerManager {
                         gemini_status: None,
                         openai_status: None,
                         phase2_mbps: None,
+                        measured_via_bridge: None,
                     });
                 }
             }
@@ -387,6 +388,10 @@ impl ScannerManager {
                         gemini_status: prev_metrics.as_ref().and_then(|m| m.gemini_status.clone()),
                         openai_status: prev_metrics.as_ref().and_then(|m| m.openai_status.clone()),
                         phase2_mbps: prev_metrics.as_ref().and_then(|m| m.phase2_mbps),
+                        measured_via_bridge: prev_metrics
+                            .as_ref()
+                            .and_then(|m| m.measured_via_bridge)
+                            .filter(|&b| b == n.needs_xray_bridge),
                     },
                 );
             }
@@ -462,6 +467,7 @@ impl ScannerManager {
                         gemini_status: None,
                         openai_status: None,
                         phase2_mbps: None,
+                        measured_via_bridge: Some(node.needs_xray_bridge),
                     },
                 };
                 let mut st = snap.lock().unwrap();
@@ -623,6 +629,23 @@ async fn apply_auto_routes_after_scan(paths: &Paths, apply_eu: bool, apply_ai: b
                             .is_ok()
                     {
                         changed_groups.push("proxy-eu");
+                    }
+                }
+            }
+        }
+        if let Some(proxy_udp) = proxies.get("proxy-udp") {
+            if proxy_udp.now.as_deref() != Some("auto-bypass") {
+                if let Some(target) = std::iter::once(&plan.udp_target)
+                    .chain(plan.auto_udp_tags.iter())
+                    .find(|t| proxy_udp.all.is_empty() || proxy_udp.all.iter().any(|x| x == *t))
+                    .cloned()
+                {
+                    if proxy_udp.now.as_deref() != Some(target.as_str())
+                        && clash_api::select_proxy_group(&ctrl, "proxy-udp", &target)
+                            .await
+                            .is_ok()
+                    {
+                        changed_groups.push("proxy-udp");
                     }
                 }
             }
@@ -877,6 +900,7 @@ async fn run_phase1_node(
         gemini_status: None,
         openai_status: None,
         phase2_mbps: None,
+        measured_via_bridge: Some(node.needs_xray_bridge),
     };
 
     let client = match build_socks_client(&node.tag, password, socks_port, 12) {
@@ -912,6 +936,20 @@ async fn run_phase1_node(
     out.gemini_status = Some(gem_res);
     out.openai_status = Some(oai_res);
     out
+}
+
+pub async fn probe_node_128kb(
+    tag: &str,
+    password: &str,
+    socks_port: u16,
+    timeout_secs: u64,
+) -> (bool, Option<u64>, usize, String) {
+    let client = match build_socks_client(tag, password, socks_port, timeout_secs) {
+        Ok(c) => c,
+        Err(e) => return (false, None, 0, e),
+    };
+    let cancel = AtomicBool::new(false);
+    probe_128kb(&client, &cancel).await
 }
 
 async fn probe_128kb(
@@ -1346,6 +1384,7 @@ mod tests {
             role,
             protocol: "vless".into(),
             needs_xray_bridge: false,
+            bridge_reason: None,
             backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
         };
 
@@ -1387,6 +1426,7 @@ mod tests {
             role,
             protocol: "vless".into(),
             needs_xray_bridge: false,
+            bridge_reason: None,
             backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
         };
         let mk_metric = |tag: &str, ok: bool, ping_ms: u64| NodeScanMetrics {
@@ -1402,6 +1442,7 @@ mod tests {
             gemini_status: None,
             openai_status: None,
             phase2_mbps: None,
+            measured_via_bridge: Some(false),
         };
 
         let nodes = vec![
@@ -1461,6 +1502,7 @@ mod tests {
             role,
             protocol: "vless".into(),
             needs_xray_bridge: false,
+            bridge_reason: None,
             backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
         };
         let mk_metric = |tag: &str, ping_ms: u64| NodeScanMetrics {
@@ -1476,6 +1518,7 @@ mod tests {
             gemini_status: None,
             openai_status: None,
             phase2_mbps: None,
+            measured_via_bridge: Some(false),
         };
 
         let nodes = vec![
@@ -1540,6 +1583,7 @@ mod tests {
             role,
             protocol: "vless".into(),
             needs_xray_bridge: false,
+            bridge_reason: None,
             backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
         };
         let mk_metric = |tag: &str, ping_ms: u64, gemini: Option<&str>| NodeScanMetrics {
@@ -1555,6 +1599,7 @@ mod tests {
             gemini_status: gemini.map(str::to_string),
             openai_status: None,
             phase2_mbps: None,
+            measured_via_bridge: Some(false),
         };
 
         let nodes = vec![

@@ -10,7 +10,21 @@ fn random_pass() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn sanitize_xray_sockopt(sockopt: &mut Value, keep_dialer_proxy: Option<&str>) {
+const UNEXPECTED_SINKHOLE_CIDRS: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+];
+
+fn sanitize_xray_sockopt(
+    sockopt: &mut Value,
+    keep_dialer_proxy: Option<&str>,
+    is_ipv6_host: bool,
+) {
     let Some(map) = sockopt.as_object_mut() else {
         return;
     };
@@ -25,7 +39,8 @@ fn sanitize_xray_sockopt(sockopt: &mut Value, keep_dialer_proxy: Option<&str>) {
         .map(|s| s.trim().is_empty() || s.eq_ignore_ascii_case("AsIs"))
         .unwrap_or(true);
     if needs_domain_strategy {
-        map.insert("domainStrategy".to_string(), json!("UseIPv4v6"));
+        let strategy = if is_ipv6_host { "UseIPv4v6" } else { "UseIPv4" };
+        map.insert("domainStrategy".to_string(), json!(strategy));
     }
 
     match keep_dialer_proxy {
@@ -38,7 +53,11 @@ fn sanitize_xray_sockopt(sockopt: &mut Value, keep_dialer_proxy: Option<&str>) {
     }
 }
 
-fn sanitize_outbound_stream_settings(ob: &mut Value, keep_dialer_proxy: Option<&str>) {
+fn sanitize_outbound_stream_settings(
+    ob: &mut Value,
+    keep_dialer_proxy: Option<&str>,
+    is_ipv6_host: bool,
+) {
     let Some(ob_map) = ob.as_object_mut() else {
         return;
     };
@@ -49,7 +68,7 @@ fn sanitize_outbound_stream_settings(ob: &mut Value, keep_dialer_proxy: Option<&
         let sockopt_val = stream_map
             .entry("sockopt".to_string())
             .or_insert_with(|| json!({}));
-        sanitize_xray_sockopt(sockopt_val, keep_dialer_proxy);
+        sanitize_xray_sockopt(sockopt_val, keep_dialer_proxy, is_ipv6_host);
 
         // Also sanitize nested `downloadSettings.sockopt` for XHTTP / SplitHTTP XMUX profiles.
         for key in ["xhttpSettings", "splithttpSettings"] {
@@ -58,7 +77,7 @@ fn sanitize_outbound_stream_settings(ob: &mut Value, keep_dialer_proxy: Option<&
                 .and_then(|v| v.get_mut("downloadSettings"))
                 .and_then(|v| v.get_mut("sockopt"))
             {
-                sanitize_xray_sockopt(dl_sockopt, keep_dialer_proxy);
+                sanitize_xray_sockopt(dl_sockopt, keep_dialer_proxy, is_ipv6_host);
             }
         }
     }
@@ -105,11 +124,18 @@ pub fn generate_xray_config(
                 .as_object_mut()
                 .and_then(|m| m.remove("_ambi_dialer_proxy_outbound"));
 
+            let is_ipv6_host = node
+                .server
+                .trim()
+                .trim_matches(|c| c == '[' || c == ']')
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok();
+
             let resolved_dialer_tag = if had_dialer_proxy {
                 if let Some(mut helper) = helper_outbound {
                     let helper_tag = format!("dialer-{out_tag}");
                     helper["tag"] = json!(helper_tag);
-                    sanitize_outbound_stream_settings(&mut helper, None);
+                    sanitize_outbound_stream_settings(&mut helper, None, is_ipv6_host);
                     outbounds.push(helper);
                     Some(helper_tag)
                 } else {
@@ -119,7 +145,7 @@ pub fn generate_xray_config(
                 None
             };
 
-            sanitize_outbound_stream_settings(&mut ob, resolved_dialer_tag.as_deref());
+            sanitize_outbound_stream_settings(&mut ob, resolved_dialer_tag.as_deref(), is_ipv6_host);
             outbounds.push(ob);
 
             accounts.push(json!({
@@ -178,12 +204,53 @@ pub fn generate_xray_config(
         })
     };
 
+    let fallback_ip = if direct_dns_ip.trim().is_empty() {
+        "77.88.8.8"
+    } else {
+        direct_dns_ip.trim()
+    };
+    let mut dns_servers = vec![
+        json!({
+            "address": "https+local://1.1.1.1/dns-query",
+            "timeoutMs": 1500,
+            "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
+        }),
+        json!({
+            "address": "https+local://8.8.8.8/dns-query",
+            "timeoutMs": 1500,
+            "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
+        }),
+        json!({
+            "address": "https+local://77.88.8.8/dns-query",
+            "timeoutMs": 1500,
+            "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
+        }),
+        json!({
+            "address": fallback_ip,
+            "port": 53,
+            "timeoutMs": 1500,
+            "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
+        }),
+    ];
+    if fallback_ip != "77.88.8.8" {
+        dns_servers.push(json!({
+            "address": "77.88.8.8",
+            "port": 53,
+            "timeoutMs": 1500,
+            "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
+        }));
+    }
+
     let config = json!({
         "log": log_cfg,
         "dns": {
             "tag": "dns-internal",
             "queryStrategy": "UseIPv4",
-            "servers": [direct_dns_ip]
+            "disableCache": false,
+            "serveStale": true,
+            "serveExpiredTTL": 86400,
+            "enableParallelQuery": false,
+            "servers": dns_servers
         },
         "inbounds": [
             {
@@ -232,6 +299,7 @@ mod tests {
             role: NodeRole::Eu,
             protocol: "vless".into(),
             needs_xray_bridge: true,
+            bridge_reason: Some("test_xray".into()),
             backend: NodeBackend::XrayJson {
                 outbound: json!({
                     "protocol": "vless",
@@ -312,7 +380,7 @@ mod tests {
         assert!(sockopt.get("mark").is_none());
         assert!(sockopt.get("interface").is_none());
         assert!(sockopt.get("tproxy").is_none());
-        assert_eq!(sockopt["domainStrategy"], "UseIPv4v6");
+        assert_eq!(sockopt["domainStrategy"], "UseIPv4");
         assert_eq!(sockopt["dialerProxy"], expected_helper_tag);
     }
 
@@ -335,6 +403,7 @@ mod tests {
             role: NodeRole::Eu,
             protocol: "vless".into(),
             needs_xray_bridge: true,
+            bridge_reason: Some("xhttp_transport".into()),
             backend: NodeBackend::XrayJson {
                 outbound: json!({
                     "protocol": "vless",
@@ -360,7 +429,7 @@ mod tests {
         let sockopt = &primary["streamSettings"]["sockopt"];
         assert!(sockopt.get("dialerProxy").is_none());
         assert!(sockopt.get("mark").is_none());
-        assert_eq!(sockopt["domainStrategy"], "UseIPv4v6");
+        assert_eq!(sockopt["domainStrategy"], "UseIPv4");
     }
 
     #[test]
@@ -382,6 +451,7 @@ mod tests {
             role: NodeRole::Eu,
             protocol: "vless".into(),
             needs_xray_bridge: true,
+            bridge_reason: Some("test_xray".into()),
             backend: NodeBackend::XrayJson {
                 outbound: json!({
                     "protocol": "vless",
@@ -396,6 +466,8 @@ mod tests {
         assert_eq!(outbounds[0]["tag"], "direct");
         assert_eq!(outbounds[0]["protocol"], "freedom");
         assert_eq!(cfg["dns"]["tag"], "dns-internal");
+        assert_eq!(cfg["dns"]["serveStale"], true);
+        assert_eq!(cfg["dns"]["enableParallelQuery"], false);
         let rules = cfg["routing"]["rules"].as_array().expect("rules array");
         assert_eq!(rules[0]["outboundTag"], "direct");
         assert_eq!(rules[0]["inboundTag"], json!(["dns-internal"]));

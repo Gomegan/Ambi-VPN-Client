@@ -21,4 +21,5 @@ pub mod subscriptions;
 pub mod updater;
 #[cfg(windows)]
 pub mod win_net;
+pub mod xray_convert;
 pub mod xray_gen;

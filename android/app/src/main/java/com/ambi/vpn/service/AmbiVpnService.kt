@@ -60,6 +60,10 @@ import java.net.Socket
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * Dedicated `:vpn` process hosting Android `VpnService` + `libsingbox_jni.so`.
@@ -91,11 +95,26 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     @Volatile
     private var lastNonBypassAiTarget: String? = null
     @Volatile
+    private var lastNonBypassUdpTarget: String? = null
+    @Volatile
     private var isScreenInteractive: Boolean = true
     @Volatile
     private var uiForegroundVisible: Boolean = false
     @Volatile
     private var lastFailoverTriggerMs: Long = 0L
+    @Volatile
+    private var last128KbProbeMs: Long = 0L
+    @Volatile
+    private var lastXrayPingMs: Long = -1L
+    @Volatile
+    private var lastXrayPingOk: Boolean? = null
+    @Volatile
+    private var lastXrayDohSummary: String? = null
+    @Volatile
+    private var last128KbSummary: String? = null
+    private val demotedUntilMs = ConcurrentHashMap<String, Long>()
+    private val connProgress = ConcurrentHashMap<String, Pair<Long, Long>>()
+    private val pingSeqGen = AtomicInteger(1)
     @Volatile
     private var lastNotifText: String? = null
     @Volatile
@@ -111,21 +130,38 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     private var xrayConnection: ServiceConnection? = null
     private var xrayMessenger: Messenger? = null
     private var pendingXrayReply: CompletableDeferred<Result<Unit>>? = null
+    private var pendingXrayPong: CompletableDeferred<Pair<Boolean, String?>>? = null
 
     private val replyHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
-            if (msg.what == ServiceIpcContract.MSG_XRAY_RESULT) {
-                val ok = msg.data.getBoolean(ServiceIpcContract.BUNDLE_OK, false)
-                val err = msg.data.getString(ServiceIpcContract.BUNDLE_ERROR)
-                val deferred = pendingXrayReply
-                pendingXrayReply = null
-                if (ok) {
-                    deferred?.complete(Result.success(Unit))
-                } else {
-                    deferred?.complete(Result.failure(IllegalStateException(err ?: "Ошибка Xray-моста")))
+            when (msg.what) {
+                ServiceIpcContract.MSG_XRAY_RESULT -> {
+                    val ok = msg.data.getBoolean(ServiceIpcContract.BUNDLE_OK, false)
+                    val err = msg.data.getString(ServiceIpcContract.BUNDLE_ERROR)
+                    val doh = msg.data.getString(ServiceIpcContract.BUNDLE_DOH_SUMMARY)
+                    if (!doh.isNullOrBlank()) {
+                        lastXrayDohSummary = doh
+                        writeWatchdogDiagSnapshot()
+                    }
+                    val deferred = pendingXrayReply
+                    pendingXrayReply = null
+                    if (ok) {
+                        deferred?.complete(Result.success(Unit))
+                    } else {
+                        deferred?.complete(Result.failure(IllegalStateException(err ?: "Ошибка Xray-моста")))
+                    }
                 }
-            } else {
-                super.handleMessage(msg)
+                ServiceIpcContract.MSG_PONG_XRAY -> {
+                    val alive = msg.data.getBoolean(ServiceIpcContract.BUNDLE_OK, false)
+                    val doh = msg.data.getString(ServiceIpcContract.BUNDLE_DOH_SUMMARY)
+                    if (!doh.isNullOrBlank()) {
+                        lastXrayDohSummary = doh
+                    }
+                    val deferred = pendingXrayPong
+                    pendingXrayPong = null
+                    deferred?.complete(alive to doh)
+                }
+                else -> super.handleMessage(msg)
             }
         }
     }
@@ -396,7 +432,18 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         activeFailoverBypass = false
         lastNonBypassEuTarget = null
         lastNonBypassAiTarget = null
+        lastNonBypassUdpTarget = null
+        last128KbProbeMs = 0L
+        if (!plan.hasXrayBridge) {
+            lastXrayPingOk = null
+            lastXrayPingMs = -1L
+            lastXrayDohSummary = null
+        }
+        last128KbSummary = null
+        demotedUntilMs.clear()
+        connProgress.clear()
         lastNotifText = null
+        writeWatchdogDiagSnapshot()
         val initSummary = if (isScreenInteractive) {
             buildConnectedSummary(plan, downBps = 0L, upBps = 0L, scanOnly = scanOnly)
         } else {
@@ -441,7 +488,16 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         activeFailoverBypass = false
         lastNonBypassEuTarget = null
         lastNonBypassAiTarget = null
+        lastNonBypassUdpTarget = null
+        last128KbProbeMs = 0L
+        lastXrayPingOk = null
+        lastXrayPingMs = -1L
+        lastXrayDohSummary = null
+        last128KbSummary = null
+        demotedUntilMs.clear()
+        connProgress.clear()
         lastNotifText = null
+        runCatching { File(filesDir, "runtime/watchdog-diag.json").delete() }
         lastBroadcastPhase = null
         lastBroadcastScenario = null
         lastBroadcastDownBps = -1L
@@ -737,18 +793,85 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     }
 
     private fun triggerFailoverCheckSoon(plan: PreparedTunnelPlan, delayMs: Long) {
-        if (!plan.autoModeActive && !plan.autoAiModeActive && plan.resolvedEuTarget != "auto-eu") return
+        if (!plan.autoModeActive && !plan.autoAiModeActive && plan.resolvedEuTarget != "auto-eu" && !plan.hasXrayBridge) return
         failoverJob?.cancel()
         failoverJob = serviceScope.launch {
             delay(delayMs)
+            var lastHealthCheckMs = 0L
             while (isActive && activePlan != null && currentPhase == TunnelPhase.CONNECTED) {
                 if (isScreenInteractive) {
-                    lastFailoverTriggerMs = System.currentTimeMillis()
-                    evaluateAutoBypassFailover(plan)
+                    if (plan.hasXrayBridge) {
+                        pingXrayBridge()
+                    }
+                    val now = System.currentTimeMillis()
+                    if (lastHealthCheckMs == 0L || (now - lastHealthCheckMs) >= 120_000L) {
+                        lastHealthCheckMs = now
+                        lastFailoverTriggerMs = now
+                        evaluateAutoBypassFailover(plan)
+                    } else if (plan.autoModeActive && !activeFailoverBypass) {
+                        // Fast reactive check for stalled low-byte streams even between 120s health checks
+                        evaluateReactive128KbWatchdog(plan)
+                    }
                 }
-                delay(150_000L)
+                delay(if (plan.hasXrayBridge) 30_000L else 120_000L)
             }
         }
+    }
+
+    private fun writeWatchdogDiagSnapshot() {
+        runCatching {
+            val runtimeDir = File(filesDir, "runtime").apply { mkdirs() }
+            val dst = File(runtimeDir, "watchdog-diag.json")
+            val tmp = File(runtimeDir, "watchdog-diag.json.tmp")
+            val now = System.currentTimeMillis()
+            val demStr = demotedUntilMs.entries
+                .filter { it.value > now }
+                .joinToString(", ") { (tag, until) ->
+                    val mins = ((until - now) / 60_000L).coerceAtLeast(1L)
+                    "$tag (${mins}m)"
+                }
+            val obj = JSONObject().apply {
+                lastXrayPingOk?.let { put("xrayPingOk", it) }
+                if (lastXrayPingMs >= 0L) put("xrayPingMs", lastXrayPingMs)
+                lastXrayDohSummary?.takeIf { it.isNotBlank() }?.let { put("dohSummary", it) }
+                last128KbSummary?.takeIf { it.isNotBlank() }?.let { put("last128kb", it) }
+                if (demStr.isNotBlank()) put("demoted", demStr)
+            }
+            tmp.writeText(obj.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(dst)) {
+                dst.writeText(obj.toString(), Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
+    private suspend fun pingXrayBridge() {
+        val m = xrayMessenger ?: return
+        val deferred = CompletableDeferred<Pair<Boolean, String?>>()
+        pendingXrayPong = deferred
+        val seq = pingSeqGen.getAndIncrement()
+        val msg = Message.obtain(null, ServiceIpcContract.MSG_PING_XRAY, seq, 0).apply {
+            this.replyTo = replyMessenger
+        }
+        val t0 = System.currentTimeMillis()
+        if (runCatching { m.send(msg) }.isFailure) {
+            pendingXrayPong = null
+            lastXrayPingOk = false
+            lastXrayPingMs = -1L
+            writeWatchdogDiagSnapshot()
+            return
+        }
+        val res = runCatching { withTimeout(2_000L) { deferred.await() } }.getOrNull()
+        if (res != null) {
+            lastXrayPingOk = res.first
+            lastXrayPingMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+            res.second?.takeIf { it.isNotBlank() }?.let { lastXrayDohSummary = it }
+        } else {
+            pendingXrayPong = null
+            lastXrayPingOk = false
+            lastXrayPingMs = -1L
+        }
+        writeWatchdogDiagSnapshot()
     }
 
     private fun jsonArrayContains(arr: JSONArray?, target: String): Boolean {
@@ -759,11 +882,147 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         return false
     }
 
+    private fun resolveLeafProxy(proxies: JSONObject, group: String): String? {
+        var cur = proxies.optJSONObject(group)?.optString("now", "")?.takeIf { it.isNotBlank() } ?: return null
+        for (i in 0 until 4) {
+            val sub = proxies.optJSONObject(cur)?.optString("now", "")?.takeIf { it.isNotBlank() }
+            if (sub != null) {
+                cur = sub
+            } else {
+                break
+            }
+        }
+        return cur
+    }
+
+    private fun hasActiveUdpConnections(clashPort: Int, secret: String, chainTag: String): Boolean {
+        val conns = fetchClashConnections(clashPort, secret) ?: return false
+        for (i in 0 until conns.length()) {
+            val c = conns.optJSONObject(i) ?: continue
+            val net = c.optJSONObject("metadata")?.optString("network", "").orEmpty()
+            if (!net.equals("udp", ignoreCase = true)) continue
+            val chains = c.optJSONArray("chains") ?: continue
+            if (jsonArrayContains(chains, chainTag)) return true
+        }
+        return false
+    }
+
+    private fun evaluateReactive128KbWatchdog(plan: PreparedTunnelPlan) {
+        if (plan.testSocksPort <= 0 || plan.testSocksPassword.isBlank()) return
+        val now = System.currentTimeMillis()
+        val conns = fetchClashConnections(plan.clashPort, plan.clashSecret) ?: return
+        val liveIds = HashSet<String>(conns.length())
+        var earlyStalls = 0
+        for (i in 0 until conns.length()) {
+            val c = conns.optJSONObject(i) ?: continue
+            val id = c.optString("id", "").takeIf { it.isNotBlank() } ?: continue
+            liveIds.add(id)
+            val dl = c.optLong("download", 0L)
+            if (dl in 16_384L until 65_536L) {
+                val startMs = c.optString("start", "")
+                    .takeIf { it.isNotBlank() }
+                    ?.let { runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrNull() }
+                val prev = connProgress[id]
+                if (prev == null || dl > prev.first) {
+                    connProgress[id] = dl to now
+                } else {
+                    val sampleAge = now - prev.second
+                    val openAge = if (startMs != null) now - startMs else sampleAge
+                    if (sampleAge >= 5_000L && openAge >= 5_000L) {
+                        earlyStalls++
+                    }
+                }
+            }
+        }
+        val staleIds = connProgress.keys.filter { it !in liveIds }
+        staleIds.forEach { connProgress.remove(it) }
+
+        if ((now - last128KbProbeMs) < 180_000L) return
+        if (earlyStalls >= 2) {
+            val proxies = fetchClashProxies(plan.clashPort, plan.clashSecret) ?: return
+            run128KbWatchdogCheck(plan, proxies)
+        }
+    }
+
+    private fun run128KbWatchdogCheck(plan: PreparedTunnelPlan, proxies: JSONObject) {
+        if (plan.testSocksPort <= 0 || plan.testSocksPassword.isBlank()) return
+        val now = System.currentTimeMillis()
+        last128KbProbeMs = now
+        val expiredKeys = demotedUntilMs.entries.filter { it.value <= now }.map { it.key }
+        expiredKeys.forEach { demotedUntilMs.remove(it) }
+
+        val targets = listOf("proxy-eu" to "auto-eu", "proxy-udp" to "auto-udp")
+        val statusParts = mutableListOf<String>()
+
+        for ((selectorName, autoGroupName) in targets) {
+            val selObj = proxies.optJSONObject(selectorName) ?: continue
+            val selNow = selObj.optString("now", "")
+            if (selNow == "auto-bypass") continue
+            val activeLeaf = resolveLeafProxy(proxies, selectorName)
+                ?.takeIf { it != "direct" && it != "auto-bypass" }
+                ?: continue
+
+            val (firstOk, _) = probeSocks128Kb(plan.testSocksPort, plan.testSocksPassword, activeLeaf)
+            if (firstOk) {
+                statusParts.add("$selectorName($activeLeaf):OK")
+                if (selNow != autoGroupName && proxies.has(autoGroupName)) {
+                    val activeUdpBusy = selectorName == "proxy-udp" &&
+                        hasActiveUdpConnections(plan.clashPort, plan.clashSecret, "proxy-udp")
+                    val autoLeaf = resolveLeafProxy(proxies, autoGroupName)
+                    val stillDemoted = autoLeaf != null && demotedUntilMs[autoLeaf]?.let { it > now } == true
+                    if (!activeUdpBusy && !stillDemoted) {
+                        putClashSelector(plan.clashPort, plan.clashSecret, selectorName, autoGroupName)
+                    }
+                }
+                continue
+            }
+
+            Thread.sleep(2_000L)
+            if (activePlan == null || currentPhase != TunnelPhase.CONNECTED) return
+            val (secondOk, secondMsg) = probeSocks128Kb(plan.testSocksPort, plan.testSocksPassword, activeLeaf)
+            if (secondOk) {
+                statusParts.add("$selectorName($activeLeaf):OK")
+                continue
+            }
+
+            statusParts.add("$selectorName($activeLeaf):$secondMsg")
+            demotedUntilMs[activeLeaf] = System.currentTimeMillis() + 1_800_000L
+            val autoMembers = proxies.optJSONObject(autoGroupName)?.optJSONArray("all")
+            val selMembers = selObj.optJSONArray("all")
+            var replacement: String? = null
+            if (autoMembers != null) {
+                for (i in 0 until autoMembers.length()) {
+                    val cand = autoMembers.optString(i, "")
+                    if (cand.isBlank() || cand == activeLeaf || demotedUntilMs[cand]?.let { it > System.currentTimeMillis() } == true) {
+                        continue
+                    }
+                    if ((selMembers == null || jsonArrayContains(selMembers, cand)) &&
+                        probeClashGroupDelay(plan.clashPort, plan.clashSecret, cand)
+                    ) {
+                        replacement = cand
+                        break
+                    }
+                }
+            }
+            if (replacement != null) {
+                if (putClashSelector(plan.clashPort, plan.clashSecret, selectorName, replacement)) {
+                    closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, activeLeaf)
+                    statusParts.add("demoted:$activeLeaf->$replacement")
+                }
+            }
+        }
+        if (statusParts.isNotEmpty()) {
+            last128KbSummary = statusParts.joinToString("; ")
+            writeWatchdogDiagSnapshot()
+        }
+    }
+
     private fun evaluateAutoBypassFailover(plan: PreparedTunnelPlan) {
         val proxies = fetchClashProxies(plan.clashPort, plan.clashSecret) ?: return
         val hasAutoBypass = proxies.has("auto-bypass")
         val hasAutoEu = proxies.has("auto-eu")
         val hasAutoAi = proxies.has("auto-ai")
+        val hasAutoUdp = proxies.has("auto-udp")
         val proxyEuObj = proxies.optJSONObject("proxy-eu")
         val proxyEuAll = proxyEuObj?.optJSONArray("all")
         val currentEuNow = proxyEuObj
@@ -774,6 +1033,10 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         val currentAiNow = proxyAiObj
             ?.optString("now", "")
             ?.takeIf { it.isNotBlank() && it != "auto-bypass" && it != "proxy-eu" }
+        val proxyUdpObj = proxies.optJSONObject("proxy-udp")
+        val currentUdpNow = proxyUdpObj
+            ?.optString("now", "")
+            ?.takeIf { it.isNotBlank() && it != "auto-bypass" }
 
         if ((plan.autoModeActive || plan.resolvedEuTarget == "auto-eu") && hasAutoBypass) {
             if (!activeFailoverBypass) {
@@ -787,7 +1050,9 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                         if (primaryProbe != "auto-eu" && hasAutoEu &&
                             probeClashGroupDelay(plan.clashPort, plan.clashSecret, "auto-eu")
                         ) {
-                            putClashSelector(plan.clashPort, plan.clashSecret, "proxy-eu", "auto-eu")
+                            if (putClashSelector(plan.clashPort, plan.clashSecret, "proxy-eu", "auto-eu")) {
+                                closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, primaryProbe)
+                            }
                         } else {
                             // Tier 2 -> Tier 3: regular EU nodes unreachable (BS white-lists) -> auto-bypass
                             if (primaryProbe != "auto-bypass") {
@@ -795,6 +1060,9 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                             }
                             if (currentAiNow != null) {
                                 lastNonBypassAiTarget = currentAiNow
+                            }
+                            if (currentUdpNow != null) {
+                                lastNonBypassUdpTarget = currentUdpNow
                             }
                             val switchedEu = putClashSelector(plan.clashPort, plan.clashSecret, "proxy-eu", "auto-bypass")
                             if (switchedEu) {
@@ -804,6 +1072,11 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                                 if (proxies.has("proxy-voice")) {
                                     putClashSelector(plan.clashPort, plan.clashSecret, "proxy-voice", "auto-bypass")
                                 }
+                                if (proxies.has("proxy-udp")) {
+                                    putClashSelector(plan.clashPort, plan.clashSecret, "proxy-udp", "auto-bypass")
+                                }
+                                closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, "proxy-eu")
+                                closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, "proxy-udp")
                                 activeFailoverBypass = true
                                 broadcastStatus(
                                     phase = TunnelPhase.CONNECTED,
@@ -830,12 +1103,10 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                     (proxyEuAll == null || proxyEuAll.length() == 0 || jsonArrayContains(proxyEuAll, candidate)) &&
                         probeClashGroupDelay(plan.clashPort, plan.clashSecret, candidate)
                 }
-                val restoreTarget = preferredPrimary ?: if (hasAutoEu &&
-                    probeClashGroupDelay(plan.clashPort, plan.clashSecret, "auto-eu")
-                ) {
+                val restoreTarget = if (hasAutoEu && probeClashGroupDelay(plan.clashPort, plan.clashSecret, "auto-eu")) {
                     "auto-eu"
                 } else {
-                    null
+                    preferredPrimary
                 }
 
                 if (restoreTarget != null) {
@@ -855,9 +1126,20 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                         if (proxies.has("proxy-voice")) {
                             putClashSelector(plan.clashPort, plan.clashSecret, "proxy-voice", plan.resolvedVoiceTarget)
                         }
+                        if (proxies.has("proxy-udp")) {
+                            val udpRestore = listOfNotNull(
+                                lastNonBypassUdpTarget?.takeIf { it.isNotBlank() },
+                                plan.resolvedUdpTarget.takeIf { it.isNotBlank() },
+                                if (hasAutoUdp) "auto-udp" else null,
+                                "proxy-eu",
+                            ).firstOrNull() ?: "proxy-eu"
+                            putClashSelector(plan.clashPort, plan.clashSecret, "proxy-udp", udpRestore)
+                        }
+                        closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, "auto-bypass")
                         activeFailoverBypass = false
                         lastNonBypassEuTarget = null
                         lastNonBypassAiTarget = null
+                        lastNonBypassUdpTarget = null
                         broadcastStatus(
                             phase = TunnelPhase.CONNECTED,
                             scenario = plan.activeScenario,
@@ -874,6 +1156,12 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                     }
                 }
             }
+        }
+
+        // Scheduled 15m 128 KB anti-TSPU check on active auto-eu / auto-udp nodes
+        val now = System.currentTimeMillis()
+        if (plan.autoModeActive && !activeFailoverBypass && (last128KbProbeMs == 0L || (now - last128KbProbeMs) >= 900_000L)) {
+            run128KbWatchdogCheck(plan, proxies)
         }
 
         // Independent health check for Auto AI (`proxy-ai`) when not in BS failover
@@ -937,6 +1225,193 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         } finally {
             runCatching { conn?.disconnect() }
         }
+    }
+
+    private fun fetchClashConnections(clashPort: Int, secret: String): JSONArray? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("http://127.0.0.1:$clashPort/connections").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 1_500
+                readTimeout = 2_000
+                setRequestProperty("Authorization", "Bearer $secret")
+            }
+            if (conn.responseCode !in 200..299) return null
+            val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            JSONObject(raw).optJSONArray("connections")
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    private fun closeConnectionsByChainTag(clashPort: Int, secret: String, chainTag: String): Int {
+        val conns = fetchClashConnections(clashPort, secret) ?: return 0
+        var closed = 0
+        for (i in 0 until conns.length()) {
+            val c = conns.optJSONObject(i) ?: continue
+            val chains = c.optJSONArray("chains") ?: continue
+            if (!jsonArrayContains(chains, chainTag)) continue
+            val id = c.optString("id", "").takeIf { it.isNotBlank() } ?: continue
+            var delConn: HttpURLConnection? = null
+            try {
+                val encodedId = URLEncoder.encode(id, "UTF-8")
+                delConn = (URL("http://127.0.0.1:$clashPort/connections/$encodedId").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "DELETE"
+                    connectTimeout = 1_200
+                    readTimeout = 1_500
+                    setRequestProperty("Authorization", "Bearer $secret")
+                }
+                if (delConn.responseCode in 200..299) closed++
+            } catch (_: Throwable) {
+            } finally {
+                runCatching { delConn?.disconnect() }
+            }
+        }
+        return closed
+    }
+
+    private fun readExactBytes(inp: java.io.InputStream, buf: ByteArray, len: Int): Boolean {
+        var off = 0
+        while (off < len) {
+            val n = inp.read(buf, off, len - off)
+            if (n <= 0) return false
+            off += n
+        }
+        return true
+    }
+
+    private fun probeSocks128Kb(socksPort: Int, password: String, tag: String): Pair<Boolean, String> {
+        val targets = listOf(
+            Triple("speed.cloudflare.com", "/__down?bytes=131072", false),
+            Triple("proof.ovh.net", "/files/1Mb.dat", true),
+        )
+        var lastErr = "таймаут"
+        for ((host, path, useRange) in targets) {
+            var rawSock: Socket? = null
+            var sslSock: SSLSocket? = null
+            try {
+                rawSock = Socket().apply {
+                    connect(InetSocketAddress("127.0.0.1", socksPort), 4_000)
+                    soTimeout = 8_000
+                }
+                val out = rawSock.getOutputStream()
+                val inp = rawSock.getInputStream()
+                // SOCKS5 auth greeting: version=5, 1 method = username/password (0x02)
+                out.write(byteArrayOf(0x05, 0x01, 0x02))
+                out.flush()
+                val greet = ByteArray(2)
+                if (!readExactBytes(inp, greet, 2) || greet[0] != 0x05.toByte() || greet[1] != 0x02.toByte()) {
+                    lastErr = "socks_auth_reject"
+                    continue
+                }
+                val uBytes = tag.toByteArray(Charsets.UTF_8)
+                val pBytes = password.toByteArray(Charsets.UTF_8)
+                val auth = ByteArray(3 + uBytes.size + pBytes.size)
+                auth[0] = 0x01
+                auth[1] = uBytes.size.toByte()
+                System.arraycopy(uBytes, 0, auth, 2, uBytes.size)
+                auth[2 + uBytes.size] = pBytes.size.toByte()
+                System.arraycopy(pBytes, 0, auth, 3 + uBytes.size, pBytes.size)
+                out.write(auth)
+                out.flush()
+                val authResp = ByteArray(2)
+                if (!readExactBytes(inp, authResp, 2) || authResp[1] != 0x00.toByte()) {
+                    lastErr = "socks_bad_creds"
+                    continue
+                }
+                val hBytes = host.toByteArray(Charsets.US_ASCII)
+                val connReq = ByteArray(7 + hBytes.size)
+                connReq[0] = 0x05
+                connReq[1] = 0x01 // CONNECT
+                connReq[2] = 0x00
+                connReq[3] = 0x03 // DOMAINNAME
+                connReq[4] = hBytes.size.toByte()
+                System.arraycopy(hBytes, 0, connReq, 5, hBytes.size)
+                connReq[5 + hBytes.size] = 0x01 // port 443 >> 8
+                connReq[6 + hBytes.size] = 0xBB.toByte() // 443 & 0xff
+                out.write(connReq)
+                out.flush()
+                val hdr4 = ByteArray(4)
+                if (!readExactBytes(inp, hdr4, 4) || hdr4[1] != 0x00.toByte()) {
+                    lastErr = "socks_connect_fail"
+                    continue
+                }
+                val skipLen = when (hdr4[3].toInt() and 0xff) {
+                    1 -> 6
+                    4 -> 18
+                    3 -> {
+                        val dl = ByteArray(1)
+                        if (!readExactBytes(inp, dl, 1)) -1 else (dl[0].toInt() and 0xff) + 2
+                    }
+                    else -> -1
+                }
+                if (skipLen < 0 || !readExactBytes(inp, ByteArray(skipLen), skipLen)) {
+                    lastErr = "socks_bnd_eof"
+                    continue
+                }
+
+                val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                sslSock = (factory.createSocket(rawSock, host, 443, true) as SSLSocket).apply {
+                    soTimeout = 8_000
+                    startHandshake()
+                }
+                if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(host, sslSock.session)) {
+                    lastErr = "tls_verify_fail"
+                    continue
+                }
+                val reqBuilder = StringBuilder()
+                    .append("GET ").append(path).append(" HTTP/1.1\r\n")
+                    .append("Host: ").append(host).append("\r\n")
+                    .append("User-Agent: Mozilla/5.0\r\n")
+                if (useRange) {
+                    reqBuilder.append("Range: bytes=0-131071\r\n")
+                }
+                reqBuilder.append("Connection: close\r\n\r\n")
+                sslSock.outputStream.write(reqBuilder.toString().toByteArray(Charsets.US_ASCII))
+                sslSock.outputStream.flush()
+
+                val sIn = sslSock.inputStream
+                val buf = ByteArray(8192)
+                var headerDone = false
+                val hdrAcc = java.io.ByteArrayOutputStream()
+                var bodyBytes = 0
+                while (bodyBytes < 131_072) {
+                    val n = sIn.read(buf)
+                    if (n <= 0) break
+                    if (!headerDone) {
+                        hdrAcc.write(buf, 0, n)
+                        val arr = hdrAcc.toByteArray()
+                        val str = String(arr, Charsets.ISO_8859_1)
+                        val sepIdx = str.indexOf("\r\n\r\n")
+                        if (sepIdx >= 0) {
+                            val statusLine = str.substringBefore("\r\n")
+                            if (!statusLine.contains(" 200") && !statusLine.contains(" 206")) {
+                                lastErr = "http_${statusLine.take(24)}"
+                                break
+                            }
+                            headerDone = true
+                            bodyBytes += (arr.size - (sepIdx + 4))
+                        } else if (arr.size > 16384) {
+                            lastErr = "bad_http_headers"
+                            break
+                        }
+                    } else {
+                        bodyBytes += n
+                    }
+                }
+                if (bodyBytes >= 131_072) {
+                    return true to "OK"
+                }
+                lastErr = "обрыв_${bodyBytes / 1024}KB"
+            } catch (t: Throwable) {
+                lastErr = t.javaClass.simpleName
+            } finally {
+                runCatching { sslSock?.close() }
+                runCatching { rawSock?.close() }
+            }
+        }
+        return false to lastErr
     }
 
     private fun putClashSelector(clashPort: Int, secret: String, selector: String, target: String): Boolean {

@@ -44,7 +44,22 @@ class XrayBridgeService : Service() {
 
                     serviceScope.launch {
                         val err = startXrayCore(configPath, logPath, fallbackDns, bridgePort)
-                        sendReply(replyTo, ok = (err == null), error = err)
+                        val doh = runCatching { NativeXray.nativeGetDohSummary() }.getOrDefault("")
+                        sendReply(
+                            replyTo,
+                            ok = (err == null),
+                            error = err,
+                            dohSummary = doh,
+                        )
+                    }
+                }
+
+                ServiceIpcContract.MSG_PING_XRAY -> {
+                    val seq = msg.arg1
+                    serviceScope.launch {
+                        val alive = runCatching { NativeXray.nativeIsRunning() }.getOrDefault(false)
+                        val doh = runCatching { NativeXray.nativeGetDohSummary() }.getOrDefault("")
+                        sendPong(replyTo, alive = alive, seq = seq, dohSummary = doh)
                     }
                 }
 
@@ -139,13 +154,39 @@ class XrayBridgeService : Service() {
         return false
     }
 
-    private fun sendReply(replyTo: Messenger?, ok: Boolean, error: String?) {
+    private fun sendReply(
+        replyTo: Messenger?,
+        ok: Boolean,
+        error: String?,
+        dohSummary: String = "",
+    ) {
         if (replyTo == null) return
         val msg = Message.obtain(null, ServiceIpcContract.MSG_XRAY_RESULT).apply {
             data = Bundle().apply {
                 putBoolean(ServiceIpcContract.BUNDLE_OK, ok)
                 if (!error.isNullOrBlank()) {
                     putString(ServiceIpcContract.BUNDLE_ERROR, error)
+                }
+                if (dohSummary.isNotBlank()) {
+                    putString(ServiceIpcContract.BUNDLE_DOH_SUMMARY, dohSummary)
+                }
+            }
+        }
+        runCatching { replyTo.send(msg) }
+    }
+
+    private fun sendPong(
+        replyTo: Messenger?,
+        alive: Boolean,
+        seq: Int,
+        dohSummary: String,
+    ) {
+        if (replyTo == null) return
+        val msg = Message.obtain(null, ServiceIpcContract.MSG_PONG_XRAY, seq, 0).apply {
+            data = Bundle().apply {
+                putBoolean(ServiceIpcContract.BUNDLE_OK, alive)
+                if (dohSummary.isNotBlank()) {
+                    putString(ServiceIpcContract.BUNDLE_DOH_SUMMARY, dohSummary)
                 }
             }
         }

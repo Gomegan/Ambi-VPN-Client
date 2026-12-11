@@ -10,28 +10,44 @@ use std::time::Duration;
 
 #[derive(Debug, Deserialize)]
 struct ConnectionsResponse {
-    connections: Option<Vec<ClashConnection>>,
+    connections: Option<Vec<ClashConnectionInfo>>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ClashConnection {
-    id: String,
-    metadata: ClashMetadata,
-    #[serde(default)]
-    chains: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ClashMetadata {
-    host: Option<String>,
-    destination_ip: Option<String>,
+pub struct ClashConnectionInfo {
+    pub id: String,
+    #[serde(default)]
+    pub upload: u64,
+    #[serde(default)]
+    pub download: u64,
+    #[serde(default)]
+    pub start: Option<String>,
+    pub metadata: ClashMetadataInfo,
+    #[serde(default)]
+    pub chains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClashMetadataInfo {
+    #[serde(default)]
+    pub network: String,
+    pub host: Option<String>,
+    pub destination_ip: Option<String>,
+    pub destination_port: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ProxiesResponse {
     #[serde(default)]
     proxies: HashMap<String, ClashProxyEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ClashDelayHistoryEntry {
+    #[serde(default)]
+    pub delay: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -41,6 +57,8 @@ pub struct ClashProxyEntry {
     pub now: Option<String>,
     #[serde(default)]
     pub all: Vec<String>,
+    #[serde(default)]
+    pub history: Vec<ClashDelayHistoryEntry>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Default)]
@@ -65,14 +83,8 @@ fn encode_uri_segment(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-/// Queries active connections in sing-box Clash API and closes (`DELETE /connections/{id}`)
-/// any socket matching `domain` so browsers/apps pick up updated `user-*.json` rules immediately.
-pub async fn close_connections_for_domain(ctrl: &ControlInfo, domain: &str) -> Result<usize, String> {
-    let clean_dom = domain.trim().trim_start_matches('.').to_lowercase();
-    if clean_dom.is_empty() {
-        return Ok(0);
-    }
-
+/// Fetches active connections from sing-box Clash API (`GET /connections`).
+pub async fn get_connections(ctrl: &ControlInfo) -> Result<Vec<ClashConnectionInfo>, String> {
     let client = build_clash_client(Some(3))?;
     let base = format!("http://127.0.0.1:{}", ctrl.clash_port);
     let resp = client
@@ -90,10 +102,44 @@ pub async fn close_connections_for_domain(ctrl: &ControlInfo, domain: &str) -> R
         .json()
         .await
         .map_err(|e| format!("Ошибка разбора /connections: {e}"))?;
+    Ok(body.connections.unwrap_or_default())
+}
 
+/// Closes the given connection IDs via `DELETE /connections/{id}` and returns closed count.
+pub async fn close_connections_by_ids(ctrl: &ControlInfo, ids: &[String]) -> Result<usize, String> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let client = build_clash_client(Some(3))?;
+    let base = format!("http://127.0.0.1:{}", ctrl.clash_port);
     let mut closed = 0usize;
-    if let Some(conns) = body.connections {
-        for c in conns {
+    for id in ids {
+        if let Ok(r) = client
+            .delete(format!("{base}/connections/{}", encode_uri_segment(id)))
+            .bearer_auth(&ctrl.clash_secret)
+            .send()
+            .await
+        {
+            if r.status().is_success() {
+                closed += 1;
+            }
+        }
+    }
+    Ok(closed)
+}
+
+/// Queries active connections in sing-box Clash API and closes (`DELETE /connections/{id}`)
+/// any socket matching `domain` so browsers/apps pick up updated `user-*.json` rules immediately.
+pub async fn close_connections_for_domain(ctrl: &ControlInfo, domain: &str) -> Result<usize, String> {
+    let clean_dom = domain.trim().trim_start_matches('.').to_lowercase();
+    if clean_dom.is_empty() {
+        return Ok(0);
+    }
+
+    let conns = get_connections(ctrl).await?;
+    let ids: Vec<String> = conns
+        .into_iter()
+        .filter(|c| {
             let host_match = c
                 .metadata
                 .host
@@ -109,28 +155,16 @@ pub async fn close_connections_for_domain(ctrl: &ControlInfo, domain: &str) -> R
                 .as_deref()
                 .map(|ip| ip.eq_ignore_ascii_case(&clean_dom))
                 .unwrap_or(false);
-
-            if host_match || ip_match {
-                let del_res = client
-                    .delete(format!("{base}/connections/{}", c.id))
-                    .bearer_auth(&ctrl.clash_secret)
-                    .send()
-                    .await;
-                if let Ok(r) = del_res {
-                    if r.status().is_success() {
-                        closed += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(closed)
+            host_match || ip_match
+        })
+        .map(|c| c.id)
+        .collect();
+    close_connections_by_ids(ctrl, &ids).await
 }
 
-/// Selectively closes active sing-box connections whose `chains` include any selector
-/// in `target_chains` (for example `proxy-eu`, `proxy-ai`, `proxy-voice`) so long-lived
-/// TCP/QUIC sockets immediately move onto the newly chosen node without dropping `direct` sockets.
+/// Selectively closes active sing-box connections whose `chains` include any tag
+/// in `target_chains` (for example `proxy-eu`, `proxy-ai`, `proxy-udp`, or a demoted node tag)
+/// so long-lived TCP/UDP sockets immediately move onto the newly chosen node.
 pub async fn close_connections_by_chains(
     ctrl: &ControlInfo,
     target_chains: &[&str],
@@ -138,47 +172,13 @@ pub async fn close_connections_by_chains(
     if target_chains.is_empty() {
         return Ok(0);
     }
-    let client = build_clash_client(Some(3))?;
-    let base = format!("http://127.0.0.1:{}", ctrl.clash_port);
-    let resp = client
-        .get(format!("{base}/connections"))
-        .bearer_auth(&ctrl.clash_secret)
-        .send()
-        .await
-        .map_err(|e| format!("Clash API GET /connections failed: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("Clash API вернул статус {}", resp.status()));
-    }
-
-    let body: ConnectionsResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка разбора /connections: {e}"))?;
-
-    let mut closed = 0usize;
-    if let Some(conns) = body.connections {
-        for c in conns {
-            let matches_chain = c
-                .chains
-                .iter()
-                .any(|ch| target_chains.iter().any(|t| ch == t));
-            if matches_chain {
-                let del_res = client
-                    .delete(format!("{base}/connections/{}", c.id))
-                    .bearer_auth(&ctrl.clash_secret)
-                    .send()
-                    .await;
-                if let Ok(r) = del_res {
-                    if r.status().is_success() {
-                        closed += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(closed)
+    let conns = get_connections(ctrl).await?;
+    let ids: Vec<String> = conns
+        .into_iter()
+        .filter(|c| c.chains.iter().any(|ch| target_chains.iter().any(|t| ch == t)))
+        .map(|c| c.id)
+        .collect();
+    close_connections_by_ids(ctrl, &ids).await
 }
 
 pub async fn get_proxies_state(
@@ -230,18 +230,21 @@ pub async fn select_proxy_group(
     Ok(())
 }
 
-/// Switches `proxy-eu`, `proxy-ai`, and `proxy-voice` in-place via Clash API without
+/// Switches `proxy-eu`, `proxy-ai`, `proxy-voice`, and `proxy-udp` in-place via Clash API without
 /// restarting TUN, closing stale sockets only on selectors whose active target changed.
 pub async fn apply_selector_plan_via_clash(
     ctrl: &ControlInfo,
     plan: &SelectorPlan,
 ) -> Result<usize, String> {
     let proxies = get_proxies_state(ctrl).await?;
-    let desired = [
+    let mut desired = vec![
         ("proxy-eu", plan.eu_target.as_str()),
         ("proxy-ai", plan.ai_target.as_str()),
         ("proxy-voice", plan.voice_target.as_str()),
     ];
+    if proxies.contains_key("proxy-udp") {
+        desired.push(("proxy-udp", plan.udp_target.as_str()));
+    }
 
     for &(group, target) in &desired {
         let entry = proxies.get(group).ok_or_else(|| {
