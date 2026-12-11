@@ -205,6 +205,12 @@ pub struct ControlInfo {
     pub mixed_port: u16,
     pub test_socks_port: u16,
     pub test_socks_password: String,
+    #[serde(default)]
+    pub telemetry_socks_port: u16,
+    #[serde(default)]
+    pub telemetry_socks_user: String,
+    #[serde(default)]
+    pub telemetry_socks_password: String,
     pub clash_port: u16,
     pub clash_secret: String,
     pub mode: AppMode,

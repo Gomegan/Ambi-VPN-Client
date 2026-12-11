@@ -15,7 +15,7 @@ use rf_vpn_core::backup::{
 use rf_vpn_core::clash_api::{
     apply_selector_plan_via_clash, close_connections_by_chains, close_connections_for_domain,
     format_group_delays_line, get_connections, get_proxies_state, is_proxied_udp_connection,
-    probe_proxy_delay_ms, probe_proxy_group_delay, resolve_clash_chain, select_proxy_group,
+    is_telemetry_connection, probe_proxy_group_delay, resolve_clash_chain, select_proxy_group,
 };
 use rf_vpn_core::conflicts::{detect_tun_conflicts, resolve_conflicts_system, ConflictReport};
 use rf_vpn_core::geo_update::{read_geo_rules_updated_at, update_rf_geo_databases};
@@ -615,26 +615,79 @@ pub async fn disconnect_vpn(shared: Arc<SharedApp>) -> Result<(), String> {
     res
 }
 
-fn format_utc_hms_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        % 86_400;
-    format!(
-        "{:02}:{:02}:{:02}Z",
-        secs / 3600,
-        (secs % 3600) / 60,
-        secs % 60
-    )
+fn format_local_hms_now() -> String {
+    #[cfg(windows)]
+    {
+        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            % 86_400;
+        format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    }
 }
 
 fn push_udp_timeline(shared: &SharedApp, event: String) {
-    let line = format!("[{}] {event}", format_utc_hms_now());
+    let line = format!("[{}] {event}", format_local_hms_now());
     let mut guard = lock_or_recover(&shared.udp_timeline);
     guard.push_back(line);
-    while guard.len() > 60 {
+    while guard.len() > 300 {
         guard.pop_front();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TelemetryProbeOutcome {
+    WarmupDone,
+    Measured(u64),
+    Timeout,
+}
+
+fn build_socks_telemetry_client(port: u16, user: &str, password: &str) -> Option<reqwest::Client> {
+    if port == 0 || user.is_empty() || password.is_empty() {
+        return None;
+    }
+    let u_enc: String = url::form_urlencoded::byte_serialize(user.as_bytes()).collect();
+    let p_enc: String = url::form_urlencoded::byte_serialize(password.as_bytes()).collect();
+    let proxy_url = format!("socks5h://{u_enc}:{p_enc}@127.0.0.1:{port}");
+    let proxy = reqwest::Proxy::all(&proxy_url).ok()?;
+    reqwest::Client::builder()
+        .proxy(proxy)
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_millis(3500))
+        .timeout(Duration::from_millis(3500))
+        .build()
+        .ok()
+}
+
+async fn probe_telemetry_http_once(
+    client: &reqwest::Client,
+    url: &str,
+    is_warmup: bool,
+) -> TelemetryProbeOutcome {
+    let started = Instant::now();
+    let Ok(resp) = client
+        .get(url)
+        .header(reqwest::header::CONNECTION, "keep-alive")
+        .send()
+        .await
+    else {
+        return TelemetryProbeOutcome::Timeout;
+    };
+    let status = resp.status();
+    if resp.bytes().await.is_err() || !(status.is_success() || status.is_redirection()) {
+        return TelemetryProbeOutcome::Timeout;
+    }
+    if is_warmup {
+        TelemetryProbeOutcome::WarmupDone
+    } else {
+        TelemetryProbeOutcome::Measured(started.elapsed().as_millis().max(1) as u64)
     }
 }
 
@@ -673,6 +726,8 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
         let mut last_leaf: Option<String> = None;
         let mut last_bytes: Option<(u64, u64)> = None;
         let mut udp_active = false;
+        let mut telemetry_client: Option<reqwest::Client> = None;
+        let mut needs_warmup = true;
 
         tokio::time::sleep(Duration::from_secs(3)).await;
         while !cancel.load(Ordering::Relaxed) && !sh.exit_requested.load(Ordering::Relaxed) {
@@ -686,8 +741,8 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                 last_nic = cur_nic;
             }
 
+            let mut proxied_udp_count = 0usize;
             if let Ok(conns) = get_connections(&ctrl_c).await {
-                let mut proxied_udp_count = 0usize;
                 let mut rx_bytes = 0u64;
                 let mut tx_bytes = 0u64;
                 for c in &conns {
@@ -720,6 +775,8 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                     last_bytes = Some((rx_bytes, tx_bytes));
                     if let Some(ref prev_l) = last_leaf {
                         if prev_l != &leaf {
+                            telemetry_client = None;
+                            needs_warmup = true;
                             push_udp_timeline(
                                 &sh,
                                 format!(
@@ -730,31 +787,67 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                         }
                     }
                     last_leaf = Some(leaf.clone());
-                    let rtt_str = match probe_proxy_delay_ms(&ctrl_c, &leaf, 3500).await {
-                        Some(ms) => format!("{ms}ms"),
-                        None => "timeout".to_string(),
+                    if telemetry_client.is_none() {
+                        telemetry_client = build_socks_telemetry_client(
+                            ctrl_c.telemetry_socks_port,
+                            &ctrl_c.telemetry_socks_user,
+                            &ctrl_c.telemetry_socks_password,
+                        );
+                        needs_warmup = true;
+                    }
+                    let outcome = match telemetry_client.as_ref() {
+                        Some(cli) => {
+                            probe_telemetry_http_once(
+                                cli,
+                                "https://cp.cloudflare.com/generate_204",
+                                needs_warmup,
+                            )
+                            .await
+                        }
+                        None => TelemetryProbeOutcome::Timeout,
                     };
                     let via = if !udp_now.is_empty() && udp_now != leaf {
                         format!(" [{udp_now}]")
                     } else {
                         String::new()
                     };
-                    push_udp_timeline(
-                        &sh,
-                        format!(
-                            "UDP({proxied_udp_count}x) -> {leaf}{via}: {rtt_str} (+rx={drx_kb}KB, +tx={dtx_kb}KB)"
-                        ),
-                    );
+                    match outcome {
+                        TelemetryProbeOutcome::WarmupDone => {
+                            needs_warmup = false;
+                        }
+                        TelemetryProbeOutcome::Measured(ms) => {
+                            needs_warmup = false;
+                            push_udp_timeline(
+                                &sh,
+                                format!(
+                                    "UDP({proxied_udp_count}x) -> {leaf}{via}: {ms}ms (+rx={drx_kb}KB, +tx={dtx_kb}KB)"
+                                ),
+                            );
+                        }
+                        TelemetryProbeOutcome::Timeout => {
+                            telemetry_client = None;
+                            needs_warmup = true;
+                            push_udp_timeline(
+                                &sh,
+                                format!(
+                                    "UDP({proxied_udp_count}x) -> {leaf}{via}: timeout (+rx={drx_kb}KB, +tx={dtx_kb}KB)"
+                                ),
+                            );
+                        }
+                    }
                     udp_active = true;
                 } else if udp_active {
                     push_udp_timeline(&sh, "UDP завершён".to_string());
                     udp_active = false;
+                    telemetry_client = None;
+                    needs_warmup = true;
                     last_bytes = None;
                     last_leaf = None;
                 }
             }
 
-            for _ in 0..12 {
+            let step_secs = if proxied_udp_count > 0 { 5 } else { 12 };
+            for _ in 0..step_secs {
                 if cancel.load(Ordering::Relaxed) || sh.exit_requested.load(Ordering::Relaxed) {
                     break;
                 }
@@ -975,6 +1068,9 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                 if let Some(ref conns) = conns_opt {
                                     let mut early_stalls = 0usize;
                                     for c in conns {
+                                        if is_telemetry_connection(c) {
+                                            continue;
+                                        }
                                         if (16_384..65_536).contains(&c.download) {
                                             let entry = conn_progress
                                                 .entry(c.id.clone())
@@ -1067,7 +1163,8 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                         let has_active_udp = sel_name == "proxy-udp"
                                             && conns_opt.as_ref().is_some_and(|conns| {
                                                 conns.iter().any(|c| {
-                                                    c.metadata.network.eq_ignore_ascii_case("udp")
+                                                    !is_telemetry_connection(c)
+                                                        && c.metadata.network.eq_ignore_ascii_case("udp")
                                                         && c.chains.iter().any(|ch| ch == "proxy-udp")
                                                 })
                                             });
@@ -2279,15 +2376,19 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
             }
         }
         if let Ok(conns) = handle.block_on(get_connections(c)) {
-            let udp_cnt = conns
+            let visible: Vec<_> = conns
+                .iter()
+                .filter(|x| !is_telemetry_connection(x))
+                .collect();
+            let udp_cnt = visible
                 .iter()
                 .filter(|x| x.metadata.network.eq_ignore_ascii_case("udp"))
                 .count();
-            let proxied_udp = conns
+            let proxied_udp = visible
                 .iter()
                 .filter(|x| is_proxied_udp_connection(x))
                 .count();
-            let br_cnt = conns
+            let br_cnt = visible
                 .iter()
                 .filter(|x| {
                     x.chains.iter().any(|ch| {
@@ -2299,7 +2400,7 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
                 .count();
             live_lines.push(format!(
                 "Соединения: всего {}, UDP: {udp_cnt} (прокси: {proxied_udp}), через Xray-мост: {br_cnt}",
-                conns.len()
+                visible.len()
             ));
         }
     }
@@ -2458,5 +2559,114 @@ mod tests {
         assert_eq!(validate_device_hwid(" PC-WIN11-01 ").unwrap(), "PC-WIN11-01");
         assert!(validate_device_hwid("abc").is_err());
         assert!(validate_device_hwid("bad hwid").is_err());
+    }
+
+    #[test]
+    fn telemetry_watchers_do_not_call_clash_delay_endpoints() {
+        let controller_src = include_str!("controller.rs");
+        let start = controller_src
+            .find("pub fn start_udp_telemetry_watcher")
+            .expect("start_udp_telemetry_watcher present");
+        let end = controller_src[start..]
+            .find("pub fn start_auto_failover_watcher")
+            .expect("watcher boundary present");
+        let desktop_tel = &controller_src[start..start + end];
+        assert!(
+            !desktop_tel.contains("probe_proxy") && !desktop_tel.contains("/delay"),
+            "desktop telemetry must not invoke Clash /delay endpoints"
+        );
+
+        let android_src = include_str!(
+            "../../../android/app/src/main/java/com/ambi/vpn/service/AmbiVpnService.kt"
+        );
+        let a_start = android_src
+            .find("private fun startUdpTelemetrySampler")
+            .expect("startUdpTelemetrySampler present");
+        let a_end = android_src[a_start..]
+            .find("private fun writeWatchdogDiagSnapshot")
+            .expect("sampler boundary present");
+        let android_tel = &android_src[a_start..a_start + a_end];
+        assert!(
+            !android_tel.contains("probeClashGroupDelay")
+                && !android_tel.contains("measureClashProxyDelayMs")
+                && !android_tel.contains("/delay"),
+            "Android telemetry must not invoke Clash /delay endpoints"
+        );
+        assert!(android_src.contains("SocksKeepAliveProber"));
+    }
+
+    #[tokio::test]
+    async fn telemetry_http_probe_reuses_keepalive_skips_warmup_and_handles_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let reqs_srv = Arc::clone(&reqs);
+
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_srv.fetch_add(1, AOrd::SeqCst);
+                let reqs_conn = Arc::clone(&reqs_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let cur = reqs_conn.fetch_add(1, AOrd::SeqCst) + 1;
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        assert!(
+                            req_str.starts_with("GET /generate_204 "),
+                            "unexpected probe path: {req_str}"
+                        );
+                        if cur == 3 {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            break;
+                        }
+                        let resp = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+                        if sock.write_all(resp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(1)
+            .timeout(Duration::from_millis(120))
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/generate_204");
+
+        // Request 1: warmup -> skipped from timeline
+        assert_eq!(
+            probe_telemetry_http_once(&client, &url, true).await,
+            TelemetryProbeOutcome::WarmupDone
+        );
+        // Request 2: reuses the exact same keep-alive TCP connection -> measured
+        assert!(matches!(
+            probe_telemetry_http_once(&client, &url, false).await,
+            TelemetryProbeOutcome::Measured(_)
+        ));
+        assert_eq!(
+            accepts.load(AOrd::SeqCst),
+            1,
+            "keep-alive must reuse the same TCP connection across warmup + probe"
+        );
+        // Request 3: server hangs > client timeout -> Timeout
+        assert_eq!(
+            probe_telemetry_http_once(&client, &url, false).await,
+            TelemetryProbeOutcome::Timeout
+        );
+        srv_task.abort();
     }
 }

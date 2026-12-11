@@ -26,6 +26,8 @@ pub struct ClashConnectionInfo {
     pub metadata: ClashMetadataInfo,
     #[serde(default)]
     pub chains: Vec<String>,
+    #[serde(default)]
+    pub rule: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -33,6 +35,8 @@ pub struct ClashConnectionInfo {
 pub struct ClashMetadataInfo {
     #[serde(default)]
     pub network: String,
+    #[serde(default, rename = "type")]
+    pub conn_type: Option<String>,
     pub host: Option<String>,
     pub destination_ip: Option<String>,
     pub destination_port: Option<String>,
@@ -316,9 +320,26 @@ pub fn format_group_delays_line(
     Some(format!("{group} delays: {}{suffix}", formatted.join(", ")))
 }
 
-/// Returns true when the Clash connection is a proxied UDP session (excluding `direct`, `reject`, `dns-out`).
+pub const TELEMETRY_INBOUND_TAG: &str = "socks-telemetry";
+
+/// Returns true when a Clash connection originated from the internal `socks-telemetry` probe inbound.
+pub fn is_telemetry_connection(conn: &ClashConnectionInfo) -> bool {
+    let type_match = conn.metadata.conn_type.as_deref().is_some_and(|t| {
+        t.eq_ignore_ascii_case(TELEMETRY_INBOUND_TAG)
+            || t.to_ascii_lowercase()
+                .ends_with(&format!("/{TELEMETRY_INBOUND_TAG}"))
+    });
+    let rule_match = conn
+        .rule
+        .as_deref()
+        .is_some_and(|r| r.contains(&format!("inbound={TELEMETRY_INBOUND_TAG}")));
+    type_match || rule_match
+}
+
+/// Returns true when the Clash connection is a proxied UDP session (excluding telemetry, `direct`, `reject`, `dns-out`).
 pub fn is_proxied_udp_connection(conn: &ClashConnectionInfo) -> bool {
-    conn.metadata.network.eq_ignore_ascii_case("udp")
+    !is_telemetry_connection(conn)
+        && conn.metadata.network.eq_ignore_ascii_case("udp")
         && !conn.chains.is_empty()
         && conn
             .chains
@@ -377,43 +398,34 @@ struct DelayProbeResponse {
     delay: u64,
 }
 
-/// Probes a Clash proxy group or outbound via `GET /proxies/{group}/delay` and returns the
-/// positive latency in milliseconds within `timeout_ms`, or `None` on timeout/failure.
-pub async fn probe_proxy_delay_ms(
-    ctrl: &ControlInfo,
-    group: &str,
-    timeout_ms: u64,
-) -> Option<u64> {
+/// Probes a Clash proxy group or outbound via `GET /proxies/{group}/delay` and returns `true`
+/// when sing-box reports a positive latency within `timeout_ms`. Reserved for failover/watchdog only.
+pub async fn probe_proxy_group_delay(ctrl: &ControlInfo, group: &str, timeout_ms: u64) -> bool {
     let client_timeout_secs = ((timeout_ms / 1000) + 2).max(3);
-    let client = build_clash_client(Some(client_timeout_secs)).ok()?;
+    let Ok(client) = build_clash_client(Some(client_timeout_secs)) else {
+        return false;
+    };
     let url = format!(
         "http://127.0.0.1:{}/proxies/{}/delay?timeout={}&url=https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
         ctrl.clash_port,
         encode_uri_segment(group),
         timeout_ms
     );
-    let resp = client
+    let Ok(resp) = client
         .get(url)
         .bearer_auth(&ctrl.clash_secret)
         .send()
         .await
-        .ok()?;
+    else {
+        return false;
+    };
     if !resp.status().is_success() {
-        return None;
+        return false;
     }
     resp.json::<DelayProbeResponse>()
         .await
-        .ok()
-        .map(|d| d.delay)
-        .filter(|&ms| ms > 0)
-}
-
-/// Probes a Clash proxy group or outbound via `GET /proxies/{group}/delay` and returns `true`
-/// when sing-box reports a positive latency within `timeout_ms`.
-pub async fn probe_proxy_group_delay(ctrl: &ControlInfo, group: &str, timeout_ms: u64) -> bool {
-    probe_proxy_delay_ms(ctrl, group, timeout_ms)
-        .await
-        .is_some()
+        .map(|d| d.delay > 0)
+        .unwrap_or(false)
 }
 
 /// Reads newline-delimited JSON ticks (`{"up":u64,"down":u64}`) from sing-box 1.12 Clash API
@@ -555,11 +567,13 @@ mod tests {
             start: None,
             metadata: ClashMetadataInfo {
                 network: "udp".to_string(),
+                conn_type: Some("tun/tun-in".to_string()),
                 host: None,
                 destination_ip: None,
                 destination_port: Some("9339".to_string()),
             },
             chains: vec!["HY2-Node".to_string(), "auto-udp".to_string(), "proxy-udp".to_string()],
+            rule: Some("network=udp => route(proxy-udp)".to_string()),
         };
         let direct_udp = ClashConnectionInfo {
             chains: vec!["direct".to_string()],
@@ -572,8 +586,19 @@ mod tests {
             },
             ..proxied_udp.clone()
         };
+        let telemetry_conn = ClashConnectionInfo {
+            metadata: ClashMetadataInfo {
+                network: "tcp".to_string(),
+                conn_type: Some("socks/socks-telemetry".to_string()),
+                ..proxied_udp.metadata.clone()
+            },
+            rule: Some("inbound=socks-telemetry => route(proxy-udp)".to_string()),
+            ..proxied_udp.clone()
+        };
         assert!(is_proxied_udp_connection(&proxied_udp));
         assert!(!is_proxied_udp_connection(&direct_udp));
         assert!(!is_proxied_udp_connection(&tcp_proxy));
+        assert!(is_telemetry_connection(&telemetry_conn));
+        assert!(!is_telemetry_connection(&proxied_udp));
     }
 }

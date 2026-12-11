@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::net::TcpListener;
 use std::path::Path;
 
 pub const DEFAULT_MIXED_INBOUND_PORT: u16 = 17808;
@@ -71,12 +72,47 @@ const RU_DIRECT_DOMAIN_SUFFIXES: &[&str] = &[
     "gismeteo.net",
 ];
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct RuntimePorts {
     pub mixed_port: u16,
     pub test_socks_port: u16,
+    #[serde(default)]
+    pub telemetry_socks_port: u16,
     pub clash_port: u16,
     pub xray_bridge_port: u16,
+}
+
+fn pick_free_port(preferred: u16, held: &mut Vec<TcpListener>) -> Result<u16, String> {
+    if preferred > 0 {
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", preferred)) {
+            let port = l.local_addr().map_err(|e| format!("{e}"))?.port();
+            held.push(l);
+            return Ok(port);
+        }
+    }
+    let l = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Не удалось выделить свободный локальный порт: {e}"))?;
+    let port = l.local_addr().map_err(|e| format!("{e}"))?.port();
+    held.push(l);
+    Ok(port)
+}
+
+/// Allocates five non-overlapping loopback TCP ports for sing-box and Xray bridge.
+pub fn allocate_runtime_ports() -> Result<RuntimePorts, String> {
+    let mut held = Vec::with_capacity(5);
+    let mixed_port = pick_free_port(DEFAULT_MIXED_INBOUND_PORT, &mut held)?;
+    let test_socks_port = pick_free_port(DEFAULT_TEST_SOCKS_PORT, &mut held)?;
+    let telemetry_socks_port = pick_free_port(0, &mut held)?;
+    let clash_port = pick_free_port(DEFAULT_CLASH_API_PORT, &mut held)?;
+    let xray_bridge_port = pick_free_port(crate::xray_gen::DEFAULT_XRAY_BRIDGE_PORT, &mut held)?;
+    drop(held);
+    Ok(RuntimePorts {
+        mixed_port,
+        test_socks_port,
+        telemetry_socks_port,
+        clash_port,
+        xray_bridge_port,
+    })
 }
 
 pub fn random_hex(len_bytes: usize) -> String {
@@ -104,6 +140,8 @@ pub struct GeneratedSingBox {
     pub config: Value,
     pub clash_secret: String,
     pub test_socks_password: String,
+    pub telemetry_socks_user: String,
+    pub telemetry_socks_password: String,
     pub all_tags: Vec<String>,
 }
 
@@ -956,6 +994,11 @@ fn generate_singbox_config_inner(
     };
 
     let test_socks_password = random_hex(12);
+    let telemetry_socks_user = random_hex(6);
+    let telemetry_socks_password = random_hex(12);
+    if ports.telemetry_socks_port == 0 {
+        return Err("Порт локальной телеметрии socks-telemetry не выделен".to_string());
+    }
     let bridge_map: HashMap<&str, &XrayBridgeRoute> = xray_routes
         .iter()
         .map(|r| (r.node_id.as_str(), r))
@@ -1145,6 +1188,16 @@ fn generate_singbox_config_inner(
             "listen": "127.0.0.1",
             "listen_port": ports.test_socks_port,
             "users": test_users
+        }),
+        json!({
+            "type": "socks",
+            "tag": "socks-telemetry",
+            "listen": "127.0.0.1",
+            "listen_port": ports.telemetry_socks_port,
+            "users": [{
+                "username": telemetry_socks_user,
+                "password": telemetry_socks_password
+            }]
         }),
     ];
 
@@ -1336,8 +1389,18 @@ fn generate_singbox_config_inner(
             "port": [853],
             "action": "reject"
         }),
+        json!({
+            "ip_cidr": ["127.0.0.0/8"],
+            "network": ["tcp", "udp"],
+            "port": [853],
+            "action": "reject"
+        }),
     ];
     rules.extend(test_rules);
+    rules.push(json!({
+        "inbound": ["socks-telemetry"],
+        "outbound": "proxy-udp"
+    }));
 
     rules.push(json!({
         "ip_is_private": true,
@@ -1573,6 +1636,8 @@ fn generate_singbox_config_inner(
         config,
         clash_secret,
         test_socks_password,
+        telemetry_socks_user,
+        telemetry_socks_password,
         all_tags,
     })
 }
@@ -1626,6 +1691,7 @@ mod tests {
         let ports = RuntimePorts {
             mixed_port: 17808,
             test_socks_port: 17899,
+            telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
         };
@@ -1740,6 +1806,7 @@ mod tests {
         let ports = RuntimePorts {
             mixed_port: 17808,
             test_socks_port: 17899,
+            telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
         };
@@ -1803,6 +1870,7 @@ mod tests {
         let ports = RuntimePorts {
             mixed_port: 17808,
             test_socks_port: 17899,
+            telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
         };
@@ -1882,6 +1950,7 @@ mod tests {
         let ports = RuntimePorts {
             mixed_port: 17808,
             test_socks_port: 17899,
+            telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
         };
@@ -1928,6 +1997,7 @@ mod tests {
         let ports = RuntimePorts {
             mixed_port: 17808,
             test_socks_port: 17899,
+            telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
         };
@@ -1991,6 +2061,7 @@ mod tests {
         let ports = RuntimePorts {
             mixed_port: 17808,
             test_socks_port: 17899,
+            telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
         };
@@ -2166,6 +2237,7 @@ mod tests {
         let ports = RuntimePorts {
             mixed_port: 17808,
             test_socks_port: 17899,
+            telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
         };
@@ -2283,6 +2355,7 @@ mod tests {
         let ports = RuntimePorts {
             mixed_port: 17808,
             test_socks_port: 17899,
+            telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
         };
@@ -2435,6 +2508,7 @@ mod tests {
             RuntimePorts {
                 mixed_port: 17808,
                 test_socks_port: 17899,
+                telemetry_socks_port: 17901,
                 clash_port: 19097,
                 xray_bridge_port: 20170,
             },
@@ -2472,5 +2546,82 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn telemetry_inbound_auth_route_and_localhost_dot_reject_are_configured() {
+        let nodes = vec![mk_node("n1", "DE-eu", NodeRole::Eu, false)];
+        let ports = allocate_runtime_ports().expect("allocate_runtime_ports must succeed");
+        assert!(ports.telemetry_socks_port > 0);
+        let gen1 = generate_singbox_config_android(
+            Path::new("/nonexistent/android/files"),
+            &nodes,
+            &[],
+            &AppState::default(),
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+        let gen2 = generate_singbox_config_android(
+            Path::new("/nonexistent/android/files"),
+            &nodes,
+            &[],
+            &AppState::default(),
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+
+        assert!(!gen1.telemetry_socks_user.is_empty());
+        assert!(!gen1.telemetry_socks_password.is_empty());
+        assert_ne!(gen1.telemetry_socks_user, gen2.telemetry_socks_user);
+        assert_ne!(gen1.telemetry_socks_password, gen2.telemetry_socks_password);
+
+        let tel_in = gen1.config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == "socks-telemetry")
+            .expect("socks-telemetry inbound must exist");
+        assert_eq!(tel_in["type"], "socks");
+        assert_eq!(tel_in["listen"], "127.0.0.1");
+        assert_eq!(tel_in["listen_port"], ports.telemetry_socks_port);
+        assert_eq!(
+            tel_in["users"],
+            json!([{
+                "username": gen1.telemetry_socks_user,
+                "password": gen1.telemetry_socks_password
+            }])
+        );
+
+        let rules = gen1.config["route"]["rules"].as_array().unwrap();
+        let dot_localhost_idx = rules
+            .iter()
+            .position(|r| {
+                r["ip_cidr"] == json!(["127.0.0.0/8"])
+                    && r["network"] == json!(["tcp", "udp"])
+                    && r["port"] == json!([853])
+                    && r["action"] == "reject"
+            })
+            .expect("127.0.0.0/8:853 reject rule must exist");
+        let tel_route_idx = rules
+            .iter()
+            .position(|r| r["inbound"] == json!(["socks-telemetry"]) && r["outbound"] == "proxy-udp")
+            .expect("socks-telemetry -> proxy-udp rule must exist");
+        let priv_idx = rules
+            .iter()
+            .position(|r| r["ip_is_private"] == true)
+            .expect("ip_is_private rule must exist");
+
+        assert!(
+            dot_localhost_idx < priv_idx,
+            "127.0.0.0/8:853 reject must precede ip_is_private"
+        );
+        assert!(
+            tel_route_idx < priv_idx,
+            "socks-telemetry -> proxy-udp must precede ip_is_private"
+        );
     }
 }

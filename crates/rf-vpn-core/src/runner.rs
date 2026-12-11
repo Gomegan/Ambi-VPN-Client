@@ -2,8 +2,8 @@ use crate::ipc::{send_control_request, ControlServer};
 use crate::models::{AppMode, AppState, ControlInfo, RoutePolicy, TunStack};
 use crate::parser::parse_subscription_text;
 use crate::singbox_gen::{
-    generate_singbox_config_desktop, load_or_create_clash_secret, random_hex, RuntimePorts,
-    DEFAULT_CLASH_API_PORT, DEFAULT_MIXED_INBOUND_PORT, DEFAULT_TEST_SOCKS_PORT,
+    allocate_runtime_ports, generate_singbox_config_desktop, load_or_create_clash_secret,
+    random_hex, RuntimePorts, DEFAULT_MIXED_INBOUND_PORT,
 };
 use crate::store::{load_state, resolve_nodes_from_state};
 use crate::win_net::{
@@ -11,12 +11,11 @@ use crate::win_net::{
     is_pid_alive, launch_elevated, open_url_unelevated, set_system_proxy, JobGuard,
     OwnerProcessWatch,
 };
-use crate::xray_gen::{generate_xray_config, DEFAULT_XRAY_BRIDGE_PORT};
+use crate::xray_gen::generate_xray_config;
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -291,40 +290,16 @@ pub struct GeneratedMeta {
     pub has_xray_bridge: bool,
     pub clash_secret: String,
     pub test_socks_password: String,
+    #[serde(default)]
+    pub telemetry_socks_user: String,
+    #[serde(default)]
+    pub telemetry_socks_password: String,
     pub ports: RuntimePorts,
     pub route_policy: RoutePolicy,
     #[serde(default)]
     pub active_node_tags: Vec<String>,
     #[serde(default)]
     pub app_rules_hash: Option<String>,
-}
-
-fn pick_free_port(preferred: u16, held: &mut Vec<TcpListener>) -> Result<u16, String> {
-    if let Ok(l) = TcpListener::bind(("127.0.0.1", preferred)) {
-        let port = l.local_addr().map_err(|e| format!("{e}"))?.port();
-        held.push(l);
-        return Ok(port);
-    }
-    let l = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("Не удалось выделить свободный локальный порт: {e}"))?;
-    let port = l.local_addr().map_err(|e| format!("{e}"))?.port();
-    held.push(l);
-    Ok(port)
-}
-
-fn allocate_runtime_ports() -> Result<RuntimePorts, String> {
-    let mut held = Vec::with_capacity(4);
-    let mixed_port = pick_free_port(DEFAULT_MIXED_INBOUND_PORT, &mut held)?;
-    let test_socks_port = pick_free_port(DEFAULT_TEST_SOCKS_PORT, &mut held)?;
-    let clash_port = pick_free_port(DEFAULT_CLASH_API_PORT, &mut held)?;
-    let xray_bridge_port = pick_free_port(DEFAULT_XRAY_BRIDGE_PORT, &mut held)?;
-    drop(held);
-    Ok(RuntimePorts {
-        mixed_port,
-        test_socks_port,
-        clash_port,
-        xray_bridge_port,
-    })
 }
 
 pub fn generate_from_state_and_validate(
@@ -426,6 +401,8 @@ pub fn generate_for_nodes(
         has_xray_bridge,
         clash_secret: sb_gen.clash_secret,
         test_socks_password: sb_gen.test_socks_password,
+        telemetry_socks_user: sb_gen.telemetry_socks_user,
+        telemetry_socks_password: sb_gen.telemetry_socks_password,
         ports,
         route_policy: state.route_policy,
         active_node_tags: sb_gen.all_tags,
@@ -1194,6 +1171,9 @@ fn run_runner_inner(
         mixed_port: meta.ports.mixed_port,
         test_socks_port: meta.ports.test_socks_port,
         test_socks_password: meta.test_socks_password.clone(),
+        telemetry_socks_port: meta.ports.telemetry_socks_port,
+        telemetry_socks_user: meta.telemetry_socks_user.clone(),
+        telemetry_socks_password: meta.telemetry_socks_password.clone(),
         clash_port: meta.ports.clash_port,
         clash_secret: meta.clash_secret.clone(),
         mode,
@@ -1402,6 +1382,9 @@ pub fn spawn_tunnel_for_service(
         mixed_port: meta.ports.mixed_port,
         test_socks_port: meta.ports.test_socks_port,
         test_socks_password: meta.test_socks_password.clone(),
+        telemetry_socks_port: meta.ports.telemetry_socks_port,
+        telemetry_socks_user: meta.telemetry_socks_user.clone(),
+        telemetry_socks_password: meta.telemetry_socks_password.clone(),
         clash_port: meta.ports.clash_port,
         clash_secret: meta.clash_secret.clone(),
         mode: AppMode::Tun,

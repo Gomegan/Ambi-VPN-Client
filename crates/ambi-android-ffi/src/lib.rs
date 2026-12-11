@@ -6,7 +6,8 @@ use rf_vpn_core::backup::{
 };
 use rf_vpn_core::clash_api::{
     apply_selector_plan_via_clash, close_connections_for_domain, format_group_delays_line,
-    get_connections, get_proxies_state, is_proxied_udp_connection, resolve_clash_chain,
+    get_connections, get_proxies_state, is_proxied_udp_connection, is_telemetry_connection,
+    resolve_clash_chain,
 };
 use rf_vpn_core::geo_update::{read_geo_rules_updated_at, update_rf_geo_databases};
 use rf_vpn_core::models::{
@@ -17,9 +18,8 @@ use rf_vpn_core::parser::parse_subscription_text;
 use rf_vpn_core::paths::{read_control_file_checked, Paths};
 use rf_vpn_core::scanner::{probe_node_128kb, ScannerManager};
 use rf_vpn_core::singbox_gen::{
-    build_selector_plan_for_paths, generate_singbox_config_android, load_or_create_clash_secret,
-    DEFAULT_CLASH_API_PORT, DEFAULT_MIXED_INBOUND_PORT, DEFAULT_TEST_SOCKS_PORT, RuntimePorts,
-    SelectorPlan,
+    allocate_runtime_ports, build_selector_plan_for_paths, generate_singbox_config_android,
+    load_or_create_clash_secret, SelectorPlan,
 };
 use rf_vpn_core::store::{
     add_user_rule_domain, build_node_public_views, load_state, read_user_rule_domains,
@@ -30,12 +30,11 @@ use rf_vpn_core::subscriptions::{
     apply_fetched_userinfo, fetch_subscription_with_fallback, normalize_ua_profile,
     percent_decode_raw, resolve_subscription_input, sanitize_header_str, SubscriptionFetchOptions,
 };
-use rf_vpn_core::xray_gen::{generate_xray_config, DEFAULT_XRAY_BRIDGE_PORT};
+use rf_vpn_core::xray_gen::generate_xray_config;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -88,6 +87,9 @@ struct PreparedTunnelPlan {
     mixed_port: u16,
     test_socks_port: u16,
     test_socks_password: String,
+    telemetry_socks_port: u16,
+    telemetry_socks_user: String,
+    telemetry_socks_password: String,
     xray_bridge_port: u16,
     mode: AppMode,
     route_policy: RoutePolicy,
@@ -237,34 +239,6 @@ fn is_local_port_open(port: u16) -> bool {
 fn live_ctrl_exists(paths: &Paths) -> bool {
     read_control_file_checked(paths)
         .is_some_and(|c| !c.scan_only && is_local_port_open(c.clash_port))
-}
-
-fn pick_free_port(preferred: u16, held: &mut Vec<TcpListener>) -> Result<u16, String> {
-    if let Ok(l) = TcpListener::bind(("127.0.0.1", preferred)) {
-        let port = l.local_addr().map_err(|e| format!("{e}"))?.port();
-        held.push(l);
-        return Ok(port);
-    }
-    let l = TcpListener::bind("127.0.0.1:0")
-        .map_err(|e| format!("Не удалось выделить свободный локальный порт: {e}"))?;
-    let port = l.local_addr().map_err(|e| format!("{e}"))?.port();
-    held.push(l);
-    Ok(port)
-}
-
-fn allocate_runtime_ports() -> Result<RuntimePorts, String> {
-    let mut held = Vec::with_capacity(4);
-    let mixed_port = pick_free_port(DEFAULT_MIXED_INBOUND_PORT, &mut held)?;
-    let test_socks_port = pick_free_port(DEFAULT_TEST_SOCKS_PORT, &mut held)?;
-    let clash_port = pick_free_port(DEFAULT_CLASH_API_PORT, &mut held)?;
-    let xray_bridge_port = pick_free_port(DEFAULT_XRAY_BRIDGE_PORT, &mut held)?;
-    drop(held);
-    Ok(RuntimePorts {
-        mixed_port,
-        test_socks_port,
-        clash_port,
-        xray_bridge_port,
-    })
 }
 
 fn normalize_package_list(input: Vec<String>) -> Vec<String> {
@@ -706,7 +680,15 @@ impl AndroidCore {
             ApiCommand::PrepareTunnel { mode, scan_only } => {
                 let ports = allocate_runtime_ports()?;
                 let clash_secret = load_or_create_clash_secret(&self.paths.runtime_dir)?;
-                let (plan, effective_mode, state, has_xray_bridge, test_socks_password) = {
+                let (
+                    plan,
+                    effective_mode,
+                    state,
+                    has_xray_bridge,
+                    test_socks_password,
+                    telemetry_socks_user,
+                    telemetry_socks_password,
+                ) = {
                     let _g = lock_or_recover(&self.state_lock);
                     let state = load_state(&self.paths);
                     let effective_mode = mode.unwrap_or(state.mode);
@@ -784,6 +766,8 @@ impl AndroidCore {
                     })?;
 
                     let test_socks_password = sb_gen.test_socks_password.clone();
+                    let telemetry_socks_user = sb_gen.telemetry_socks_user.clone();
+                    let telemetry_socks_password = sb_gen.telemetry_socks_password.clone();
                     let ctrl = ControlInfo {
                         pid: std::process::id(),
                         port: ports.clash_port,
@@ -791,6 +775,9 @@ impl AndroidCore {
                         mixed_port: ports.mixed_port,
                         test_socks_port: ports.test_socks_port,
                         test_socks_password: test_socks_password.clone(),
+                        telemetry_socks_port: ports.telemetry_socks_port,
+                        telemetry_socks_user: telemetry_socks_user.clone(),
+                        telemetry_socks_password: telemetry_socks_password.clone(),
                         clash_port: ports.clash_port,
                         clash_secret: clash_secret.clone(),
                         mode: effective_mode,
@@ -812,7 +799,15 @@ impl AndroidCore {
                         )
                     })?;
 
-                    (plan, effective_mode, state, has_xray_bridge, test_socks_password)
+                    (
+                        plan,
+                        effective_mode,
+                        state,
+                        has_xray_bridge,
+                        test_socks_password,
+                        telemetry_socks_user,
+                        telemetry_socks_password,
+                    )
                 };
 
                 let out = PreparedTunnelPlan {
@@ -826,6 +821,9 @@ impl AndroidCore {
                     mixed_port: ports.mixed_port,
                     test_socks_port: ports.test_socks_port,
                     test_socks_password,
+                    telemetry_socks_port: ports.telemetry_socks_port,
+                    telemetry_socks_user,
+                    telemetry_socks_password,
                     xray_bridge_port: ports.xray_bridge_port,
                     mode: effective_mode,
                     route_policy: state.route_policy,
@@ -1383,16 +1381,20 @@ impl AndroidCore {
                         }
 
                         if let Ok(conns) = self.runtime.block_on(get_connections(c)) {
-                            let total_conns = conns.len();
-                            let udp_conns = conns
+                            let visible_conns: Vec<_> = conns
+                                .iter()
+                                .filter(|x| !is_telemetry_connection(x))
+                                .collect();
+                            let total_conns = visible_conns.len();
+                            let udp_conns = visible_conns
                                 .iter()
                                 .filter(|x| x.metadata.network.eq_ignore_ascii_case("udp"))
                                 .count();
-                            let proxied_udp = conns
+                            let proxied_udp = visible_conns
                                 .iter()
                                 .filter(|x| is_proxied_udp_connection(x))
                                 .count();
-                            let bridge_conns = conns
+                            let bridge_conns = visible_conns
                                 .iter()
                                 .filter(|x| {
                                     x.chains.iter().any(|ch| {

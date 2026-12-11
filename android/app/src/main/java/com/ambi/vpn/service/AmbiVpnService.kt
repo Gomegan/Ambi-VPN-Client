@@ -25,6 +25,7 @@ import android.os.Messenger
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.ambi.vpn.MainActivity
 import com.ambi.vpn.R
@@ -51,17 +52,22 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.HttpsURLConnection
@@ -435,6 +441,10 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         }
         if (plan.testSocksPort > 0 && !waitForLocalPort(plan.testSocksPort, timeoutMs = 3_000L)) {
             failStart("sing-box не поднял тестовый SOCKS5-порт ${plan.testSocksPort}")
+            return
+        }
+        if (plan.telemetrySocksPort > 0 && !waitForLocalPort(plan.telemetrySocksPort, timeoutMs = 3_000L)) {
+            failStart("sing-box не поднял SOCKS5-порт телеметрии ${plan.telemetrySocksPort}")
             return
         }
         if ((scanOnly || plan.mode == AppModes.PROXY) &&
@@ -874,11 +884,206 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         }
     }
 
+    private sealed class TelemetryProbeOutcome {
+        data object WarmupDone : TelemetryProbeOutcome()
+        data class Measured(val rttMs: Long) : TelemetryProbeOutcome()
+        data object Timeout : TelemetryProbeOutcome()
+    }
+
+    private inner class SocksKeepAliveProber(
+        private val socksPort: Int,
+        private val username: String,
+        private val password: String,
+    ) {
+        private var rawSock: Socket? = null
+        private var sslSock: SSLSocket? = null
+        private var needsWarmup: Boolean = true
+
+        fun reset() {
+            runCatching { sslSock?.close() }
+            runCatching { rawSock?.close() }
+            sslSock = null
+            rawSock = null
+            needsWarmup = true
+        }
+
+        private fun readHttpHeaders(inp: java.io.InputStream): Pair<ByteArray, Int>? {
+            val acc = ByteArrayOutputStream()
+            val one = ByteArray(1)
+            while (acc.size() < 16_384) {
+                val n = inp.read(one)
+                if (n <= 0) return null
+                acc.write(one[0].toInt())
+                val buf = acc.toByteArray()
+                val sz = buf.size
+                if (sz >= 4 &&
+                    buf[sz - 4] == '\r'.code.toByte() &&
+                    buf[sz - 3] == '\n'.code.toByte() &&
+                    buf[sz - 2] == '\r'.code.toByte() &&
+                    buf[sz - 1] == '\n'.code.toByte()
+                ) {
+                    return buf to sz
+                }
+            }
+            return null
+        }
+
+        private fun drainChunkedBody(inp: java.io.InputStream): Boolean {
+            val lineBuf = ByteArrayOutputStream()
+            while (true) {
+                lineBuf.reset()
+                while (lineBuf.size() < 256) {
+                    val b = inp.read()
+                    if (b < 0) return false
+                    lineBuf.write(b)
+                    val arr = lineBuf.toByteArray()
+                    if (arr.size >= 2 && arr[arr.size - 2] == '\r'.code.toByte() && arr[arr.size - 1] == '\n'.code.toByte()) {
+                        break
+                    }
+                }
+                val sizeStr = String(lineBuf.toByteArray(), Charsets.US_ASCII)
+                    .trim()
+                    .substringBefore(';')
+                val chunkLen = sizeStr.toIntOrNull(16) ?: return false
+                if (chunkLen == 0) {
+                    // Consume trailing CRLF after last-chunk (and optional trailers up to empty CRLF)
+                    while (true) {
+                        lineBuf.reset()
+                        while (lineBuf.size() < 1024) {
+                            val b = inp.read()
+                            if (b < 0) return false
+                            lineBuf.write(b)
+                            val arr = lineBuf.toByteArray()
+                            if (arr.size >= 2 && arr[arr.size - 2] == '\r'.code.toByte() && arr[arr.size - 1] == '\n'.code.toByte()) {
+                                break
+                            }
+                        }
+                        if (lineBuf.size() <= 2) return true
+                    }
+                }
+                val data = ByteArray(chunkLen + 2)
+                if (!readExactBytes(inp, data, data.size)) return false
+            }
+        }
+
+        fun probe(
+            host: String = "cp.cloudflare.com",
+            path: String = "/generate_204",
+            timeoutMs: Int = 3_500,
+        ): TelemetryProbeOutcome {
+            if (socksPort <= 0 || username.isBlank() || password.isBlank()) {
+                return TelemetryProbeOutcome.Timeout
+            }
+            for (attempt in 0..1) {
+                var openedFresh = false
+                try {
+                    val deadlineMs = SystemClock.elapsedRealtime() + timeoutMs
+                    if (sslSock == null || sslSock?.isClosed == true || sslSock?.isConnected != true) {
+                        reset()
+                        openedFresh = true
+                        val rSock = openAuthenticatedSocks5TcpSocket(
+                            socksPort = socksPort,
+                            username = username,
+                            password = password,
+                            host = host,
+                            port = 443,
+                            connectTimeoutMs = timeoutMs,
+                            soTimeoutMs = timeoutMs,
+                        )
+                        rawSock = rSock
+                        val remHandshake = (deadlineMs - SystemClock.elapsedRealtime()).toInt()
+                        if (remHandshake <= 50) throw SocketTimeoutException("handshake deadline")
+                        rSock.soTimeout = remHandshake
+                        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                        val sSock = (factory.createSocket(rSock, host, 443, true) as SSLSocket).apply {
+                            soTimeout = remHandshake
+                            startHandshake()
+                        }
+                        sslSock = sSock
+                        if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(host, sSock.session)) {
+                            throw IOException("tls_verify_fail")
+                        }
+                    }
+
+                    val sSock = sslSock ?: throw IOException("ssl socket null")
+                    val remReq = (deadlineMs - SystemClock.elapsedRealtime()).toInt()
+                    if (remReq <= 50) throw SocketTimeoutException("request deadline")
+                    sSock.soTimeout = remReq
+
+                    val wasWarmup = needsWarmup
+                    val req = "GET $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: Ambi-Telemetry/1.0\r\nConnection: keep-alive\r\n\r\n"
+                    val t0 = SystemClock.elapsedRealtime()
+                    sSock.outputStream.write(req.toByteArray(Charsets.US_ASCII))
+                    sSock.outputStream.flush()
+
+                    val hdrPair = readHttpHeaders(sSock.inputStream) ?: throw EOFException("http eof")
+                    val rttMs = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                    val hdrStr = String(hdrPair.first, 0, hdrPair.second, Charsets.ISO_8859_1)
+                    val lines = hdrStr.split("\r\n")
+                    val statusCode = lines.firstOrNull()?.split(' ')?.getOrNull(1)?.toIntOrNull() ?: 0
+                    if (statusCode !in 200..399) {
+                        throw IOException("http_status_$statusCode")
+                    }
+
+                    var contentLength = -1L
+                    var isChunked = false
+                    var serverClose = false
+                    for (line in lines.drop(1)) {
+                        val lower = line.lowercase(Locale.US)
+                        when {
+                            lower.startsWith("content-length:") -> {
+                                contentLength = lower.substringAfter(':').trim().toLongOrNull() ?: -1L
+                            }
+                            lower.startsWith("transfer-encoding:") && lower.contains("chunked") -> {
+                                isChunked = true
+                            }
+                            lower.startsWith("connection:") && lower.contains("close") -> {
+                                serverClose = true
+                            }
+                        }
+                    }
+                    if (statusCode != 204 && statusCode != 304) {
+                        if (isChunked) {
+                            if (!drainChunkedBody(sSock.inputStream)) serverClose = true
+                        } else if (contentLength > 0L && contentLength <= 262_144L) {
+                            if (!readExactBytes(sSock.inputStream, ByteArray(contentLength.toInt()), contentLength.toInt())) {
+                                serverClose = true
+                            }
+                        } else if (contentLength != 0L) {
+                            serverClose = true
+                        }
+                    }
+
+                    if (serverClose) {
+                        reset()
+                    } else {
+                        needsWarmup = false
+                    }
+                    return if (wasWarmup) {
+                        TelemetryProbeOutcome.WarmupDone
+                    } else {
+                        TelemetryProbeOutcome.Measured(rttMs)
+                    }
+                } catch (e: Throwable) {
+                    val retryIdleClose = !openedFresh && attempt == 0 && e !is SocketTimeoutException
+                    reset()
+                    if (!retryIdleClose) {
+                        return TelemetryProbeOutcome.Timeout
+                    }
+                }
+            }
+            return TelemetryProbeOutcome.Timeout
+        }
+    }
+
     private fun recordUdpTimelineEvent(event: String, persistAsync: Boolean) {
-        val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        val fmt = SimpleDateFormat("HH:mm:ss", Locale.US).apply {
+            timeZone = TimeZone.getDefault()
+        }
+        val ts = fmt.format(Date())
         synchronized(udpTimelineLock) {
             udpTimeline.addLast("[$ts] $event")
-            while (udpTimeline.size > 60) {
+            while (udpTimeline.size > 300) {
                 udpTimeline.removeFirst()
             }
         }
@@ -894,65 +1099,89 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     private fun startUdpTelemetrySampler(plan: PreparedTunnelPlan) {
         udpTelemetryJob?.cancel()
         udpTelemetryJob = serviceScope.launch {
-            delay(3_000L)
-            while (isActive && activePlan != null && currentPhase == TunnelPhase.CONNECTED && isScreenInteractive) {
-                val conns = fetchClashConnections(plan.clashPort, plan.clashSecret)
-                var proxiedUdpCount = 0
-                var rxBytes = 0L
-                var txBytes = 0L
-                if (conns != null) {
-                    for (i in 0 until conns.length()) {
-                        val c = conns.optJSONObject(i) ?: continue
-                        val net = c.optJSONObject("metadata")?.optString("network", "").orEmpty()
-                        if (!net.equals("udp", ignoreCase = true)) continue
-                        val chains = c.optJSONArray("chains") ?: continue
-                        if (!hasProxyChain(chains)) continue
-                        proxiedUdpCount++
-                        rxBytes += c.optLong("download", 0L)
-                        txBytes += c.optLong("upload", 0L)
+            val prober = SocksKeepAliveProber(
+                socksPort = plan.telemetrySocksPort,
+                username = plan.telemetrySocksUser,
+                password = plan.telemetrySocksPassword,
+            )
+            try {
+                delay(3_000L)
+                while (isActive && activePlan != null && currentPhase == TunnelPhase.CONNECTED && isScreenInteractive) {
+                    val conns = fetchClashConnections(plan.clashPort, plan.clashSecret)
+                    var proxiedUdpCount = 0
+                    var rxBytes = 0L
+                    var txBytes = 0L
+                    if (conns != null) {
+                        for (i in 0 until conns.length()) {
+                            val c = conns.optJSONObject(i) ?: continue
+                            if (isTelemetryConnection(c)) continue
+                            val net = c.optJSONObject("metadata")?.optString("network", "").orEmpty()
+                            if (!net.equals("udp", ignoreCase = true)) continue
+                            val chains = c.optJSONArray("chains") ?: continue
+                            if (!hasProxyChain(chains)) continue
+                            proxiedUdpCount++
+                            rxBytes += c.optLong("download", 0L)
+                            txBytes += c.optLong("upload", 0L)
+                        }
                     }
+                    if (proxiedUdpCount > 0) {
+                        val proxies = fetchClashProxies(plan.clashPort, plan.clashSecret)
+                        val udpNow = proxies?.optJSONObject("proxy-udp")?.optString("now", "").orEmpty()
+                        val leaf = proxies?.let {
+                            resolveLeafProxy(it, "proxy-udp") ?: resolveLeafProxy(it, "proxy-eu")
+                        } ?: "proxy-udp"
+                        val prevBytes = lastUdpByteTotals
+                        val deltaRxKb = if (prevBytes != null && rxBytes >= prevBytes.first) {
+                            (rxBytes - prevBytes.first) / 1024L
+                        } else {
+                            rxBytes / 1024L
+                        }
+                        val deltaTxKb = if (prevBytes != null && txBytes >= prevBytes.second) {
+                            (txBytes - prevBytes.second) / 1024L
+                        } else {
+                            txBytes / 1024L
+                        }
+                        lastUdpByteTotals = rxBytes to txBytes
+                        val prevLeaf = lastUdpRouteLeaf
+                        if (prevLeaf != null && prevLeaf != leaf) {
+                            prober.reset()
+                            recordUdpTimelineEvent(
+                                "ROUTE_CHANGE: $prevLeaf -> $leaf (proxy-udp=${udpNow.ifBlank { leaf }})",
+                                persistAsync = false,
+                            )
+                        }
+                        lastUdpRouteLeaf = leaf
+                        when (val outcome = prober.probe(timeoutMs = 3_500)) {
+                            is TelemetryProbeOutcome.WarmupDone -> {
+                                // First request after connect or node change only warms up the keep-alive tunnel.
+                            }
+                            is TelemetryProbeOutcome.Measured -> {
+                                val via = if (udpNow.isNotBlank() && udpNow != leaf) " [$udpNow]" else ""
+                                recordUdpTimelineEvent(
+                                    "UDP(${proxiedUdpCount}x) -> $leaf$via: ${outcome.rttMs}ms (+rx=${deltaRxKb}KB, +tx=${deltaTxKb}KB)",
+                                    persistAsync = false,
+                                )
+                            }
+                            is TelemetryProbeOutcome.Timeout -> {
+                                val via = if (udpNow.isNotBlank() && udpNow != leaf) " [$udpNow]" else ""
+                                recordUdpTimelineEvent(
+                                    "UDP(${proxiedUdpCount}x) -> $leaf$via: timeout (+rx=${deltaRxKb}KB, +tx=${deltaTxKb}KB)",
+                                    persistAsync = false,
+                                )
+                            }
+                        }
+                        udpSessionActive = true
+                    } else if (udpSessionActive) {
+                        prober.reset()
+                        recordUdpTimelineEvent("UDP завершён", persistAsync = false)
+                        udpSessionActive = false
+                        lastUdpByteTotals = null
+                        lastUdpRouteLeaf = null
+                    }
+                    delay(if (proxiedUdpCount > 0) 5_000L else 12_000L)
                 }
-                if (proxiedUdpCount > 0) {
-                    val proxies = fetchClashProxies(plan.clashPort, plan.clashSecret)
-                    val udpNow = proxies?.optJSONObject("proxy-udp")?.optString("now", "").orEmpty()
-                    val leaf = proxies?.let {
-                        resolveLeafProxy(it, "proxy-udp") ?: resolveLeafProxy(it, "proxy-eu")
-                    } ?: "proxy-udp"
-                    val prevBytes = lastUdpByteTotals
-                    val deltaRxKb = if (prevBytes != null && rxBytes >= prevBytes.first) {
-                        (rxBytes - prevBytes.first) / 1024L
-                    } else {
-                        rxBytes / 1024L
-                    }
-                    val deltaTxKb = if (prevBytes != null && txBytes >= prevBytes.second) {
-                        (txBytes - prevBytes.second) / 1024L
-                    } else {
-                        txBytes / 1024L
-                    }
-                    lastUdpByteTotals = rxBytes to txBytes
-                    val prevLeaf = lastUdpRouteLeaf
-                    if (prevLeaf != null && prevLeaf != leaf) {
-                        recordUdpTimelineEvent(
-                            "ROUTE_CHANGE: $prevLeaf -> $leaf (proxy-udp=${udpNow.ifBlank { leaf }})",
-                            persistAsync = false,
-                        )
-                    }
-                    lastUdpRouteLeaf = leaf
-                    val rttMs = measureClashProxyDelayMs(plan.clashPort, plan.clashSecret, leaf, timeoutMs = 3_500)
-                    val rttText = if (rttMs != null) "${rttMs}ms" else "timeout"
-                    val via = if (udpNow.isNotBlank() && udpNow != leaf) " [$udpNow]" else ""
-                    recordUdpTimelineEvent(
-                        "UDP(${proxiedUdpCount}x) -> $leaf$via: $rttText (+rx=${deltaRxKb}KB, +tx=${deltaTxKb}KB)",
-                        persistAsync = false,
-                    )
-                    udpSessionActive = true
-                } else if (udpSessionActive) {
-                    recordUdpTimelineEvent("UDP завершён", persistAsync = false)
-                    udpSessionActive = false
-                    lastUdpByteTotals = null
-                    lastUdpRouteLeaf = null
-                }
-                delay(12_000L)
+            } finally {
+                prober.reset()
             }
         }
     }
@@ -1049,10 +1278,21 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         return cur
     }
 
+    private fun isTelemetryConnection(c: JSONObject): Boolean {
+        val typeTag = c.optJSONObject("metadata")?.optString("type", "").orEmpty()
+        if (typeTag.equals("socks-telemetry", ignoreCase = true) ||
+            typeTag.endsWith("/socks-telemetry", ignoreCase = true)
+        ) {
+            return true
+        }
+        return c.optString("rule", "").contains("inbound=socks-telemetry")
+    }
+
     private fun hasActiveUdpConnections(clashPort: Int, secret: String, chainTag: String): Boolean {
         val conns = fetchClashConnections(clashPort, secret) ?: return false
         for (i in 0 until conns.length()) {
             val c = conns.optJSONObject(i) ?: continue
+            if (isTelemetryConnection(c)) continue
             val net = c.optJSONObject("metadata")?.optString("network", "").orEmpty()
             if (!net.equals("udp", ignoreCase = true)) continue
             val chains = c.optJSONArray("chains") ?: continue
@@ -1069,6 +1309,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         var earlyStalls = 0
         for (i in 0 until conns.length()) {
             val c = conns.optJSONObject(i) ?: continue
+            if (isTelemetryConnection(c)) continue
             val id = c.optString("id", "").takeIf { it.isNotBlank() } ?: continue
             liveIds.add(id)
             val dl = c.optLong("download", 0L)
@@ -1360,35 +1601,25 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         }
     }
 
-    private fun measureClashProxyDelayMs(
-        clashPort: Int,
-        secret: String,
-        groupName: String,
-        timeoutMs: Int = 4_000,
-    ): Int? {
+    private fun probeClashGroupDelay(clashPort: Int, secret: String, groupName: String): Boolean {
         var conn: HttpURLConnection? = null
         return try {
             val encodedGroup = URLEncoder.encode(groupName, "UTF-8")
             val probeUrl = URLEncoder.encode("https://cp.cloudflare.com/generate_204", "UTF-8")
-            val fullUrl = "http://127.0.0.1:$clashPort/proxies/$encodedGroup/delay?url=$probeUrl&timeout=$timeoutMs"
+            val fullUrl = "http://127.0.0.1:$clashPort/proxies/$encodedGroup/delay?url=$probeUrl&timeout=4000"
             conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 2_000
-                readTimeout = timeoutMs + 1_500
+                readTimeout = 5_000
                 setRequestProperty("Authorization", "Bearer $secret")
             }
-            if (conn.responseCode !in 200..299) return null
+            if (conn.responseCode !in 200..299) return false
             val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val delay = JSONObject(raw).optInt("delay", 0)
-            if (delay > 0) delay else null
+            JSONObject(raw).optInt("delay", 0) > 0
         } catch (_: Throwable) {
-            null
+            false
         } finally {
             runCatching { conn?.disconnect() }
         }
-    }
-
-    private fun probeClashGroupDelay(clashPort: Int, secret: String, groupName: String): Boolean {
-        return measureClashProxyDelayMs(clashPort, secret, groupName, timeoutMs = 4_000) != null
     }
 
     private fun fetchClashConnections(clashPort: Int, secret: String): JSONArray? {
@@ -1445,6 +1676,78 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         return true
     }
 
+    private fun openAuthenticatedSocks5TcpSocket(
+        socksPort: Int,
+        username: String,
+        password: String,
+        host: String,
+        port: Int,
+        connectTimeoutMs: Int,
+        soTimeoutMs: Int,
+    ): Socket {
+        val rawSock = Socket()
+        try {
+            rawSock.connect(InetSocketAddress("127.0.0.1", socksPort), connectTimeoutMs)
+            rawSock.soTimeout = soTimeoutMs
+            rawSock.tcpNoDelay = true
+            val out = rawSock.getOutputStream()
+            val inp = rawSock.getInputStream()
+            // SOCKS5 auth greeting: version=5, 1 method = username/password (0x02)
+            out.write(byteArrayOf(0x05, 0x01, 0x02))
+            out.flush()
+            val greet = ByteArray(2)
+            if (!readExactBytes(inp, greet, 2) || greet[0] != 0x05.toByte() || greet[1] != 0x02.toByte()) {
+                throw IOException("socks_auth_reject")
+            }
+            val uBytes = username.toByteArray(Charsets.UTF_8)
+            val pBytes = password.toByteArray(Charsets.UTF_8)
+            val auth = ByteArray(3 + uBytes.size + pBytes.size)
+            auth[0] = 0x01
+            auth[1] = uBytes.size.toByte()
+            System.arraycopy(uBytes, 0, auth, 2, uBytes.size)
+            auth[2 + uBytes.size] = pBytes.size.toByte()
+            System.arraycopy(pBytes, 0, auth, 3 + uBytes.size, pBytes.size)
+            out.write(auth)
+            out.flush()
+            val authResp = ByteArray(2)
+            if (!readExactBytes(inp, authResp, 2) || authResp[1] != 0x00.toByte()) {
+                throw IOException("socks_bad_creds")
+            }
+            val hBytes = host.toByteArray(Charsets.US_ASCII)
+            val connReq = ByteArray(7 + hBytes.size)
+            connReq[0] = 0x05
+            connReq[1] = 0x01 // CONNECT
+            connReq[2] = 0x00
+            connReq[3] = 0x03 // DOMAINNAME
+            connReq[4] = hBytes.size.toByte()
+            System.arraycopy(hBytes, 0, connReq, 5, hBytes.size)
+            connReq[5 + hBytes.size] = ((port ushr 8) and 0xff).toByte()
+            connReq[6 + hBytes.size] = (port and 0xff).toByte()
+            out.write(connReq)
+            out.flush()
+            val hdr4 = ByteArray(4)
+            if (!readExactBytes(inp, hdr4, 4) || hdr4[1] != 0x00.toByte()) {
+                throw IOException("socks_connect_fail")
+            }
+            val skipLen = when (hdr4[3].toInt() and 0xff) {
+                1 -> 6
+                4 -> 18
+                3 -> {
+                    val dl = ByteArray(1)
+                    if (!readExactBytes(inp, dl, 1)) -1 else (dl[0].toInt() and 0xff) + 2
+                }
+                else -> -1
+            }
+            if (skipLen < 0 || !readExactBytes(inp, ByteArray(skipLen), skipLen)) {
+                throw IOException("socks_bnd_eof")
+            }
+            return rawSock
+        } catch (t: Throwable) {
+            runCatching { rawSock.close() }
+            throw t
+        }
+    }
+
     private fun probeSocks128Kb(socksPort: Int, password: String, tag: String): Pair<Boolean, String> {
         val targets = listOf(
             Triple("speed.cloudflare.com", "/__down?bytes=131072", false),
@@ -1455,65 +1758,15 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             var rawSock: Socket? = null
             var sslSock: SSLSocket? = null
             try {
-                rawSock = Socket().apply {
-                    connect(InetSocketAddress("127.0.0.1", socksPort), 4_000)
-                    soTimeout = 8_000
-                }
-                val out = rawSock.getOutputStream()
-                val inp = rawSock.getInputStream()
-                // SOCKS5 auth greeting: version=5, 1 method = username/password (0x02)
-                out.write(byteArrayOf(0x05, 0x01, 0x02))
-                out.flush()
-                val greet = ByteArray(2)
-                if (!readExactBytes(inp, greet, 2) || greet[0] != 0x05.toByte() || greet[1] != 0x02.toByte()) {
-                    lastErr = "socks_auth_reject"
-                    continue
-                }
-                val uBytes = tag.toByteArray(Charsets.UTF_8)
-                val pBytes = password.toByteArray(Charsets.UTF_8)
-                val auth = ByteArray(3 + uBytes.size + pBytes.size)
-                auth[0] = 0x01
-                auth[1] = uBytes.size.toByte()
-                System.arraycopy(uBytes, 0, auth, 2, uBytes.size)
-                auth[2 + uBytes.size] = pBytes.size.toByte()
-                System.arraycopy(pBytes, 0, auth, 3 + uBytes.size, pBytes.size)
-                out.write(auth)
-                out.flush()
-                val authResp = ByteArray(2)
-                if (!readExactBytes(inp, authResp, 2) || authResp[1] != 0x00.toByte()) {
-                    lastErr = "socks_bad_creds"
-                    continue
-                }
-                val hBytes = host.toByteArray(Charsets.US_ASCII)
-                val connReq = ByteArray(7 + hBytes.size)
-                connReq[0] = 0x05
-                connReq[1] = 0x01 // CONNECT
-                connReq[2] = 0x00
-                connReq[3] = 0x03 // DOMAINNAME
-                connReq[4] = hBytes.size.toByte()
-                System.arraycopy(hBytes, 0, connReq, 5, hBytes.size)
-                connReq[5 + hBytes.size] = 0x01 // port 443 >> 8
-                connReq[6 + hBytes.size] = 0xBB.toByte() // 443 & 0xff
-                out.write(connReq)
-                out.flush()
-                val hdr4 = ByteArray(4)
-                if (!readExactBytes(inp, hdr4, 4) || hdr4[1] != 0x00.toByte()) {
-                    lastErr = "socks_connect_fail"
-                    continue
-                }
-                val skipLen = when (hdr4[3].toInt() and 0xff) {
-                    1 -> 6
-                    4 -> 18
-                    3 -> {
-                        val dl = ByteArray(1)
-                        if (!readExactBytes(inp, dl, 1)) -1 else (dl[0].toInt() and 0xff) + 2
-                    }
-                    else -> -1
-                }
-                if (skipLen < 0 || !readExactBytes(inp, ByteArray(skipLen), skipLen)) {
-                    lastErr = "socks_bnd_eof"
-                    continue
-                }
+                rawSock = openAuthenticatedSocks5TcpSocket(
+                    socksPort = socksPort,
+                    username = tag,
+                    password = password,
+                    host = host,
+                    port = 443,
+                    connectTimeoutMs = 4_000,
+                    soTimeoutMs = 8_000,
+                )
 
                 val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
                 sslSock = (factory.createSocket(rawSock, host, 443, true) as SSLSocket).apply {
