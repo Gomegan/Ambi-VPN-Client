@@ -5,8 +5,8 @@ use rf_vpn_core::backup::{
     apply_backup, build_backup, parse_and_validate_backup, summarize_backup,
 };
 use rf_vpn_core::clash_api::{
-    apply_selector_plan_via_clash, close_connections_for_domain, get_connections, get_proxies_state,
-    ClashProxyEntry,
+    apply_selector_plan_via_clash, close_connections_for_domain, format_group_delays_line,
+    get_connections, get_proxies_state, is_proxied_udp_connection, resolve_clash_chain,
 };
 use rf_vpn_core::geo_update::{read_geo_rules_updated_at, update_rf_geo_databases};
 use rf_vpn_core::models::{
@@ -505,23 +505,6 @@ fn sub_public_view(sub: &SubscriptionEntry) -> SubscriptionPublicView {
 
 fn lock_or_recover<'a, T>(m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn resolve_clash_chain(
-    proxies: &HashMap<String, ClashProxyEntry>,
-    group: &str,
-) -> Option<String> {
-    let mut cur = proxies.get(group)?.now.clone()?;
-    for _ in 0..4 {
-        if let Some(sub) = proxies.get(&cur) {
-            if let Some(ref inner) = sub.now {
-                cur = inner.clone();
-                continue;
-            }
-        }
-        break;
-    }
-    Some(cur)
 }
 
 fn looks_like_raw_proxy_payload(raw: &str) -> bool {
@@ -1393,23 +1376,8 @@ impl AndroidCore {
                             live_route_lines.push(format!("proxy-ai -> {ai_chain}"));
 
                             for grp in ["auto-eu", "auto-udp"] {
-                                if let Some(entry) = proxies.get(grp) {
-                                    let delays: Vec<String> = entry
-                                        .all
-                                        .iter()
-                                        .take(6)
-                                        .filter_map(|member| {
-                                            let d = proxies
-                                                .get(member)
-                                                .and_then(|m| m.history.last())
-                                                .map(|h| h.delay)
-                                                .filter(|&d| d > 0)?;
-                                            Some(format!("{member}:{d}ms"))
-                                        })
-                                        .collect();
-                                    if !delays.is_empty() {
-                                        live_route_lines.push(format!("{grp} delays: {}", delays.join(", ")));
-                                    }
+                                if let Some(line) = format_group_delays_line(&proxies, grp, 12) {
+                                    live_route_lines.push(line);
                                 }
                             }
                         }
@@ -1419,6 +1387,10 @@ impl AndroidCore {
                             let udp_conns = conns
                                 .iter()
                                 .filter(|x| x.metadata.network.eq_ignore_ascii_case("udp"))
+                                .count();
+                            let proxied_udp = conns
+                                .iter()
+                                .filter(|x| is_proxied_udp_connection(x))
                                 .count();
                             let bridge_conns = conns
                                 .iter()
@@ -1431,7 +1403,7 @@ impl AndroidCore {
                                 })
                                 .count();
                             live_route_lines.push(format!(
-                                "Соединения: всего {total_conns}, UDP: {udp_conns}, через Xray-мост: {bridge_conns}"
+                                "Соединения: всего {total_conns}, UDP: {udp_conns} (прокси: {proxied_udp}), через Xray-мост: {bridge_conns}"
                             ));
                         }
                     }
@@ -1439,6 +1411,7 @@ impl AndroidCore {
 
                 let watchdog_path = self.paths.runtime_dir.join("watchdog-diag.json");
                 let mut watchdog_lines = Vec::new();
+                let mut udp_timeline_lines = Vec::new();
                 if let Ok(raw) = fs::read_to_string(&watchdog_path) {
                     if let Ok(wd) = serde_json::from_str::<Value>(&raw) {
                         if let Some(ping_ok) = wd.get("xrayPingOk").and_then(|v| v.as_bool()) {
@@ -1456,6 +1429,13 @@ impl AndroidCore {
                         }
                         if let Some(dem) = wd.get("demoted").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                             watchdog_lines.push(format!("Пониженные узлы (30м): {dem}"));
+                        }
+                        if let Some(arr) = wd.get("udpTimeline").and_then(|v| v.as_array()) {
+                            for item in arr {
+                                if let Some(line) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                                    udp_timeline_lines.push(sanitize_log_line(line));
+                                }
+                            }
                         }
                     }
                 }
@@ -1486,6 +1466,12 @@ impl AndroidCore {
                     format!("{}\n", extra_sections.join("\n"))
                 };
 
+                let udp_timeline_block = if udp_timeline_lines.is_empty() {
+                    "активных UDP-сессий не фиксировалось".to_string()
+                } else {
+                    udp_timeline_lines.join("\n")
+                };
+
                 let report_text = format!(
                     "Ambi Android — Диагностический отчёт\n\
                      Статус: {status_str}\n\
@@ -1496,6 +1482,7 @@ impl AndroidCore {
                      Подписок: {}\n\
                      Xray-мост: {xray_str}\n\
                      {extra_block}\n\
+                     === Мониторинг UDP (12с) и смены сети ===\n{udp_timeline_block}\n\n\
                      === sing-box.log ===\n{}\n\n\
                      === xray.log ===\n{}\n",
                     st.direct_dns,

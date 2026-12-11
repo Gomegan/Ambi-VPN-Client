@@ -230,6 +230,102 @@ pub async fn select_proxy_group(
     Ok(())
 }
 
+/// Resolves a selector/`urltest` outbound tag down to its active leaf outbound tag (up to 4 hops).
+pub fn resolve_clash_chain(
+    proxies: &HashMap<String, ClashProxyEntry>,
+    group: &str,
+) -> Option<String> {
+    let mut cur = proxies.get(group)?.now.clone()?;
+    for _ in 0..4 {
+        if let Some(sub) = proxies.get(&cur) {
+            if let Some(ref inner) = sub.now {
+                cur = inner.clone();
+                continue;
+            }
+        }
+        break;
+    }
+    Some(cur)
+}
+
+fn lookup_member_delay_ms(
+    proxies: &HashMap<String, ClashProxyEntry>,
+    member: &str,
+) -> Option<u64> {
+    if let Some(d) = proxies
+        .get(member)
+        .and_then(|m| m.history.last())
+        .map(|h| h.delay)
+        .filter(|&d| d > 0)
+    {
+        return Some(d);
+    }
+    let leaf = resolve_clash_chain(proxies, member)?;
+    if leaf == member {
+        return None;
+    }
+    proxies
+        .get(&leaf)
+        .and_then(|m| m.history.last())
+        .map(|h| h.delay)
+        .filter(|&d| d > 0)
+}
+
+/// Formats `{group} delays: ...` for diagnostic reports.
+/// Unlike the old `filter_map`, timed-out/untested members (`history` deleted by sing-box on error)
+/// are preserved as `—`, the active `now` member is prefixed with `*` (never clipped by `max_members`),
+/// and the line is always emitted whenever the group exists and has members.
+pub fn format_group_delays_line(
+    proxies: &HashMap<String, ClashProxyEntry>,
+    group: &str,
+    max_members: usize,
+) -> Option<String> {
+    let entry = proxies.get(group)?;
+    if entry.all.is_empty() {
+        return None;
+    }
+    let active = entry.now.as_deref();
+    let limit = max_members.max(1);
+    let mut selected: Vec<&str> = entry
+        .all
+        .iter()
+        .take(limit)
+        .map(String::as_str)
+        .collect();
+    if let Some(act) = active {
+        if !act.is_empty() && !selected.contains(&act) && entry.all.iter().any(|m| m == act) {
+            selected.push(act);
+        }
+    }
+    let formatted: Vec<String> = selected
+        .iter()
+        .map(|&member| {
+            let prefix = if active == Some(member) { "*" } else { "" };
+            match lookup_member_delay_ms(proxies, member) {
+                Some(ms) => format!("{prefix}{member}:{ms}ms"),
+                None => format!("{prefix}{member}:—"),
+            }
+        })
+        .collect();
+    let omitted = entry.all.len().saturating_sub(selected.len());
+    let suffix = if omitted > 0 {
+        format!(" (+{omitted})")
+    } else {
+        String::new()
+    };
+    Some(format!("{group} delays: {}{suffix}", formatted.join(", ")))
+}
+
+/// Returns true when the Clash connection is a proxied UDP session (excluding `direct`, `reject`, `dns-out`).
+pub fn is_proxied_udp_connection(conn: &ClashConnectionInfo) -> bool {
+    conn.metadata.network.eq_ignore_ascii_case("udp")
+        && !conn.chains.is_empty()
+        && conn
+            .chains
+            .iter()
+            .any(|ch| !matches!(ch.as_str(), "direct" | "direct-local" | "reject" | "dns-out"))
+}
+
 /// Switches `proxy-eu`, `proxy-ai`, `proxy-voice`, and `proxy-udp` in-place via Clash API without
 /// restarting TUN, closing stale sockets only on selectors whose active target changed.
 pub async fn apply_selector_plan_via_clash(
@@ -281,34 +377,43 @@ struct DelayProbeResponse {
     delay: u64,
 }
 
-/// Probes a Clash proxy group or outbound via `GET /proxies/{group}/delay` and returns `true`
-/// when sing-box reports a positive latency within `timeout_ms`.
-pub async fn probe_proxy_group_delay(ctrl: &ControlInfo, group: &str, timeout_ms: u64) -> bool {
+/// Probes a Clash proxy group or outbound via `GET /proxies/{group}/delay` and returns the
+/// positive latency in milliseconds within `timeout_ms`, or `None` on timeout/failure.
+pub async fn probe_proxy_delay_ms(
+    ctrl: &ControlInfo,
+    group: &str,
+    timeout_ms: u64,
+) -> Option<u64> {
     let client_timeout_secs = ((timeout_ms / 1000) + 2).max(3);
-    let Ok(client) = build_clash_client(Some(client_timeout_secs)) else {
-        return false;
-    };
+    let client = build_clash_client(Some(client_timeout_secs)).ok()?;
     let url = format!(
         "http://127.0.0.1:{}/proxies/{}/delay?timeout={}&url=https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
         ctrl.clash_port,
         encode_uri_segment(group),
         timeout_ms
     );
-    let Ok(resp) = client
+    let resp = client
         .get(url)
         .bearer_auth(&ctrl.clash_secret)
         .send()
         .await
-    else {
-        return false;
-    };
+        .ok()?;
     if !resp.status().is_success() {
-        return false;
+        return None;
     }
     resp.json::<DelayProbeResponse>()
         .await
-        .map(|d| d.delay > 0)
-        .unwrap_or(false)
+        .ok()
+        .map(|d| d.delay)
+        .filter(|&ms| ms > 0)
+}
+
+/// Probes a Clash proxy group or outbound via `GET /proxies/{group}/delay` and returns `true`
+/// when sing-box reports a positive latency within `timeout_ms`.
+pub async fn probe_proxy_group_delay(ctrl: &ControlInfo, group: &str, timeout_ms: u64) -> bool {
+    probe_proxy_delay_ms(ctrl, group, timeout_ms)
+        .await
+        .is_some()
 }
 
 /// Reads newline-delimited JSON ticks (`{"up":u64,"down":u64}`) from sing-box 1.12 Clash API
@@ -359,5 +464,116 @@ pub async fn stream_clash_traffic<F>(
                 continue;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proxy_entry(
+        proxy_type: &str,
+        now: Option<&str>,
+        all: &[&str],
+        delay: Option<u64>,
+    ) -> ClashProxyEntry {
+        ClashProxyEntry {
+            proxy_type: proxy_type.to_string(),
+            now: now.map(str::to_string),
+            all: all.iter().map(|s| (*s).to_string()).collect(),
+            history: delay
+                .map(|d| vec![ClashDelayHistoryEntry { delay: d }])
+                .unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn format_group_delays_preserves_untested_zero_and_active_beyond_cap() {
+        let mut proxies = HashMap::new();
+        proxies.insert(
+            "auto-udp".to_string(),
+            proxy_entry(
+                "URLTest",
+                Some("DE-Fallback"),
+                &["HY2-A", "HY2-B", "NL-Main", "DE-Fallback"],
+                None,
+            ),
+        );
+        proxies.insert("HY2-A".to_string(), proxy_entry("Hysteria2", None, &[], None));
+        proxies.insert(
+            "HY2-B".to_string(),
+            proxy_entry("Hysteria2", None, &[], Some(0)),
+        );
+        proxies.insert(
+            "NL-Main".to_string(),
+            proxy_entry("VLESS", None, &[], Some(138)),
+        );
+        proxies.insert(
+            "DE-Fallback".to_string(),
+            proxy_entry("VLESS", None, &[], Some(112)),
+        );
+
+        let line = format_group_delays_line(&proxies, "auto-udp", 2).expect("line must exist");
+        assert_eq!(
+            line,
+            "auto-udp delays: HY2-A:—, HY2-B:—, *DE-Fallback:112ms (+1)"
+        );
+
+        proxies.get_mut("NL-Main").unwrap().history.clear();
+        proxies.insert(
+            "auto-udp".to_string(),
+            proxy_entry("URLTest", Some("HY2-A"), &["HY2-A", "HY2-B"], None),
+        );
+        let all_missing = format_group_delays_line(&proxies, "auto-udp", 8).unwrap();
+        assert_eq!(all_missing, "auto-udp delays: *HY2-A:—, HY2-B:—");
+    }
+
+    #[test]
+    fn resolve_clash_chain_and_udp_conn_filter() {
+        let mut proxies = HashMap::new();
+        proxies.insert(
+            "proxy-udp".to_string(),
+            proxy_entry("Selector", Some("auto-udp"), &["auto-udp"], None),
+        );
+        proxies.insert(
+            "auto-udp".to_string(),
+            proxy_entry("URLTest", Some("HY2-Node"), &["HY2-Node"], None),
+        );
+        proxies.insert(
+            "HY2-Node".to_string(),
+            proxy_entry("Hysteria2", None, &[], Some(74)),
+        );
+        assert_eq!(
+            resolve_clash_chain(&proxies, "proxy-udp").as_deref(),
+            Some("HY2-Node")
+        );
+
+        let proxied_udp = ClashConnectionInfo {
+            id: "1".to_string(),
+            upload: 100,
+            download: 200,
+            start: None,
+            metadata: ClashMetadataInfo {
+                network: "udp".to_string(),
+                host: None,
+                destination_ip: None,
+                destination_port: Some("9339".to_string()),
+            },
+            chains: vec!["HY2-Node".to_string(), "auto-udp".to_string(), "proxy-udp".to_string()],
+        };
+        let direct_udp = ClashConnectionInfo {
+            chains: vec!["direct".to_string()],
+            ..proxied_udp.clone()
+        };
+        let tcp_proxy = ClashConnectionInfo {
+            metadata: ClashMetadataInfo {
+                network: "tcp".to_string(),
+                ..proxied_udp.metadata.clone()
+            },
+            ..proxied_udp.clone()
+        };
+        assert!(is_proxied_udp_connection(&proxied_udp));
+        assert!(!is_proxied_udp_connection(&direct_udp));
+        assert!(!is_proxied_udp_connection(&tcp_proxy));
     }
 }

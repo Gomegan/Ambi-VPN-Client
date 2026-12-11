@@ -14,7 +14,8 @@ use rf_vpn_core::backup::{
 };
 use rf_vpn_core::clash_api::{
     apply_selector_plan_via_clash, close_connections_by_chains, close_connections_for_domain,
-    get_connections, get_proxies_state, probe_proxy_group_delay, select_proxy_group,
+    format_group_delays_line, get_connections, get_proxies_state, is_proxied_udp_connection,
+    probe_proxy_delay_ms, probe_proxy_group_delay, resolve_clash_chain, select_proxy_group,
 };
 use rf_vpn_core::conflicts::{detect_tun_conflicts, resolve_conflicts_system, ConflictReport};
 use rf_vpn_core::geo_update::{read_geo_rules_updated_at, update_rf_geo_databases};
@@ -49,6 +50,7 @@ use rf_vpn_core::updater::{
     ReleaseAssetKind, UpdateInfo,
 };
 use rf_vpn_core::win_net::{clear_system_proxy, detect_physical_nic, is_elevated, open_url_smart};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -183,6 +185,8 @@ pub struct SharedApp {
     pub traffic_stats: Mutex<(u64, u64)>,
     pub failover_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub auto_failover_bypass: AtomicBool,
+    pub udp_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    pub udp_timeline: Mutex<VecDeque<String>>,
     pub app_icons_cache: Mutex<AppIconCache>,
     pub adapter_summary_cache: Mutex<Option<String>>,
     pub service_available_cache: Mutex<Option<(Instant, bool)>>,
@@ -381,24 +385,10 @@ pub async fn refresh_clash_resolved_routes(shared: &SharedApp, ctrl: &ControlInf
         return;
     };
 
-    let resolve_chain = |group: &str| -> Option<String> {
-        let mut cur = proxies.get(group)?.now.clone()?;
-        for _ in 0..3 {
-            if let Some(sub) = proxies.get(&cur) {
-                if let Some(ref inner) = sub.now {
-                    cur = inner.clone();
-                    continue;
-                }
-            }
-            break;
-        }
-        Some(cur)
-    };
-
     let cache = ResolvedRoutesCache {
-        eu_now: resolve_chain("proxy-eu"),
-        ai_now: resolve_chain("proxy-ai"),
-        udp_now: resolve_chain("proxy-udp"),
+        eu_now: resolve_clash_chain(&proxies, "proxy-eu"),
+        ai_now: resolve_clash_chain(&proxies, "proxy-ai"),
+        udp_now: resolve_clash_chain(&proxies, "proxy-udp"),
     };
     *lock_or_recover(&shared.resolved_routes) = cache;
 }
@@ -475,6 +465,7 @@ pub async fn connect_vpn_with_conflict_plan(
             (s, m)
         };
         sh_block.auto_failover_bypass.store(false, Ordering::SeqCst);
+        lock_or_recover(&sh_block.udp_timeline).clear();
         if read_active_control(&sh_block.paths).is_some() {
             stop_active(&sh_block.paths)?;
             std::thread::sleep(Duration::from_millis(200));
@@ -610,6 +601,9 @@ pub async fn disconnect_vpn(shared: Arc<SharedApp>) -> Result<(), String> {
         if let Some(prev) = lock_or_recover(&sh_block.failover_cancel).take() {
             prev.store(true, Ordering::SeqCst);
         }
+        if let Some(prev) = lock_or_recover(&sh_block.udp_cancel).take() {
+            prev.store(true, Ordering::SeqCst);
+        }
         stop_res
     })
     .await
@@ -621,11 +615,154 @@ pub async fn disconnect_vpn(shared: Arc<SharedApp>) -> Result<(), String> {
     res
 }
 
+fn format_utc_hms_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+fn push_udp_timeline(shared: &SharedApp, event: String) {
+    let line = format!("[{}] {event}", format_utc_hms_now());
+    let mut guard = lock_or_recover(&shared.udp_timeline);
+    guard.push_back(line);
+    while guard.len() > 60 {
+        guard.pop_front();
+    }
+}
+
 pub fn stop_auto_failover_watcher(shared: &SharedApp) {
     if let Some(prev) = lock_or_recover(&shared.failover_cancel).take() {
         prev.store(true, Ordering::SeqCst);
     }
     shared.auto_failover_bypass.store(false, Ordering::SeqCst);
+}
+
+pub fn stop_udp_telemetry_watcher(shared: &SharedApp) {
+    if let Some(prev) = lock_or_recover(&shared.udp_cancel).take() {
+        prev.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) {
+    {
+        let guard = lock_or_recover(&shared.udp_cancel);
+        if guard.is_some() {
+            return;
+        }
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    *lock_or_recover(&shared.udp_cancel) = Some(Arc::clone(&cancel));
+
+    let ctrl_c = ctrl.clone();
+    let sh = Arc::clone(shared);
+    tokio::spawn(async move {
+        let describe_nic = || {
+            detect_physical_nic()
+                .ok()
+                .map(|n| format!("{} (#{}, {})", n.alias, n.interface_index, n.description))
+        };
+        let mut last_nic: Option<String> = describe_nic();
+        let mut last_leaf: Option<String> = None;
+        let mut last_bytes: Option<(u64, u64)> = None;
+        let mut udp_active = false;
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        while !cancel.load(Ordering::Relaxed) && !sh.exit_requested.load(Ordering::Relaxed) {
+            let cur_nic = describe_nic();
+            if let (Some(prev), Some(cur)) = (last_nic.as_deref(), cur_nic.as_deref()) {
+                if prev != cur {
+                    push_udp_timeline(&sh, format!("NET_CHANGE: {prev} -> {cur}"));
+                }
+            }
+            if cur_nic.is_some() {
+                last_nic = cur_nic;
+            }
+
+            if let Ok(conns) = get_connections(&ctrl_c).await {
+                let mut proxied_udp_count = 0usize;
+                let mut rx_bytes = 0u64;
+                let mut tx_bytes = 0u64;
+                for c in &conns {
+                    if is_proxied_udp_connection(c) {
+                        proxied_udp_count += 1;
+                        rx_bytes = rx_bytes.saturating_add(c.download);
+                        tx_bytes = tx_bytes.saturating_add(c.upload);
+                    }
+                }
+                if proxied_udp_count > 0 {
+                    let proxies_opt = get_proxies_state(&ctrl_c).await.ok();
+                    let udp_now = proxies_opt
+                        .as_ref()
+                        .and_then(|p| p.get("proxy-udp"))
+                        .and_then(|e| e.now.clone())
+                        .unwrap_or_default();
+                    let leaf = proxies_opt
+                        .as_ref()
+                        .and_then(|p| {
+                            resolve_clash_chain(p, "proxy-udp")
+                                .or_else(|| resolve_clash_chain(p, "proxy-eu"))
+                        })
+                        .unwrap_or_else(|| "proxy-udp".to_string());
+                    let (drx_kb, dtx_kb) = match last_bytes {
+                        Some((prx, ptx)) if rx_bytes >= prx && tx_bytes >= ptx => {
+                            ((rx_bytes - prx) / 1024, (tx_bytes - ptx) / 1024)
+                        }
+                        _ => (rx_bytes / 1024, tx_bytes / 1024),
+                    };
+                    last_bytes = Some((rx_bytes, tx_bytes));
+                    if let Some(ref prev_l) = last_leaf {
+                        if prev_l != &leaf {
+                            push_udp_timeline(
+                                &sh,
+                                format!(
+                                    "ROUTE_CHANGE: {prev_l} -> {leaf} (proxy-udp={})",
+                                    if udp_now.is_empty() { &leaf } else { &udp_now }
+                                ),
+                            );
+                        }
+                    }
+                    last_leaf = Some(leaf.clone());
+                    let rtt_str = match probe_proxy_delay_ms(&ctrl_c, &leaf, 3500).await {
+                        Some(ms) => format!("{ms}ms"),
+                        None => "timeout".to_string(),
+                    };
+                    let via = if !udp_now.is_empty() && udp_now != leaf {
+                        format!(" [{udp_now}]")
+                    } else {
+                        String::new()
+                    };
+                    push_udp_timeline(
+                        &sh,
+                        format!(
+                            "UDP({proxied_udp_count}x) -> {leaf}{via}: {rtt_str} (+rx={drx_kb}KB, +tx={dtx_kb}KB)"
+                        ),
+                    );
+                    udp_active = true;
+                } else if udp_active {
+                    push_udp_timeline(&sh, "UDP завершён".to_string());
+                    udp_active = false;
+                    last_bytes = None;
+                    last_leaf = None;
+                }
+            }
+
+            for _ in 0..12 {
+                if cancel.load(Ordering::Relaxed) || sh.exit_requested.load(Ordering::Relaxed) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        *lock_or_recover(&sh.udp_cancel) = None;
+    });
 }
 
 pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) {
@@ -869,16 +1006,8 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                         continue;
                                     }
                                     // Resolve active leaf node
-                                    let mut cur_leaf = sel_entry.now.clone().unwrap_or_default();
-                                    for _ in 0..3 {
-                                        if let Some(sub) = proxies.get(&cur_leaf) {
-                                            if let Some(ref inner) = sub.now {
-                                                cur_leaf = inner.clone();
-                                                continue;
-                                            }
-                                        }
-                                        break;
-                                    }
+                                    let cur_leaf = resolve_clash_chain(&proxies, sel_name)
+                                        .unwrap_or_default();
                                     if cur_leaf.is_empty()
                                         || cur_leaf == "direct"
                                         || cur_leaf == "auto-bypass"
@@ -2129,38 +2258,34 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
     }
     if let (Some(ref c), Ok(handle)) = (&ctrl, tokio::runtime::Handle::try_current()) {
         if let Ok(proxies) = handle.block_on(get_proxies_state(c)) {
-            let resolve_p = |g: &str| -> Option<String> {
-                let mut cur = proxies.get(g)?.now.clone()?;
-                for _ in 0..3 {
-                    if let Some(sub) = proxies.get(&cur) {
-                        if let Some(ref inner) = sub.now {
-                            cur = inner.clone();
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                Some(cur)
-            };
-            if let Some(eu) = resolve_p("proxy-eu") {
+            if let Some(eu) = resolve_clash_chain(&proxies, "proxy-eu") {
                 let sel = proxies.get("proxy-eu").and_then(|e| e.now.as_deref()).unwrap_or("—");
                 live_lines.push(format!("proxy-eu ({sel}) -> {}", describe_node(&eu)));
             }
             if let Some(aeu) = proxies.get("auto-eu").and_then(|e| e.now.as_deref()) {
                 live_lines.push(format!("auto-eu -> now: {}", describe_node(aeu)));
             }
-            if let Some(udp) = resolve_p("proxy-udp") {
+            if let Some(udp) = resolve_clash_chain(&proxies, "proxy-udp") {
                 let sel = proxies.get("proxy-udp").and_then(|e| e.now.as_deref()).unwrap_or("—");
                 live_lines.push(format!("proxy-udp ({sel}) -> {}", describe_node(&udp)));
             }
             if let Some(audp) = proxies.get("auto-udp").and_then(|e| e.now.as_deref()) {
                 live_lines.push(format!("auto-udp -> now: {}", describe_node(audp)));
             }
+            for grp in ["auto-eu", "auto-udp"] {
+                if let Some(line) = format_group_delays_line(&proxies, grp, 12) {
+                    live_lines.push(line);
+                }
+            }
         }
         if let Ok(conns) = handle.block_on(get_connections(c)) {
             let udp_cnt = conns
                 .iter()
                 .filter(|x| x.metadata.network.eq_ignore_ascii_case("udp"))
+                .count();
+            let proxied_udp = conns
+                .iter()
+                .filter(|x| is_proxied_udp_connection(x))
                 .count();
             let br_cnt = conns
                 .iter()
@@ -2173,7 +2298,7 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
                 })
                 .count();
             live_lines.push(format!(
-                "Соединения: всего {}, UDP: {udp_cnt}, через Xray-мост: {br_cnt}",
+                "Соединения: всего {}, UDP: {udp_cnt} (прокси: {proxied_udp}), через Xray-мост: {br_cnt}",
                 conns.len()
             ));
         }
@@ -2182,6 +2307,14 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
         String::new()
     } else {
         format!("{}\n", live_lines.join("\n"))
+    };
+    let udp_timeline_block = {
+        let guard = lock_or_recover(&shared.udp_timeline);
+        if guard.is_empty() {
+            "активных UDP-сессий не фиксировалось".to_string()
+        } else {
+            guard.iter().cloned().collect::<Vec<_>>().join("\n")
+        }
     };
 
     let adapter = detect_physical_nic()
@@ -2217,6 +2350,7 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
          PID раннера: {}\n\
          Xray-мост: {}\n\
          {extra_block}\n\
+         === Мониторинг UDP (12с) и смены сети ===\n{udp_timeline_block}\n\n\
          === runner.log ===\n{}\n\n\
          === sing-box.log ===\n{}\n\n\
          === xray.log ===\n{}\n",

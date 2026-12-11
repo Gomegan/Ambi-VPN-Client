@@ -24,8 +24,9 @@ use controller::{
     set_direct_dns_impl, set_minimize_to_tray_impl, set_mode_impl, set_node_role_impl,
     set_route_policy_impl, set_stack_impl, set_sub_update_interval_hours_impl,
     start_auto_failover_watcher, start_ping_scan_impl, start_primary_scan_impl,
-    start_reserve_scan_impl, start_single_speed_test_impl, stop_auto_failover_watcher,
-    stop_scan_impl, toggle_app_rule_impl, try_classify_clipboard_subscription, uninstall_ambi_impl,
+    start_reserve_scan_impl, start_single_speed_test_impl, start_udp_telemetry_watcher,
+    stop_auto_failover_watcher, stop_scan_impl, stop_udp_telemetry_watcher, toggle_app_rule_impl,
+    try_classify_clipboard_subscription, uninstall_ambi_impl,
     update_rf_geo_databases_impl, update_subscription_settings_impl, AppSnapshot,
     ResolvedRoutesCache, SharedApp, APP_VERSION,
 };
@@ -46,6 +47,7 @@ use rf_vpn_core::updater::UpdateInfo;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -87,6 +89,7 @@ fn read_file_mtime(path: &std::path::Path) -> Option<SystemTime> {
 
 fn ensure_traffic_and_failover(shared: &Arc<SharedApp>, ctrl: &ControlInfo) {
     start_auto_failover_watcher(shared, ctrl);
+    start_udp_telemetry_watcher(shared, ctrl);
     {
         let guard = lock_or_recover(&shared.traffic_cancel);
         if guard.is_some() {
@@ -114,6 +117,7 @@ fn stop_traffic_watcher(shared: &SharedApp) {
     }
     *lock_or_recover(&shared.traffic_stats) = (0, 0);
     stop_auto_failover_watcher(shared);
+    stop_udp_telemetry_watcher(shared);
 }
 
 async fn refresh_and_build_snapshot(shared: Arc<SharedApp>) -> AppSnapshot {
@@ -998,6 +1002,8 @@ fn main() {
         traffic_stats: Mutex::new((0, 0)),
         failover_cancel: Mutex::new(None),
         auto_failover_bypass: AtomicBool::new(false),
+        udp_cancel: Mutex::new(None),
+        udp_timeline: Mutex::new(VecDeque::new()),
         app_icons_cache: Mutex::new(AppIconCache::new()),
         adapter_summary_cache: Mutex::new(None),
         service_available_cache: Mutex::new(None),
