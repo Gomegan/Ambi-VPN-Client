@@ -283,6 +283,7 @@ type ifaceSnapshot struct {
 
 type ambiPlatform struct {
 	mu         sync.Mutex
+	isVpnMode  bool
 	tunFd      int32
 	tunTaken   bool
 	logFile    *os.File
@@ -575,10 +576,10 @@ func (p *ambiPlatform) UsePlatformAutoDetectInterfaceControl() bool {
 
 func (p *ambiPlatform) AutoDetectInterfaceControl(fd int32) error {
 	p.mu.Lock()
-	tunFd := p.tunFd
+	isVpn := p.isVpnMode
 	netHandle := p.iface.netHandle
 	p.mu.Unlock()
-	if tunFd < 0 {
+	if !isVpn {
 		// Scan-only or local proxy mode without an active VpnService instance:
 		// bind only outbound sockets to the active physical network so local 127.0.0.1
 		// listeners and bridge dials remain untouched.
@@ -855,7 +856,9 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeStartBytes(
 
 	stopActiveSingboxLocked()
 
-	// Duplicate TUN fd so libbox owns its own fd independent of Android ParcelFileDescriptor.
+	// Duplicate TUN fd for the duration of svc.Start(); libbox internally calls dup() inside OpenTun
+	// without closing the returned fd, so we MUST close our temporary dupFd as soon as Start() returns
+	// to avoid leaking an open /dev/tun fd across reconnects.
 	tunFd := int32(-1)
 	if rawTunFd >= 0 {
 		dupFd, err := syscall.Dup(rawTunFd)
@@ -863,6 +866,9 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeStartBytes(
 			return jBytesString(env, "dup tun fd failed: "+err.Error())
 		}
 		syscall.CloseOnExec(dupFd)
+		defer func(fd int) {
+			_ = syscall.Close(fd)
+		}(dupFd)
 		tunFd = int32(dupFd)
 	}
 
@@ -879,24 +885,18 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeStartBytes(
 	svcMu.Unlock()
 
 	plat := &ambiPlatform{
-		tunFd:   tunFd,
-		logFile: logFile,
-		iface:   snap,
+		isVpnMode: rawTunFd >= 0,
+		tunFd:     tunFd,
+		logFile:   logFile,
+		iface:     snap,
 	}
 
-	cleanupUnused := func() {
+	cleanupOnFail := func() {
 		plat.mu.Lock()
-		unusedFd := int32(-1)
-		if plat.tunFd >= 0 && !plat.tunTaken {
-			unusedFd = plat.tunFd
-			plat.tunFd = -1
-		}
+		plat.tunFd = -1
 		f := plat.logFile
 		plat.logFile = nil
 		plat.mu.Unlock()
-		if unusedFd >= 0 {
-			_ = syscall.Close(int(unusedFd))
-		}
 		if f != nil {
 			_ = f.Close()
 		}
@@ -904,14 +904,17 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeStartBytes(
 
 	svc, err := libbox.NewService(cfgJson, plat)
 	if err != nil {
-		cleanupUnused()
+		cleanupOnFail()
 		return jBytesString(env, err.Error())
 	}
 	if err := svc.Start(); err != nil {
 		_ = svc.Close()
-		cleanupUnused()
+		cleanupOnFail()
 		return jBytesString(env, err.Error())
 	}
+	plat.mu.Lock()
+	plat.tunFd = -1
+	plat.mu.Unlock()
 
 	svcMu.Lock()
 	activeSvc = svc
@@ -940,15 +943,8 @@ func stopActiveSingboxLocked() string {
 		f := plat.logFile
 		plat.logFile = nil
 		plat.ifListener = nil
-		unusedFd := int32(-1)
-		if plat.tunFd >= 0 && !plat.tunTaken {
-			unusedFd = plat.tunFd
-			plat.tunFd = -1
-		}
+		plat.tunFd = -1
 		plat.mu.Unlock()
-		if unusedFd >= 0 {
-			_ = syscall.Close(int(unusedFd))
-		}
 		if f != nil {
 			_ = f.Close()
 		}

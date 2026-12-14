@@ -767,13 +767,6 @@ private fun AmbiAppShell(
                     availableUpdate = availableUpdate,
                     updateChecking = updateChecking,
                     updateInstalling = updateInstalling,
-                    onSetStack = { stack ->
-                        val dns = snapshot?.directDns ?: "77.88.8.8"
-                        scope.launch {
-                            runCatching { repository.updateSettings(directDns = dns, stack = stack) }
-                                .onFailure { showToast(it.message ?: "Ошибка сохранения") }
-                        }
-                    },
                     onSaveDirectDns = { dns ->
                         scope.launch {
                             runCatching { repository.updateSettings(directDns = dns) }

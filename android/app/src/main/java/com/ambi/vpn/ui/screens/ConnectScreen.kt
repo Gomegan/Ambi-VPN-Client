@@ -337,7 +337,7 @@ fun ConnectScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "Старые замеры скорости не учитываются в v1.0.11 — запустите «Пинг и скорость» во вкладке «Серверы».",
+                        text = "Старые замеры скорости не учитываются в v1.0.11+ — запустите «Пинг и скорость» во вкладке «Серверы».",
                         color = AmbiColors.AmberText,
                         fontSize = 12.sp,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),

@@ -40,7 +40,6 @@ import com.ambi.vpn.core.AndroidUpdateInfo
 import com.ambi.vpn.core.AppSnapshot
 import com.ambi.vpn.core.DiagnosticsReport
 import com.ambi.vpn.core.RuleAssetsSeeder
-import com.ambi.vpn.core.TunStacks
 import com.ambi.vpn.ui.modals.ambiFieldColors
 import com.ambi.vpn.ui.theme.AmbiButton
 import com.ambi.vpn.ui.theme.AmbiButtonKind
@@ -71,7 +70,6 @@ fun SettingsScreen(
     availableUpdate: AndroidUpdateInfo?,
     updateChecking: Boolean,
     updateInstalling: Boolean,
-    onSetStack: (String) -> Unit,
     onSaveDirectDns: (String) -> Unit,
     onSaveHwid: (String) -> Unit,
     onSetAutoConnect: (Boolean) -> Unit,
@@ -274,20 +272,23 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Стек TUN",
+                            fontSize = 13.5.sp,
+                            color = AmbiColors.TextPrimary,
+                        )
+                        Text(
+                            text = "Userspace-стек gVisor для стабильной работы Android VpnService",
+                            fontSize = 12.sp,
+                            color = AmbiColors.TextSecondary,
+                        )
+                    }
                     Text(
-                        text = "Стек TUN",
-                        fontSize = 13.5.sp,
-                        color = AmbiColors.TextPrimary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    AmbiSegmentedControl(
-                        items = listOf(
-                            TunStacks.GVISOR to "gVisor",
-                            TunStacks.MIXED to "Mixed",
-                        ),
-                        selected = snapshot.stack,
-                        onSelect = onSetStack,
-                        modifier = Modifier.width(156.dp),
+                        text = "gVisor",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = AmbiColors.TextSecondary,
                     )
                 }
 

@@ -391,7 +391,11 @@ impl AndroidCore {
             .map_err(|e| format!("Не удалось создать Tokio runtime: {e}"))?;
         let scanner = ScannerManager::new();
         {
-            let st = load_state(&paths);
+            let mut st = load_state(&paths);
+            if st.stack != TunStack::Gvisor {
+                st.stack = TunStack::Gvisor;
+                let _ = save_state(&paths, &st);
+            }
             scanner.load_cached_results(&paths, &st);
         }
         Ok(Self {
@@ -1037,9 +1041,9 @@ impl AndroidCore {
                 let _g = lock_or_recover(&self.state_lock);
                 let mut s = load_state(&self.paths);
                 s.direct_dns = valid_dns;
-                if let Some(st) = stack {
-                    s.stack = st;
-                }
+                // Android VpnService always uses gVisor (Mixed TCP NAT fails under non-root per-app UID routing).
+                let _ = stack;
+                s.stack = TunStack::Gvisor;
                 if let Some(hwid) = valid_hwid {
                     s.device_hwid = hwid;
                 }
@@ -1126,7 +1130,12 @@ impl AndroidCore {
                 let summary = {
                     let _g = lock_or_recover(&self.state_lock);
                     let mut state = load_state(&self.paths);
-                    apply_backup(&self.paths, &mut state, &parsed)?
+                    let res = apply_backup(&self.paths, &mut state, &parsed)?;
+                    if state.stack != TunStack::Gvisor {
+                        state.stack = TunStack::Gvisor;
+                        save_state(&self.paths, &state)?;
+                    }
+                    res
                 };
                 let info = summarize_backup(&parsed);
                 Ok(json!({

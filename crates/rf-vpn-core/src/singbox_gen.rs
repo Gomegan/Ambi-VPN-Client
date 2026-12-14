@@ -419,7 +419,7 @@ pub fn build_selector_plan_with_cache(
     let mut all_active_tags: Vec<String> = Vec::new();
     let mut non_bypass_active_tags: Vec<String> = Vec::new();
     let mut primary_non_bypass_tags: Vec<String> = Vec::new();
-    let mut primary_regular_non_tiktok_tags: Vec<String> = Vec::new();
+    let mut primary_regular_non_specialty_tags: Vec<String> = Vec::new();
     let mut eu_urltest_tags: Vec<String> = Vec::new();
     let mut bypass_urltest_tags: Vec<String> = Vec::new();
     let mut all_bypass_tags: Vec<String> = Vec::new();
@@ -428,27 +428,31 @@ pub fn build_selector_plan_with_cache(
     let mut primary_voice_tags: Vec<String> = Vec::new();
     let mut all_voice_tags: Vec<String> = Vec::new();
 
+    let node_by_tag: HashMap<&str, &Node> = nodes
+        .iter()
+        .map(|n| (n.tag.as_str(), n))
+        .collect();
+
     for node in nodes {
         if node.role == NodeRole::Direct {
             continue;
         }
         let sb_tag = node.tag.clone();
-        let is_tiktok = node.name.to_lowercase().contains("tiktok")
-            || sb_tag.to_lowercase().contains("tiktok");
+        let is_specialty = node.is_specialty_auto_excluded();
         all_active_tags.push(sb_tag.clone());
         if node.role != NodeRole::Bypass {
             non_bypass_active_tags.push(sb_tag.clone());
             if !node.is_reserve {
                 primary_non_bypass_tags.push(sb_tag.clone());
-                if !is_tiktok {
-                    primary_regular_non_tiktok_tags.push(sb_tag.clone());
+                if !is_specialty {
+                    primary_regular_non_specialty_tags.push(sb_tag.clone());
                 }
             }
         }
 
         match node.role {
             NodeRole::Eu => {
-                if !is_tiktok && !node.is_reserve {
+                if !is_specialty && !node.is_reserve {
                     eu_urltest_tags.push(sb_tag);
                 }
             }
@@ -478,10 +482,16 @@ pub fn build_selector_plan_with_cache(
         return Err("Нет ни одного активного прокси-узла (все узлы помечены как Direct)".to_string());
     }
 
+    let is_tag_specialty = |tag: &str| {
+        node_by_tag
+            .get(tag)
+            .is_some_and(|n| n.is_specialty_auto_excluded())
+    };
+
     if eu_urltest_tags.is_empty() {
         eu_urltest_tags = primary_non_bypass_tags
             .iter()
-            .filter(|t| !t.to_lowercase().contains("tiktok"))
+            .filter(|t| !is_tag_specialty(t))
             .cloned()
             .collect();
         if eu_urltest_tags.is_empty() {
@@ -490,7 +500,7 @@ pub fn build_selector_plan_with_cache(
         if eu_urltest_tags.is_empty() {
             eu_urltest_tags = non_bypass_active_tags
                 .iter()
-                .filter(|t| !t.to_lowercase().contains("tiktok"))
+                .filter(|t| !is_tag_specialty(t))
                 .cloned()
                 .collect();
         }
@@ -502,12 +512,8 @@ pub fn build_selector_plan_with_cache(
     let has_auto_eu = !eu_urltest_tags.is_empty();
     let has_auto_bypass = !bypass_urltest_tags.is_empty();
 
-    let node_by_tag: HashMap<&str, &Node> = nodes
-        .iter()
-        .map(|n| (n.tag.as_str(), n))
-        .collect();
     let ai_urltest_tags: Vec<String> = if let Some(cache) = scan_cache {
-        let gemini_ok: Vec<String> = primary_regular_non_tiktok_tags
+        let gemini_ok: Vec<String> = primary_regular_non_specialty_tags
             .iter()
             .filter(|tag| {
                 node_by_tag
@@ -527,7 +533,7 @@ pub fn build_selector_plan_with_cache(
         if !gemini_ok.is_empty() {
             gemini_ok
         } else {
-            let openai_ok: Vec<String> = primary_regular_non_tiktok_tags
+            let openai_ok: Vec<String> = primary_regular_non_specialty_tags
                 .iter()
                 .filter(|tag| {
                     node_by_tag
@@ -629,8 +635,8 @@ pub fn build_selector_plan_with_cache(
         push_unique_with_set(&mut voice_outbounds, &mut voice_seen, t.clone());
     }
 
-    let udp_base_pool = if !primary_regular_non_tiktok_tags.is_empty() {
-        &primary_regular_non_tiktok_tags
+    let udp_base_pool = if !primary_regular_non_specialty_tags.is_empty() {
+        &primary_regular_non_specialty_tags
     } else if !primary_non_bypass_tags.is_empty() {
         &primary_non_bypass_tags
     } else {
@@ -1314,11 +1320,15 @@ fn generate_singbox_config_inner(
             ConfigTarget::Android => json!({
                 "type": "tun",
                 "tag": "tun-in",
-                "address": ["172.19.10.1/30", "fdfe:dcba:9876::1/126"],
+                "address": ["172.19.10.1/30"],
                 "mtu": 1480,
                 "auto_route": false,
                 "strict_route": false,
-                "stack": stack_str
+                // Always use gVisor on unprivileged Android VpnService: Mixed/System TCP NAT
+                // requires SO_BINDTODEVICE(tun0) which fails with EPERM without root, causing
+                // netd per-UID policy routing in VariantA to drop SYN-ACK replies from Ambi's UID.
+                // UDP inside Mixed already used gVisor anyway, so pure gVisor loses zero UDP perf.
+                "stack": "gvisor"
             }),
         };
         inbounds.insert(0, tun_inbound);
@@ -1451,9 +1461,8 @@ fn generate_singbox_config_inner(
             srv
         }
         ConfigTarget::Android => json!({
-            "type": "udp",
-            "tag": "dns-direct",
-            "server": direct_dns_ip
+            "type": "local",
+            "tag": "dns-direct"
         }),
     };
 
@@ -1477,7 +1486,8 @@ fn generate_singbox_config_inner(
         json!({"action": "sniff"}),
         json!({"protocol": "dns", "action": "hijack-dns"}),
         // Reject Android netd / OS Opportunistic DoT probes on virtual TUN DNS and localhost
-        // before `ip_is_private -> direct`, and reject all DoT (port 853) so DNS uses hijacked resolvers.
+        // before `ip_is_private -> direct`. Do NOT globally reject external TCP/UDP:853 or
+        // Android's Private DNS (strict DoT mode) breaks all name resolution on the device.
         json!({
             "ip_cidr": ["172.19.10.0/30", "fdfe:dcba:9876::/126"],
             "port": [853],
@@ -1485,11 +1495,6 @@ fn generate_singbox_config_inner(
         }),
         json!({
             "ip_cidr": ["127.0.0.0/8"],
-            "network": ["tcp", "udp"],
-            "port": [853],
-            "action": "reject"
-        }),
-        json!({
             "network": ["tcp", "udp"],
             "port": [853],
             "action": "reject"
@@ -2301,6 +2306,95 @@ mod tests {
     }
 
     #[test]
+    fn auto_eu_and_udp_exclude_youtube_noads_specialty_nodes_when_regular_eu_exist() {
+        let mk_node_ext = |id: &str, tag: &str, name: &str, display_name: &str, bridge: bool| Node {
+            id: id.into(),
+            key: tag.into(),
+            tag: tag.into(),
+            name: name.into(),
+            display_name: display_name.into(),
+            country_code: "EU".into(),
+            country_name_ru: "Европа".into(),
+            subscription_id: "sub1".into(),
+            subscription_name: "Sub 1".into(),
+            is_reserve: false,
+            server: "example.com".into(),
+            port: 443,
+            auto_role: NodeRole::Eu,
+            role: NodeRole::Eu,
+            protocol: "vless".into(),
+            needs_xray_bridge: bridge,
+            bridge_reason: if bridge {
+                Some("reality_finalmask".into())
+            } else {
+                None
+            },
+            insecure_tls: false,
+            backend: NodeBackend::SingBox(json!({ "type": "vless", "tag": tag })),
+        };
+
+        // Even when the Albania YouTube-no-ads relay is native sing-box (bridge=false)
+        // and regular EU servers go through Xray bridge (bridge=true), auto-eu and auto-udp
+        // must NOT pick the specialty YouTube-no-ads node while regular EU nodes exist.
+        let nodes = vec![
+            mk_node_ext(
+                "n1",
+                "EU-albaniya-YouTube-bez-reklamy",
+                "🇦🇱 Албания · YouTube без рекламы",
+                "Албания · без рекламы",
+                false,
+            ),
+            mk_node_ext(
+                "n2",
+                "EU-no-ads-relay",
+                "No-Ads Video Relay",
+                "Европа · без рекламы",
+                false,
+            ),
+            mk_node_ext("n3", "DE-germaniya", "🇩🇪 Германия", "Германия", true),
+            mk_node_ext("n4", "NL-niderlandy", "🇳🇱 Нидерланды", "Нидерланды", true),
+        ];
+
+        let plan = build_selector_plan_with_cache(&nodes, &AppState::default(), None).unwrap();
+        assert!(plan.auto_mode_active);
+        assert!(!plan
+            .auto_eu_tags
+            .contains(&"EU-albaniya-YouTube-bez-reklamy".to_string()));
+        assert!(!plan.auto_eu_tags.contains(&"EU-no-ads-relay".to_string()));
+        assert!(!plan
+            .auto_udp_tags
+            .contains(&"EU-albaniya-YouTube-bez-reklamy".to_string()));
+        assert!(plan.auto_eu_tags.contains(&"DE-germaniya".to_string()));
+        assert!(plan.auto_eu_tags.contains(&"NL-niderlandy".to_string()));
+        // Specialty nodes remain selectable manually in proxy-eu outbounds.
+        assert!(plan
+            .eu_outbounds
+            .contains(&"EU-albaniya-YouTube-bez-reklamy".to_string()));
+
+        // Manual selection of a specialty node must still work.
+        let manual_state = AppState {
+            selected_main_tag: Some("EU-albaniya-YouTube-bez-reklamy".into()),
+            ..AppState::default()
+        };
+        let manual_plan = build_selector_plan_with_cache(&nodes, &manual_state, None).unwrap();
+        assert!(!manual_plan.auto_mode_active);
+        assert_eq!(manual_plan.eu_target, "EU-albaniya-YouTube-bez-reklamy");
+
+        // Fallback: if a subscription has ONLY specialty YouTube-no-ads nodes, auto-eu still works.
+        let only_specialty = vec![nodes[0].clone()];
+        let fallback_plan =
+            build_selector_plan_with_cache(&only_specialty, &AppState::default(), None).unwrap();
+        assert_eq!(
+            fallback_plan.auto_eu_tags,
+            vec!["EU-albaniya-YouTube-bez-reklamy".to_string()]
+        );
+        assert_eq!(
+            fallback_plan.auto_udp_tags,
+            vec!["EU-albaniya-YouTube-bez-reklamy".to_string()]
+        );
+    }
+
+    #[test]
     fn auto_ai_picks_top5_balanced_latency_and_speed_among_gemini_ok_nodes() {
         let mk_ai_metric = |tag: &str, ttfb_ms: u64, mbps: f64, gemini: Option<&str>| {
             NodeScanMetrics {
@@ -2889,6 +2983,47 @@ mod tests {
                 String::from_utf8_lossy(&sb_out.stderr)
             );
         }
+
+        // Never globally reject external port 853 (breaks Android Private DNS / strict DoT).
+        assert!(
+            !route_rules.iter().any(|r| {
+                r["port"] == json!([853])
+                    && r["action"] == "reject"
+                    && r.get("ip_cidr").is_none()
+            }),
+            "must not globally reject external port 853"
+        );
+
+        // Android TUN must remain IPv4-only gVisor with `local` dns-direct (even if state.stack is Mixed)
+        let state_mixed = AppState {
+            stack: TunStack::Mixed,
+            ..state_loop.clone()
+        };
+        let gen_android = generate_singbox_config_android(
+            &tmp,
+            &nodes,
+            &[],
+            &state_mixed,
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+        let android_tun = gen_android.config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == "tun-in")
+            .unwrap();
+        assert_eq!(android_tun["address"], json!(["172.19.10.1/30"]));
+        assert_eq!(android_tun["stack"], "gvisor");
+        let android_dns_direct = gen_android.config["dns"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["tag"] == "dns-direct")
+            .unwrap();
+        assert_eq!(android_dns_direct["type"], "local");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

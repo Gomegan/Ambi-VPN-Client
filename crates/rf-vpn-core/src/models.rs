@@ -174,6 +174,39 @@ pub struct Node {
     pub backend: NodeBackend,
 }
 
+impl Node {
+    /// Returns true for specialty-purpose relays (TikTok, YouTube no-ads / ad-free)
+    /// that often use geo-restricted exit IPs (e.g., Albania for ad-free YouTube) or
+    /// app-specific routing and therefore should not be auto-selected in general pools
+    /// (`auto-eu`, `auto-ai`, `auto-udp`) or Phase-2 primary speed ranking while normal
+    /// nodes exist. They remain available for manual selection and as a fallback when no
+    /// regular nodes are present.
+    pub fn is_specialty_auto_excluded(&self) -> bool {
+        fn has_specialty_marker(raw: &str) -> bool {
+            let low = raw.to_lowercase();
+            low.contains("tiktok")
+                || low.contains("тикток")
+                || low.contains("youtube")
+                || low.contains("без рекламы")
+                || low.contains("bez-reklamy")
+                || low.contains("bez_reklamy")
+                || low.contains("bez reklamy")
+                || low.contains("no-ads")
+                || low.contains("no_ads")
+                || low.contains("no ads")
+                || low.contains("noads")
+                || low.contains("ad-free")
+                || low.contains("ad_free")
+                || low.contains("adfree")
+                || low.contains("антиреклам")
+        }
+
+        has_specialty_marker(&self.name)
+            || has_specialty_marker(&self.display_name)
+            || has_specialty_marker(&self.tag)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodePublicView {

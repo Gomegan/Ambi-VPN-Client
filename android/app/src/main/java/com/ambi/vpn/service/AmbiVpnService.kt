@@ -667,14 +667,15 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     }
 
     private fun establishVpnInterface(plan: PreparedTunnelPlan): ParcelFileDescriptor {
+        // Keep Android VpnService IPv4-only: without allowFamily(AF_INET6) / allowBypass(),
+        // Android netd already blocks IPv6 bypass for VPN apps natively, whereas advertising a
+        // ULA IPv6 address + `::/0` breaks Mixed stack IPv6 NAT and Telegram IPv6 on IPv4-only relays.
         val builder = Builder()
             .setSession("Ambi VPN")
             .setMtu(1480)
             .addAddress("172.19.10.1", 30)
-            .addAddress("fdfe:dcba:9876::1", 126)
             .addDnsServer("172.19.10.2")
             .addRoute("0.0.0.0", 0)
-            .addRoute("::", 0)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val isMetered = networkTracker?.currentSnapshot()?.metered ?: false

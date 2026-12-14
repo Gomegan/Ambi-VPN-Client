@@ -759,33 +759,30 @@ fn select_phase2_candidates(
 
     // Never run 8 MB speed test on white-list/BS bypass relays when ordinary nodes are working.
     // Within working ordinary nodes:
-    // 1) Up to Top-5 Auto-eligible (non-TikTok EU) nodes for Main route ranking
-    //    (backfilling from other regular nodes only if < 5 EU nodes succeeded).
-    // 2) Up to Top-5 AI-eligible (non-TikTok Gemini-OK / OpenAI-OK / AiUs) nodes so "ИИ и сервисы"
+    // 1) Up to Top-5 Auto-eligible (non-specialty EU: excluding TikTok and YouTube/no-ads) nodes
+    //    for Main route ranking (backfilling from other regular nodes only if < 5 EU nodes succeeded).
+    // 2) Up to Top-5 AI-eligible (non-specialty Gemini-OK / OpenAI-OK / AiUs) nodes so "ИИ и сервисы"
     //    also benchmarks and ranks its own Top-5 even when AI-capable nodes sit outside EU Top-5.
     let has_working_regular = working.iter().any(|(n, _)| n.role != NodeRole::Bypass);
     if has_working_regular {
-        let is_tiktok = |n: &Node| {
-            n.name.to_lowercase().contains("tiktok") || n.tag.to_lowercase().contains("tiktok")
-        };
         let regular_working: Vec<(&Node, u64)> = working
             .into_iter()
             .filter(|(n, _)| n.role != NodeRole::Bypass)
             .collect();
 
-        let mut eu_non_tiktok: Vec<(&Node, u64)> = Vec::new();
+        let mut eu_non_specialty: Vec<(&Node, u64)> = Vec::new();
         let mut other_regular: Vec<(&Node, u64)> = Vec::new();
         for &(n, t) in &regular_working {
-            if n.role == NodeRole::Eu && !is_tiktok(n) {
-                eu_non_tiktok.push((n, t));
+            if n.role == NodeRole::Eu && !n.is_specialty_auto_excluded() {
+                eu_non_specialty.push((n, t));
             } else {
                 other_regular.push((n, t));
             }
         }
-        eu_non_tiktok.sort_by_key(|(_, t)| *t);
+        eu_non_specialty.sort_by_key(|(_, t)| *t);
         other_regular.sort_by_key(|(_, t)| *t);
 
-        let mut picked: Vec<Node> = eu_non_tiktok
+        let mut picked: Vec<Node> = eu_non_specialty
             .into_iter()
             .take(PHASE2_TOP_N)
             .map(|(n, _)| n.clone())
@@ -804,7 +801,7 @@ fn select_phase2_candidates(
             .iter()
             .copied()
             .filter(|(n, _)| {
-                !is_tiktok(n)
+                !n.is_specialty_auto_excluded()
                     && results
                         .get(&n.tag)
                         .is_some_and(|m| is_gemini_ok_status(m.gemini_status.as_deref()))
@@ -817,7 +814,7 @@ fn select_phase2_candidates(
                 .iter()
                 .copied()
                 .filter(|(n, _)| {
-                    !is_tiktok(n)
+                    !n.is_specialty_auto_excluded()
                         && results
                             .get(&n.tag)
                             .is_some_and(|m| is_openai_ok_status(m.openai_status.as_deref()))
@@ -829,7 +826,7 @@ fn select_phase2_candidates(
                 regular_working
                     .iter()
                     .copied()
-                    .filter(|(n, _)| !is_tiktok(n) && n.role == NodeRole::AiUs)
+                    .filter(|(n, _)| !n.is_specialty_auto_excluded() && n.role == NodeRole::AiUs)
                     .collect()
             }
         };
@@ -1583,6 +1580,7 @@ mod tests {
         let nodes = vec![
             mk_node("DE-TikTok-1", NodeRole::Eu),
             mk_node("DE-TikTok-2", NodeRole::Eu),
+            mk_node("EU-albaniya-YouTube-bez-reklamy", NodeRole::Eu),
             mk_node("DE-1", NodeRole::Eu),
             mk_node("SE-1", NodeRole::Eu),
             mk_node("NL-1", NodeRole::Eu),
@@ -1591,9 +1589,14 @@ mod tests {
             mk_node("FR-1", NodeRole::Eu),
         ];
         let mut results = HashMap::new();
-        // TikTok nodes have lower ping, yet 6 normal EU nodes are working -> pick Top-5 normal EU nodes
+        // Specialty TikTok and YouTube-no-ads nodes have lower ping, yet 6 normal EU nodes are working
+        // -> pick Top-5 normal EU nodes.
         results.insert("DE-TikTok-1".into(), mk_metric("DE-TikTok-1", 110));
         results.insert("DE-TikTok-2".into(), mk_metric("DE-TikTok-2", 120));
+        results.insert(
+            "EU-albaniya-YouTube-bez-reklamy".into(),
+            mk_metric("EU-albaniya-YouTube-bez-reklamy", 95),
+        );
         results.insert("DE-1".into(), mk_metric("DE-1", 140));
         results.insert("SE-1".into(), mk_metric("SE-1", 150));
         results.insert("NL-1".into(), mk_metric("NL-1", 160));

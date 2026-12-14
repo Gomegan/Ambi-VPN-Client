@@ -2,7 +2,7 @@
   "use strict";
 
   let snap = null;
-  let appVersion = "1.0.11";
+  let appVersion = "1.0.12";
   let lastScanRunning = false;
   let activeTab = "connect";
   let appsSubTab = "apps";

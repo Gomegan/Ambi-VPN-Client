@@ -53,7 +53,7 @@
 | `tolerance` | **`150` мс** (`80` мс для `auto-bypass`) | **`150` мс** (`80` мс для `auto-bypass`) | Гистерезис: удержание лидера Топ-5, переключение только при выигрыше >150 мс |
 | `interrupt_exist_connections` | **`false`** (`proxy-eu` / `proxy-udp` / `auto-*`), **`true`** (`auto-bypass`, `proxy-ai`, `proxy-voice`) | **`false`** (`proxy-eu` / `proxy-udp` / `auto-*`), **`true`** (`auto-bypass`, `proxy-ai`, `proxy-voice`) | Смена узла не рвёт живые игровые и потоковые сессии; зависшие соединения закрываются точечно через `DELETE /connections/{id}` |
 
-- В группу **`auto-eu`** попадают только безлимитные основные узлы (`!is_reserve`, исключены `Direct`, `Bypass`, а также TikTok-узлы, если есть обычные).
+- В группу **`auto-eu`** попадают только безлимитные основные узлы (`!is_reserve`, исключены `Direct`, `Bypass`, а также специализированные узлы `TikTok` и `YouTube / без рекламы`, если есть обычные).
 - В группу **`auto-ai`** попадают до 5 лучших безлимитных основных узлов, прошедших проверку ИИ (приоритет `Gemini ОК` → `OpenAI ОК` → роль `AiUs`). Если подходящих узлов нет, `proxy-ai` маршрутизируется через `proxy-eu`.
 - В группу **`auto-bypass`** попадают только безлимитные узлы с ролью **Обход** (белые списки / БС).
 - Лимитные/резервные подписки (`is_reserve = true`) **никогда** не включаются в автоматические `urltest`-группы.
@@ -78,7 +78,7 @@
   - Для прошедших пробу узлов параллельно проверяются внешний IP/страна, доступность **Gemini** и **OpenAI**.
   - Общий скан пропускает резервные подписки (для них есть отдельная кнопка *«Тест резерва»*).
 - **Фаза 2 — Замер скорости (*«Пинг и скорость»*):**
-  - Последовательный замер до **`5`** самых быстрых не-TikTok `EU`-узлов плюс до **`5`** самых быстрых ИИ-подходящих узлов (с дедупликацией; для каждого узла скачивается до **`8 МБ`** с отсечением TCP slow-start **`800 мс`**, активным окном **`3.5 с`** и таймаутом **`18 с`**).
+  - Последовательный замер до **`5`** самых быстрых обычных `EU`-узлов (без специализированных `TikTok` и `YouTube / без рекламы`) плюс до **`5`** самых быстрых ИИ-подходящих узлов (с дедупликацией; для каждого узла скачивается до **`8 МБ`** с отсечением TCP slow-start **`800 мс`**, активным окном **`3.5 с`** и таймаутом **`18 с`**).
   - При завершении скана при активном туннеле в режиме «Авто» кэш сразу сохраняется и `proxy-eu` / `proxy-ai` автоматически переключаются на нового лидера по задержке и скорости без перезапуска VPN.
   - **Умный фильтр обходов БС:** если хотя бы **1 обычный** узел прошёл Фазу 1, все узлы с ролью **Обход** (`NodeRole::Bypass`) **исключаются** из замера скорости, даже если их пинг ниже обычных. На обходы БС замер скорости переключается только тогда, когда ни один обычный узел не доступен (либо при ручном замере конкретного узла кнопкой спидометра).
 
@@ -86,14 +86,14 @@
 
 | Порт / интерфейс по умолчанию | Платформа | Назначение |
 | --- | --- | --- |
-| `rfvpn-tun` (`172.19.10.1/30` + `fdfe:dcba:9876::1/126`, `gVisor` / `Mixed`) | Windows / Android | Двухстековый IPv4/IPv6 виртуальный TUN-интерфейс (исключает утечки IPv6 мимо туннеля) |
+| `rfvpn-tun` (`gVisor`/`Mixed`, IPv4+IPv6 на Windows; `gVisor`, IPv4 на Android) | Windows / Android | Виртуальный TUN-интерфейс (исключает утечки IPv6 мимо туннеля) |
 | `127.0.0.1:17808` | Windows / Android | Локальный `mixed`-прокси (HTTP + SOCKS5; блокирует loopback/TUN-подсети от SSRF) |
 | `127.0.0.1:17899` | Windows / Android | Тестовый SOCKS5-инбаунд с per-node авторизацией для сканера |
 | `127.0.0.1:<ephemeral>` (`socks-telemetry`) | Windows / Android | Изолированный SOCKS5-вход телеметрии с per-run логином/паролем |
 | `127.0.0.1:19097` | Windows / Android | Внутренний Clash API `sing-box` (с секретом в `clash-secret.txt`) |
 | `127.0.0.1:20170` | Windows / Android | Локальный SOCKS5-мост `Xray-core` (для `xhttp`/`splithttp`, `finalmask` и `brutal`) |
 
-- **Выход через физический адаптер и устойчивый DNS:** на Windows outbound `direct` привязывается к активному физическому интерфейсу (`bind_interface`); на Android сокеты защищаются через `protect` / `android_setsocknetwork`. В `Xray-core` при старте и смене сети выполняется проба DoH-резолверов (приоритет зарубежных DoH, фильтр заглушек `unexpectedIPs` на Яндексе + прямой резерв UDP:53 `dns-internal → direct`). Запросы DoT (`TCP/UDP 853`) отклоняются, а заблокированные пользователем домены (`user-block`) получают DNS `NXDOMAIN`.
+- **Выход через физический адаптер и устойчивый DNS:** на Windows outbound `direct` привязывается к активному физическому интерфейсу (`bind_interface`); на Android сокеты защищаются через `protect` / `android_setsocknetwork`, а `dns-direct` использует `ambiLocalDNS` с операторскими DNS и резервом `direct_dns`. В `Xray-core` при старте и смене сети выполняется проба DoH-резолверов (приоритет зарубежных DoH, фильтр заглушек `unexpectedIPs` на Яндексе + прямой резерв UDP:53 `dns-internal → direct`). Локальные DoT-пробы к TUN/loopback (`port 853`) отклоняются без блокировки системного Private DNS, а заблокированные пользователем домены (`user-block`) получают DNS `NXDOMAIN`.
 - **Граница привилегий Windows (`AmbiService`):** именованный канал службы защищён SDDL ACL, проверяет PID/сессию/подписанный путь вызывающего `Ambi.exe`, разрешает запуск только канонизированных бинарников внутри каталога установки и отслеживает родительский PID (`--parent-pid`), чтобы `sing-box`/`xray` никогда не оставались «сиротами».
 - **Защита подписок и TLS по умолчанию:** незашифрованные подписки `http://` и небезопасные TLS-узлы (`allowInsecure=1` / `tls.insecure`) по умолчанию заблокированы и разрешаются **только** после явного предупреждения и подтверждения пользователя.
 - **Проверка конфликтов перед стартом TUN (Windows):** до подъёма туннеля сканируются адаптеры и процессы (`Happ`, `HappService`, `Hiddify`, `AmneziaVPN`, `WARP`, `OpenVPN`, `WireGuard`, `Zapret`/`winws`, `GoodbyeDPI`, `WinDivert`, сторонний системный прокси WinINET) с предложением безопасно остановить конфликты.
@@ -112,12 +112,12 @@
 
 Скачайте пакеты со страницы [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.11-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
+1. **`Ambi-1.0.12-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
    - устанавливает службу `AmbiService` (запуск TUN без повторного UAC);
    - хранит данные и подписки в `%LOCALAPPDATA%\Ambi`, регистрирует `incy://` и `ambi://`.
-2. **`Ambi-1.0.11-win64-portable.zip`** — портативная версия для Windows:
+2. **`Ambi-1.0.12-win64-portable.zip`** — портативная версия для Windows:
    - содержит `portable.flag`, хранит `data/`, `rules/` и `runtime/` рядом с `Ambi.exe`.
-3. **`Ambi-1.0.11-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
+3. **`Ambi-1.0.12-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
 
 > **Предупреждение Windows SmartScreen:** бинарные файлы Windows не подписаны коммерческим сертификатом EV Code Signing. При первом запуске выберите **«Подробнее» → «Выполнить в любом случае»** и при желании сверьте SHA-256 с файлом `SHA256SUMS.txt` из релиза.
 
@@ -177,7 +177,7 @@ Native split-tunneling and traffic routing client for **Windows** and **Android*
 | `tolerance` | **`150` ms** (`80` ms for `auto-bypass`) | **`150` ms** (`80` ms for `auto-bypass`) | Hysteresis: holds the Top-5 leader until another candidate is >150 ms faster |
 | `interrupt_exist_connections` | **`false`** (`proxy-eu` / `proxy-udp` / `auto-*`), **`true`** (`auto-bypass`, `proxy-ai`, `proxy-voice`) | **`false`** (`proxy-eu` / `proxy-udp` / `auto-*`), **`true`** (`auto-bypass`, `proxy-ai`, `proxy-voice`) | Prevents dropping live games/streams on routine ticks; failed relays are evicted selectively via `DELETE /connections/{id}` |
 
-- **`auto-eu`** includes only non-reserve regular nodes (`!is_reserve`, excluding `Direct`, `Bypass`, and TikTok-only nodes unless no other regular nodes exist).
+- **`auto-eu`** includes only non-reserve regular nodes (`!is_reserve`, excluding `Direct`, `Bypass`, and specialty `TikTok` / `YouTube no-ads` nodes unless no other regular nodes exist).
 - **`auto-ai`** includes up to 5 top non-reserve AI-verified nodes (`Gemini OK` → `OpenAI OK` → `AiUs`), falling back to `proxy-eu` otherwise.
 - **`auto-bypass`** includes only non-reserve whitelist-bypass relays (`NodeRole::Bypass`).
 - Metered/reserve nodes (`is_reserve = true`) are **never** placed into automatic `urltest` groups.
@@ -202,7 +202,7 @@ When **Auto** is active in Normal mode, the background watchdog monitors both re
   - Passing nodes concurrently check exit IP/country, **Gemini**, and **OpenAI** reachability.
   - Primary scans skip reserve nodes (tested separately via *Test Reserve*).
 - **Phase 2 (Throughput Speed Test):**
-  - Sequentially measures top **`5`** lowest-latency non-TikTok `EU` nodes plus up to **`5`** lowest-latency AI-eligible nodes (deduplicated; **`8 MB`** transfer per node, discarding an **`800 ms`** TCP slow-start warmup, **`3.5 s`** measurement window, **`18 s`** hard timeout).
+  - Sequentially measures top **`5`** lowest-latency regular `EU` nodes (excluding specialty `TikTok` / `YouTube no-ads` relays) plus up to **`5`** lowest-latency AI-eligible nodes (deduplicated; **`8 MB`** transfer per node, discarding an **`800 ms`** TCP slow-start warmup, **`3.5 s`** measurement window, **`18 s`** hard timeout).
   - On scan completion while connected in Auto mode, metrics are persisted and live `proxy-eu` / `proxy-ai` selectors immediately switch to the Top-5 latency+speed winners without reconnecting.
   - **Smart Bypass exclusion:** whenever **at least 1** regular (`role != Bypass`) node passes Phase 1, all `NodeRole::Bypass` relays are excluded from Phase 2 speed measurements even if their ping is lower; Phase 2 only falls back to testing `Bypass` speeds when 0 regular nodes are reachable (or when explicitly invoked per node via the speedometer button).
 
@@ -210,14 +210,14 @@ When **Auto** is active in Normal mode, the background watchdog monitors both re
 
 | Default port / interface | Platform | Role |
 | --- | --- | --- |
-| `rfvpn-tun` (`172.19.10.1/30` + `fdfe:dcba:9876::1/126`, `gVisor` / `Mixed`) | Windows / Android | Dual-stack IPv4/IPv6 virtual TUN interface (prevents IPv6 bypass leaks) |
+| `rfvpn-tun` (`gVisor`/`Mixed`, IPv4+IPv6 on Windows; `gVisor`, IPv4 on Android) | Windows / Android | Virtual TUN interface (prevents IPv6 bypass leaks) |
 | `127.0.0.1:17808` | Windows / Android | Local mixed HTTP + SOCKS5 inbound (blocks loopback/TUN SSRF targets) |
 | `127.0.0.1:17899` | Windows / Android | Per-node authenticated SOCKS5 test inbound for scanner |
 | `127.0.0.1:<ephemeral>` (`socks-telemetry`) | Windows / Android | Per-launch authenticated SOCKS5 telemetry inbound |
 | `127.0.0.1:19097` | Windows / Android | Local Clash API endpoint (`clash-secret.txt`) |
 | `127.0.0.1:20170` | Windows / Android | Local `Xray-core` SOCKS5 bridge (`xhttp` / `splithttp` / `finalmask` / `brutal`) |
 
-- **Routing, DNS & security:** physical `bind_interface` binding on Windows (`protect` / `android_setsocknetwork` on Android); DoH pre-flight probing in Xray with overseas priority, `unexpectedIPs` filtering on Yandex DoH, and direct UDP:53 fallback (`dns-internal → direct`); DoT (`TCP/UDP 853`) rejection and `NXDOMAIN` DNS blocking for `user-block`; hardened `AmbiService` named-pipe ACL + caller/path validation + parent-PID watchdog; fail-closed `SHA256SUMS.txt` + optional Ed25519 `SHA256SUMS.txt.sig` update verification (plus Android APK signing-certificate pinning); explicit opt-in warnings before allowing `http://` subscriptions or `allowInsecure` TLS; and collapsed **Advanced Settings** keeping day-to-day UI clean on both Windows and Android.
+- **Routing, DNS & security:** physical `bind_interface` binding on Windows (`protect` / `android_setsocknetwork` + `ambiLocalDNS` on Android); DoH pre-flight probing in Xray with overseas priority, `unexpectedIPs` filtering on Yandex DoH, and direct UDP:53 fallback (`dns-internal → direct`); local TUN/loopback DoT (`port 853`) rejection preserving Android Private DNS and `NXDOMAIN` DNS blocking for `user-block`; hardened `AmbiService` named-pipe ACL + caller/path validation + parent-PID watchdog; fail-closed `SHA256SUMS.txt` + optional Ed25519 `SHA256SUMS.txt.sig` update verification (plus Android APK signing-certificate pinning); explicit opt-in warnings before allowing `http://` subscriptions or `allowInsecure` TLS; and collapsed **Advanced Settings** keeping day-to-day UI clean on both Windows and Android.
 - **Android battery optimizations:** deduplicated `PhysicalNetworkTracker` snapshots across `:vpn`/`:xray`, omitting `FindConnectionOwner` Binder IPC on UDP flows when `proxy-voice` shares `proxy-eu`, gating live telemetry and watchdog probes on device unlock (`USER_PRESENT`), suppressing background UI rate broadcasts, and `25 s` Connect-tab snapshot polling.
 
 ---
@@ -226,9 +226,9 @@ When **Auto** is active in Normal mode, the background watchdog monitors both re
 
 Download packages from [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.11-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
-2. **`Ambi-1.0.11-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
-3. **`Ambi-1.0.11-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
+1. **`Ambi-1.0.12-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
+2. **`Ambi-1.0.12-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
+3. **`Ambi-1.0.12-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
 
 > **Windows SmartScreen notice:** Windows binaries are not signed with a commercial EV Code Signing certificate. Click **More info → Run anyway** and verify checksums against `SHA256SUMS.txt`.
 
