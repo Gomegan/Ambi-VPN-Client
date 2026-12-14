@@ -137,7 +137,7 @@ struct NativeTray {
     icon_bypass: HICON,
     taskbar_created_msg: u32,
     show_window_msg: u32,
-    last_visual_key: String,
+    last_visual_key: std::cell::RefCell<String>,
 }
 
 impl NativeTray {
@@ -155,7 +155,7 @@ impl NativeTray {
         unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() }
     }
 
-    fn sync_visual(&mut self, hwnd: HWND) {
+    fn sync_visual(&self, hwnd: HWND) {
         if self.shared.exit_requested.load(Ordering::Relaxed) {
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -174,10 +174,13 @@ impl NativeTray {
             Some(c) => format!("on:{:?}:{is_bypass}:{is_busy}", c.mode),
             None => format!("off:{is_busy}"),
         };
-        if key == self.last_visual_key {
-            return;
+        {
+            let mut last = self.last_visual_key.borrow_mut();
+            if key == *last {
+                return;
+            }
+            *last = key;
         }
-        self.last_visual_key = key;
 
         let (hicon, tip) = if is_busy {
             (self.icon_bypass, "Ambi — Переключение…".to_string())
@@ -290,7 +293,7 @@ impl NativeTray {
         }
     }
 
-    fn handle_command(&mut self, hwnd: HWND, cmd_id: usize) {
+    fn handle_command(&self, hwnd: HWND, cmd_id: usize) {
         let cmd = match cmd_id {
             ID_SHOW => Some(TrayCommand::ShowWindow),
             ID_TUN => Some(TrayCommand::Connect(AppMode::Tun)),
@@ -341,12 +344,14 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut NativeTray;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const NativeTray;
     if !ptr.is_null() {
-        let app = &mut *ptr;
+        // Shared immutable reference prevents `&mut` aliasing UB when TrackPopupMenu
+        // re-enters tray_wnd_proc via its nested modal message loop.
+        let app = &*ptr;
         if msg == app.taskbar_created_msg && app.taskbar_created_msg != 0 {
             app.register_icon(hwnd);
-            app.last_visual_key.clear();
+            app.last_visual_key.borrow_mut().clear();
             app.sync_visual(hwnd);
             return LRESULT(0);
         }
@@ -493,7 +498,7 @@ where
                 icon_bypass,
                 taskbar_created_msg: taskbar_msg,
                 show_window_msg: show_msg,
-                last_visual_key: String::new(),
+                last_visual_key: std::cell::RefCell::new(String::new()),
             });
             let ptr = Box::into_raw(state);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -507,6 +512,7 @@ where
                 DispatchMessageW(&msg);
             }
             let _ = KillTimer(hwnd, timer_id);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let boxed = Box::from_raw(ptr);
             let _ = DestroyIcon(boxed.icon_off);
             let _ = DestroyIcon(boxed.icon_normal);

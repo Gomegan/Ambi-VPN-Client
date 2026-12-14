@@ -15,34 +15,36 @@ License: GNU General Public License v3.0 or later (GPL-3.0-or-later) — see LIC
    License: Mozilla Public License Version 2.0 (MPL-2.0)
    Repository: https://github.com/XTLS/Xray-core
 
-3. Wintun (wintun.dll)
+3. Wintun (wintun.dll, Windows)
    Copyright (C) WireGuard LLC
    License: GPL-2.0 / Prebuilt Binary License
    Website: https://www.wintun.net/
 
-4. Zashboard
+4. Zashboard (веб-панель диагностики, Windows; без проприетарных шрифтов)
    Copyright (C) Zephyruso and contributors
    License: MIT License
    Repository: https://github.com/Zephyruso/zashboard
 
-5. Open Sans Font
-   Copyright (C) 2020 The Open Sans Project Authors
-   License: SIL Open Font License 1.1 (OFL-1.1)
-   Website: https://fonts.google.com/specimen/Open+Sans
-
-6. iced GUI framework
-   Copyright (C) Héctor Ramón, Iced contributors
+5. Иконки флагов (circle-flags)
+   Copyright (C) HatScripts / circle-flags contributors
    License: MIT License
-   Repository: https://github.com/iced-rs/iced
+   Repository: https://github.com/HatScripts/circle-flags
 
-7. Основные Rust-зависимости
-   - tokio (MIT License)
-   - reqwest (MIT / Apache-2.0)
-   - serde / serde_json (MIT / Apache-2.0)
+6. Компоненты Windows-клиента (Rust)
+   - wry / tao (MIT / Apache-2.0)
+   - tokio / reqwest / serde / serde_json / clap / url / base64 / rand / sha2 (MIT / Apache-2.0)
+   - aes-gcm / ed25519-dalek / png / futures-util / windows-rs (MIT / Apache-2.0)
    - rfd (MIT License)
-   - windows-rs (MIT / Apache-2.0)
-   - clap / url / base64 / rand (MIT / Apache-2.0)
+   - clipboard-win (Boost Software License 1.0 — BSL-1.0)
 
-8. Гео-базы РФ (SagerNet rule-sets)
-   geoip-ru.srs / geosite-category-ru.srs (CC0-1.0 / SagerNet distribution)
-   Repository: https://github.com/SagerNet/sing-geoip , https://github.com/SagerNet/sing-geosite
+7. Компоненты Android-клиента (Kotlin / Jetpack Compose)
+   - AndroidX Core / Activity / Lifecycle / Jetpack Compose / Material 3 (Apache-2.0)
+   - Kotlin Standard Library / Coroutines / Serialization (Apache-2.0)
+   - jni-rs (MIT / Apache-2.0)
+
+8. Гео-базы РФ (runetfreedom / SagerNet rule-sets)
+   geoip-ru.srs / geosite-category-*-ru.srs (CC0-1.0 / GPL-3.0 distribution)
+   Repositories:
+   - https://github.com/runetfreedom/russia-v2ray-rules-dat
+   - https://github.com/SagerNet/sing-geoip
+   - https://github.com/SagerNet/sing-geosite

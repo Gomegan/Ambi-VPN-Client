@@ -43,16 +43,16 @@ struct RunningResetGuard<'a>(&'a ScannerManager);
 impl Drop for RunningResetGuard<'_> {
     fn drop(&mut self) {
         let mut changed = false;
-        if let Ok(mut s) = self.0.snapshot.lock() {
-            if s.running {
-                s.running = false;
-                if s.phase != "done" && s.phase != "stopped" && s.phase != "error" {
-                    s.phase = "error".to_string();
-                    s.message = "Сканирование прервано".to_string();
-                }
-                changed = true;
+        let mut s = self.0.lock_snapshot();
+        if s.running {
+            s.running = false;
+            if s.phase != "done" && s.phase != "stopped" && s.phase != "error" {
+                s.phase = "error".to_string();
+                s.message = "Сканирование прервано".to_string();
             }
+            changed = true;
         }
+        drop(s);
         if changed {
             self.0.bump_revision();
         }
@@ -60,6 +60,9 @@ impl Drop for RunningResetGuard<'_> {
 }
 
 impl ScannerManager {
+    fn lock_snapshot(&self) -> std::sync::MutexGuard<'_, ScanSnapshot> {
+        self.snapshot.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub fn new() -> Self {
         let (cancel_tx, _rx) = watch::channel(false);
         Self {
@@ -93,14 +96,16 @@ impl ScannerManager {
         let Ok((nodes, _)) = resolve_nodes_from_state(paths, state) else {
             return;
         };
-        let mut s = self.snapshot.lock().unwrap();
+        let mut s = self.lock_snapshot();
         if s.running {
             return;
         }
         for n in nodes {
-            if let Some(m) = cached.get(&n.key) {
+            let legacy_key = format!("{}:{}:{}", n.server, n.port, n.name);
+            if let Some(m) = cached.get(&n.key).or_else(|| cached.get(&legacy_key)) {
                 let mut entry = m.clone();
                 entry.tag = n.tag.clone();
+                entry.key = n.key.clone();
                 entry.name = if n.display_name.is_empty() {
                     n.name.clone()
                 } else {
@@ -109,20 +114,22 @@ impl ScannerManager {
                 s.results.insert(n.tag.clone(), entry);
             }
         }
+        drop(s);
         self.bump_revision();
     }
 
     pub fn get_snapshot(&self) -> ScanSnapshot {
-        self.snapshot.lock().unwrap().clone()
+        self.lock_snapshot().clone()
     }
 
     pub fn request_stop(&self) {
+        let mut s = self.lock_snapshot();
         self.cancel_flag.store(true, Ordering::SeqCst);
         let _ = self.cancel_tx.send(true);
-        let mut s = self.snapshot.lock().unwrap();
         if s.running {
             s.message = "Остановка сканирования...".to_string();
         }
+        drop(s);
         self.bump_revision();
     }
 
@@ -171,7 +178,7 @@ impl ScannerManager {
         kind: ScanJobKind,
     ) -> Result<(), String> {
         {
-            let mut s = self.snapshot.lock().unwrap();
+            let mut s = self.lock_snapshot();
             if s.running {
                 return Err("Сканирование уже запущено".to_string());
             }
@@ -180,10 +187,11 @@ impl ScannerManager {
             s.message = "Подготовка тестового прокси...".to_string();
             s.completed = 0;
             s.total = 0;
+            // Reset cancel state under the snapshot lock so a concurrent request_stop() cannot race.
+            self.cancel_flag.store(false, Ordering::SeqCst);
+            let _ = self.cancel_tx.send(false);
         }
 
-        self.cancel_flag.store(false, Ordering::SeqCst);
-        let _ = self.cancel_tx.send(false);
         self.bump_revision();
         let mgr = self.clone();
 
@@ -203,24 +211,25 @@ impl ScannerManager {
 
             // Persist scan-cache.json and switch live `proxy-eu` / `proxy-ai` BEFORE clearing `running`
             // so the immediate UI refresh sees both updated metrics and the newly chosen optimal nodes.
-            let results_snapshot = {
-                let s = mgr.snapshot.lock().unwrap();
-                s.results.clone()
-            };
-            let mut cache = load_scan_cache(&paths);
-            for m in results_snapshot.values() {
-                if !m.key.is_empty() && m.anti_tspu_ok.is_some() {
-                    cache.insert(m.key.clone(), m.clone());
+            let results_snapshot = mgr.lock_snapshot().results.clone();
+            let paths_for_cache = paths.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut cache = load_scan_cache(&paths_for_cache);
+                for m in results_snapshot.values() {
+                    if !m.key.is_empty() && m.anti_tspu_ok.is_some() {
+                        cache.insert(m.key.clone(), m.clone());
+                    }
                 }
-            }
-            save_scan_cache(&paths, &cache);
+                save_scan_cache(&paths_for_cache, &cache);
+            })
+            .await;
 
             if matches!(&res, Ok(false)) && (apply_eu || apply_ai) {
                 apply_auto_routes_after_scan(&paths, apply_eu, apply_ai).await;
             }
 
             {
-                let mut s = mgr.snapshot.lock().unwrap();
+                let mut s = mgr.lock_snapshot();
                 s.running = false;
                 match res {
                     Ok(cancelled) => {
@@ -251,7 +260,11 @@ impl ScannerManager {
         state: &AppState,
         kind: ScanJobKind,
     ) -> Result<bool, String> {
-        let (nodes, _) = resolve_nodes_from_state(paths, state)?;
+        let p_nodes = paths.clone();
+        let s_nodes = state.clone();
+        let (nodes, _) = tokio::task::spawn_blocking(move || resolve_nodes_from_state(&p_nodes, &s_nodes))
+            .await
+            .map_err(|_| "Внутренняя ошибка разбора подписок".to_string())??;
         if nodes.is_empty() {
             return Err("Нет узлов для проверки".to_string());
         }
@@ -271,7 +284,12 @@ impl ScannerManager {
         }
 
         let mut temp_pid: Option<u32> = None;
-        let ctrl: ControlInfo = if let Some(active) = read_control_file_checked(paths) {
+        let p_ctrl = paths.clone();
+        let existing_ctrl = tokio::task::spawn_blocking(move || read_control_file_checked(&p_ctrl))
+            .await
+            .ok()
+            .flatten();
+        let ctrl: ControlInfo = if let Some(active) = existing_ctrl {
             active
         } else {
             #[cfg(windows)]
@@ -282,7 +300,7 @@ impl ScannerManager {
                     start_scan_runner_from_state(&p_clone, &s_clone)
                 })
                 .await
-                .map_err(|e| format!("Ошибка задачи запуска тестового ядра: {e}"))??;
+                .map_err(|_| "Ошибка задачи запуска тестового ядра".to_string())??;
                 temp_pid = Some(c.pid);
                 c
             }
@@ -295,6 +313,10 @@ impl ScannerManager {
                 );
             }
         };
+
+        if ctrl.test_socks_port == 0 {
+            return Err("Тестовый прокси-порт ядра не инициализирован — переподключите VPN".to_string());
+        }
 
         let result = if self.cancel_flag.load(Ordering::SeqCst) {
             Ok(true)
@@ -338,7 +360,7 @@ impl ScannerManager {
         let mut scannable_nodes: Vec<Node> = Vec::with_capacity(target_nodes.len());
 
         {
-            let mut s = self.snapshot.lock().unwrap();
+            let mut s = self.lock_snapshot();
             s.phase = "phase1".to_string();
             s.total = target_nodes.len();
             s.completed = 0;
@@ -437,7 +459,7 @@ impl ScannerManager {
                     return;
                 }
                 {
-                    let mut st = snap.lock().unwrap();
+                    let mut st = snap.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(m) = st.results.get_mut(&node.tag) {
                         m.status_text = "Фаза 1: проверка...".to_string();
                     }
@@ -470,7 +492,10 @@ impl ScannerManager {
                         measured_via_bridge: Some(node.needs_xray_bridge),
                     },
                 };
-                let mut st = snap.lock().unwrap();
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let mut st = snap.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(prev) = st.results.get(&node.tag) {
                     if metrics.phase2_mbps.is_none() {
                         metrics.phase2_mbps = prev.phase2_mbps;
@@ -513,7 +538,7 @@ impl ScannerManager {
 
         // Never run 8 MB Phase 2 on ping-only or reserve-only scans!
         let top_nodes = {
-            let st = self.snapshot.lock().unwrap();
+            let st = self.lock_snapshot();
             select_phase2_candidates(&scannable_nodes, &st.results, kind)
         };
 
@@ -522,7 +547,7 @@ impl ScannerManager {
         }
 
         {
-            let mut st = self.snapshot.lock().unwrap();
+            let mut st = self.lock_snapshot();
             st.phase = "phase2".to_string();
             st.completed = 0;
             st.total = top_nodes.len();
@@ -538,7 +563,7 @@ impl ScannerManager {
                 return Ok(true);
             }
             {
-                let mut st = self.snapshot.lock().unwrap();
+                let mut st = self.lock_snapshot();
                 let label = if node.display_name.is_empty() {
                     node.tag.as_str()
                 } else {
@@ -569,7 +594,7 @@ impl ScannerManager {
             };
 
             {
-                let mut st = self.snapshot.lock().unwrap();
+                let mut st = self.lock_snapshot();
                 if let Some(m) = st.results.get_mut(&node.tag) {
                     match speed_res {
                         Ok(mbps) => {
@@ -597,14 +622,18 @@ impl Default for ScannerManager {
 }
 
 async fn apply_auto_routes_after_scan(paths: &Paths, apply_eu: bool, apply_ai: bool) {
-    let Some(ctrl) = read_control_file_checked(paths).filter(|c| !c.scan_only) else {
-        return;
-    };
-    let fresh_state = load_state(paths);
-    let Ok((nodes, _)) = resolve_nodes_from_state(paths, &fresh_state) else {
-        return;
-    };
-    let Ok(plan) = build_selector_plan_for_paths(paths, &nodes, &fresh_state) else {
+    let p_clone = paths.clone();
+    let prep = tokio::task::spawn_blocking(move || {
+        let ctrl = read_control_file_checked(&p_clone).filter(|c| !c.scan_only)?;
+        let fresh_state = load_state(&p_clone);
+        let (nodes, _) = resolve_nodes_from_state(&p_clone, &fresh_state).ok()?;
+        let plan = build_selector_plan_for_paths(&p_clone, &nodes, &fresh_state).ok()?;
+        Some((ctrl, plan))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((ctrl, plan)) = prep else {
         return;
     };
     if !(apply_eu && plan.auto_mode_active) && !(apply_ai && plan.ai_auto_mode_active) {
@@ -648,6 +677,18 @@ async fn apply_auto_routes_after_scan(paths: &Paths, apply_eu: bool, apply_ai: b
                         changed_groups.push("proxy-udp");
                     }
                 }
+            }
+        }
+        if let Some(proxy_voice) = proxies.get("proxy-voice") {
+            if proxy_voice.now.as_deref() != Some("auto-bypass")
+                && (proxy_voice.all.is_empty()
+                    || proxy_voice.all.iter().any(|x| x == &plan.voice_target))
+                && proxy_voice.now.as_deref() != Some(plan.voice_target.as_str())
+                && clash_api::select_proxy_group(&ctrl, "proxy-voice", &plan.voice_target)
+                    .await
+                    .is_ok()
+            {
+                changed_groups.push("proxy-voice");
             }
         }
     }
@@ -849,32 +890,24 @@ fn select_nodes_for_job(nodes: &[Node], kind: &ScanJobKind) -> Result<Vec<Node>,
     Ok(selected)
 }
 
-fn build_socks_client(tag: &str, password: &str, socks_port: u16, timeout_secs: u64) -> Result<reqwest::Client, String> {
-    build_socks_client_custom(tag, password, socks_port, timeout_secs, true)
-}
-
-fn build_socks_client_custom(
+fn build_socks_client(
     tag: &str,
     password: &str,
     socks_port: u16,
     timeout_secs: u64,
-    follow_redirects: bool,
 ) -> Result<reqwest::Client, String> {
     let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{socks_port}"))
-        .map_err(|e| format!("proxy cfg err: {e}"))?
+        .map_err(|_| "Ошибка конфигурации локального прокси".to_string())?
         .basic_auth(tag, password);
 
-    let mut builder = reqwest::Client::builder()
+    reqwest::Client::builder()
         .proxy(proxy)
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-    if !follow_redirects {
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-    }
-    builder
+        .redirect(crate::http_safe::safe_redirect_policy(3, false, None))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .build()
-        .map_err(|e| format!("client build err: {e}"))
+        .map_err(|_| "Ошибка инициализации HTTP-клиента".to_string())
 }
 
 async fn run_phase1_node(
@@ -914,12 +947,17 @@ async fn run_phase1_node(
 
     // 1. Anti-TSPU 128 KB stream probe (detects 16-64 KB DPI hangs!)
     let (probe_ok, ttfb, got_bytes, probe_msg) = probe_128kb(&client, cancel).await;
+    if cancel.load(Ordering::Relaxed) {
+        out.status_text = "Отменено".to_string();
+        out.anti_tspu_ok = None;
+        return out;
+    }
     out.ttfb_ms = ttfb;
     out.probe_bytes = got_bytes;
     out.anti_tspu_ok = Some(probe_ok);
     out.status_text = probe_msg;
 
-    if !probe_ok || cancel.load(Ordering::Relaxed) {
+    if !probe_ok {
         return out;
     }
 
@@ -961,6 +999,8 @@ async fn probe_128kb(
         ("https://proof.ovh.net/files/1Mb.dat".to_string(), true),
     ];
 
+    let mut last_failure: Option<(Option<u64>, usize, String)> = None;
+
     for (url, use_range) in &targets {
         for attempt in 0..2 {
             if cancel.load(Ordering::Relaxed) {
@@ -988,6 +1028,7 @@ async fn probe_128kb(
             }
 
             let mut received = 0usize;
+            let mut stream_err = false;
             let mut stream = resp.bytes_stream();
             while let Some(item) = stream.next().await {
                 if cancel.load(Ordering::Relaxed) {
@@ -1001,33 +1042,35 @@ async fn probe_128kb(
                         }
                     }
                     Err(_) => {
+                        stream_err = true;
                         let kb = received / 1024;
-                        return (
-                            false,
-                            Some(ttfb),
-                            received,
-                            format!("Обрыв ТСПУ на {kb} КБ"),
-                        );
+                        last_failure =
+                            Some((Some(ttfb), received, format!("Обрыв ТСПУ на {kb} КБ")));
+                        break;
                     }
                 }
             }
 
             if received >= PROBE_BYTES_TARGET {
                 return (true, Some(ttfb), received, "Фаза 1 ОК (128 КБ)".to_string());
-            } else if received > 0 {
+            }
+            if !stream_err && received > 0 {
                 let kb = received / 1024;
-                return (
-                    false,
-                    Some(ttfb),
-                    received,
-                    format!("Неполный поток ({kb} КБ)"),
-                );
+                last_failure = Some((Some(ttfb), received, format!("Неполный поток ({kb} КБ)")));
+            }
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
             }
             break;
         }
     }
 
-    (false, None, 0, "Нет ответа / таймаут".to_string())
+    if let Some((ttfb, bytes, msg)) = last_failure {
+        (false, ttfb, bytes, msg)
+    } else {
+        (false, None, 0, "Нет ответа / таймаут".to_string())
+    }
 }
 
 async fn fetch_trace(client: &reqwest::Client) -> Option<(String, String)> {
@@ -1037,7 +1080,9 @@ async fn fetch_trace(client: &reqwest::Client) -> Option<(String, String)> {
         .send()
         .await
         .ok()?;
-    let text = resp.text().await.ok()?;
+    let text = crate::http_safe::read_response_text_bounded(resp, 64 * 1024)
+        .await
+        .ok()?;
     let mut ip = None;
     let mut loc = None;
     for line in text.lines() {
@@ -1145,6 +1190,9 @@ async fn check_gemini(tag: &str, password: &str, socks_port: u16) -> String {
         if attempt.previous().len() >= 5 {
             return attempt.stop();
         }
+        if attempt.url().scheme() != "https" {
+            return attempt.stop();
+        }
         let host = attempt.url().host_str().unwrap_or("").to_ascii_lowercase();
         if host == "google.com" || host.ends_with(".google.com") {
             attempt.follow()
@@ -1173,7 +1221,9 @@ async fn check_gemini(tag: &str, password: &str, socks_port: u16) -> String {
 
     let status = resp.status().as_u16();
     let final_url = resp.url().as_str().to_string();
-    let body = resp.text().await.unwrap_or_default();
+    let body = crate::http_safe::read_response_text_bounded(resp, 2 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
     parse_gemini_page_response(status, &final_url, &body)
 }
 
@@ -1200,7 +1250,10 @@ async fn check_openai(client: &reqwest::Client) -> String {
     if status == 200 || status == 401 {
         return "ОК".to_string();
     }
-    let body = resp.text().await.unwrap_or_default().to_lowercase();
+    let body = crate::http_safe::read_response_text_bounded(resp, 256 * 1024)
+        .await
+        .unwrap_or_default()
+        .to_lowercase();
     if body.contains("just a moment") || body.contains("cf_chl") {
         return "WAF (CF Challenge)".to_string();
     }
@@ -1241,6 +1294,7 @@ async fn run_phase2_node(
         let warmup_cutoff = Duration::from_millis(PHASE2_WARMUP_MS);
         let max_window = Duration::from_millis(PHASE2_WINDOW_MS);
         let mut warmup_mark: Option<Instant> = None;
+        let mut last_chunk_time: Option<Instant> = None;
         let mut total_bytes = 0usize;
         let mut steady_bytes = 0usize;
         let mut stream_broken = false;
@@ -1263,6 +1317,7 @@ async fn run_phase2_node(
             match next_item {
                 Ok(chunk) => {
                     let now = Instant::now();
+                    last_chunk_time = Some(now);
                     total_bytes += chunk.len();
                     if now.duration_since(start) >= warmup_cutoff {
                         if warmup_mark.is_none() {
@@ -1287,14 +1342,15 @@ async fn run_phase2_node(
             continue;
         }
 
-        let total_elapsed = start.elapsed().as_secs_f64();
+        let end_mark = last_chunk_time.unwrap_or_else(Instant::now);
+        let total_elapsed = end_mark.duration_since(start).as_secs_f64();
         if total_bytes < 256 * 1024 || total_elapsed <= 0.001 {
             last_err = "Мало данных".to_string();
             continue;
         }
 
         let mbps = if let Some(wm) = warmup_mark {
-            let steady_elapsed = wm.elapsed().as_secs_f64();
+            let steady_elapsed = end_mark.saturating_duration_since(wm).as_secs_f64();
             if total_elapsed >= 1.25 && steady_bytes >= 256 * 1024 && steady_elapsed >= 0.40 {
                 (steady_bytes as f64 * 8.0) / steady_elapsed / 1_000_000.0
             } else {
@@ -1385,6 +1441,7 @@ mod tests {
             protocol: "vless".into(),
             needs_xray_bridge: false,
             bridge_reason: None,
+            insecure_tls: false,
             backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
         };
 
@@ -1427,6 +1484,7 @@ mod tests {
             protocol: "vless".into(),
             needs_xray_bridge: false,
             bridge_reason: None,
+            insecure_tls: false,
             backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
         };
         let mk_metric = |tag: &str, ok: bool, ping_ms: u64| NodeScanMetrics {
@@ -1503,6 +1561,7 @@ mod tests {
             protocol: "vless".into(),
             needs_xray_bridge: false,
             bridge_reason: None,
+            insecure_tls: false,
             backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
         };
         let mk_metric = |tag: &str, ping_ms: u64| NodeScanMetrics {
@@ -1584,6 +1643,7 @@ mod tests {
             protocol: "vless".into(),
             needs_xray_bridge: false,
             bridge_reason: None,
+            insecure_tls: false,
             backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
         };
         let mk_metric = |tag: &str, ping_ms: u64, gemini: Option<&str>| NodeScanMetrics {

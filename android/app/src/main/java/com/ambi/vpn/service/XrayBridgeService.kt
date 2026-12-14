@@ -15,6 +15,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -27,6 +29,7 @@ import java.net.Socket
  */
 class XrayBridgeService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lifecycleMutex = Mutex()
     private var networkTracker: PhysicalNetworkTracker? = null
 
     private val incomingHandler = object : Handler(Looper.getMainLooper()) {
@@ -43,7 +46,9 @@ class XrayBridgeService : Service() {
                     val bridgePort = data.getInt(ServiceIpcContract.BUNDLE_BRIDGE_PORT, 0)
 
                     serviceScope.launch {
-                        val err = startXrayCore(configPath, logPath, fallbackDns, bridgePort)
+                        val err = lifecycleMutex.withLock {
+                            startXrayCore(configPath, logPath, fallbackDns, bridgePort)
+                        }
                         val doh = runCatching { NativeXray.nativeGetDohSummary() }.getOrDefault("")
                         sendReply(
                             replyTo,
@@ -65,8 +70,10 @@ class XrayBridgeService : Service() {
 
                 ServiceIpcContract.MSG_STOP_XRAY -> {
                     serviceScope.launch {
-                        stopNetworkTracker()
-                        val err = runCatching { NativeXray.nativeStop() }.getOrElse { it.message }
+                        val err = lifecycleMutex.withLock {
+                            stopNetworkTracker()
+                            runCatching { NativeXray.nativeStop() }.getOrElse { it.message }
+                        }
                         sendReply(replyTo, ok = err.isNullOrEmpty(), error = err?.ifEmpty { null })
                     }
                 }

@@ -101,12 +101,18 @@ fn contains_pct_escape(s: &str) -> bool {
         .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
 }
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 pub fn decode_profile_title_value(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches('"').trim();
     if trimmed.is_empty() {
         return None;
     }
-    let decoded = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("base64:") {
+    let decoded = if starts_with_ignore_ascii_case(trimmed, "base64:") {
         let rest = trimmed[7..].trim();
         try_base64_decode_utf8(rest)?
     } else if contains_pct_escape(trimmed) {
@@ -129,9 +135,7 @@ fn extract_profile_title_from_lines(text: &str) -> Option<String> {
             continue;
         };
         let prefix = "profile-title:";
-        if after_comment.len() > prefix.len()
-            && after_comment[..prefix.len()].eq_ignore_ascii_case(prefix)
-        {
+        if starts_with_ignore_ascii_case(after_comment, prefix) {
             if let Some(title) = decode_profile_title_value(&after_comment[prefix.len()..]) {
                 return Some(title);
             }
@@ -177,9 +181,7 @@ fn extract_update_interval_from_lines(text: &str) -> Option<u32> {
             continue;
         };
         let prefix = "profile-update-interval:";
-        if after_comment.len() > prefix.len()
-            && after_comment[..prefix.len()].eq_ignore_ascii_case(prefix)
-        {
+        if starts_with_ignore_ascii_case(after_comment, prefix) {
             if let Some(hours) = parse_profile_update_interval(&after_comment[prefix.len()..]) {
                 return Some(hours);
             }
@@ -292,178 +294,6 @@ pub fn clean_host_fallback(url_str: &str) -> String {
         .unwrap_or_else(|| "Подписка".to_string())
 }
 
-#[cfg(windows)]
-mod incy_crypto {
-    use super::*;
-    use windows::Win32::Security::Cryptography::{
-        BCryptCloseAlgorithmProvider, BCryptDecrypt, BCryptDestroyKey, BCryptGenerateSymmetricKey,
-        BCryptHash, BCryptOpenAlgorithmProvider, BCryptSetProperty, BCRYPT_AES_ALGORITHM,
-        BCRYPT_ALG_HANDLE, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO,
-        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION, BCRYPT_CHAINING_MODE, BCRYPT_CHAIN_MODE_GCM,
-        BCRYPT_FLAGS, BCRYPT_KEY_HANDLE, BCRYPT_SHA256_ALG_HANDLE,
-    };
-
-    struct AlgGuard(BCRYPT_ALG_HANDLE);
-    impl Drop for AlgGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = BCryptCloseAlgorithmProvider(self.0, 0);
-            }
-        }
-    }
-
-    struct KeyGuard(BCRYPT_KEY_HANDLE);
-    impl Drop for KeyGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = BCryptDestroyKey(self.0);
-            }
-        }
-    }
-
-    fn sha256_bytes(data: &[u8]) -> Result<[u8; 32], String> {
-        let mut out = [0u8; 32];
-        unsafe {
-            BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out)
-                .ok()
-                .map_err(|e| format!("BCryptHash SHA-256 failed: {e}"))?;
-        }
-        Ok(out)
-    }
-
-    pub fn derive_crypt1_key() -> Result<[u8; 32], String> {
-        let mut seed =
-            Vec::with_capacity(INCY_SALT.len() + INCY_KEYMAT_A_SLICE.len() + INCY_KEYMAT_B_SLICE.len());
-        seed.extend_from_slice(INCY_SALT);
-        seed.extend_from_slice(&INCY_KEYMAT_A_SLICE);
-        seed.extend_from_slice(&INCY_KEYMAT_B_SLICE);
-        let key = sha256_bytes(&seed)?;
-        let fp = sha256_bytes(&key)?;
-        if fp != INCY_EXPECTED_KEY_FINGERPRINT {
-            return Err("Несовпадение отпечатка ключа incy://crypt1/".to_string());
-        }
-        Ok(key)
-    }
-
-    fn open_aes_gcm_key(key: &[u8; 32]) -> Result<(AlgGuard, KeyGuard), String> {
-        let mut h_alg = BCRYPT_ALG_HANDLE::default();
-        unsafe {
-            BCryptOpenAlgorithmProvider(
-                &mut h_alg,
-                BCRYPT_AES_ALGORITHM,
-                None,
-                Default::default(),
-            )
-            .ok()
-            .map_err(|e| format!("BCryptOpenAlgorithmProvider AES failed: {e}"))?;
-        }
-        let alg = AlgGuard(h_alg);
-
-        let mode_utf16: Vec<u16> = "ChainingModeGCM\0".encode_utf16().collect();
-        let mode_bytes = unsafe {
-            std::slice::from_raw_parts(mode_utf16.as_ptr() as *const u8, mode_utf16.len() * 2)
-        };
-        let _ = BCRYPT_CHAIN_MODE_GCM;
-        unsafe {
-            BCryptSetProperty(alg.0.into(), BCRYPT_CHAINING_MODE, mode_bytes, 0)
-                .ok()
-                .map_err(|e| format!("BCryptSetProperty GCM failed: {e}"))?;
-        }
-
-        let mut h_key = BCRYPT_KEY_HANDLE::default();
-        unsafe {
-            BCryptGenerateSymmetricKey(alg.0, &mut h_key, None, key, 0)
-                .ok()
-                .map_err(|e| format!("BCryptGenerateSymmetricKey failed: {e}"))?;
-        }
-        Ok((alg, KeyGuard(h_key)))
-    }
-
-    pub fn aes_gcm_decrypt(
-        key: &[u8; 32],
-        iv: &[u8],
-        ciphertext: &[u8],
-        tag: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        let (_alg, h_key) = open_aes_gcm_key(key)?;
-        let mut iv_buf = iv.to_vec();
-        let mut tag_buf = tag.to_vec();
-        let mut plaintext = vec![0u8; ciphertext.len()];
-        let mut out_len = 0u32;
-
-        let auth_info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
-            cbSize: std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
-            dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
-            pbNonce: iv_buf.as_mut_ptr(),
-            cbNonce: iv_buf.len() as u32,
-            pbTag: tag_buf.as_mut_ptr(),
-            cbTag: tag_buf.len() as u32,
-            ..Default::default()
-        };
-
-        unsafe {
-            BCryptDecrypt(
-                h_key.0,
-                Some(ciphertext),
-                Some(&auth_info as *const _ as *const core::ffi::c_void),
-                None,
-                Some(&mut plaintext),
-                &mut out_len,
-                BCRYPT_FLAGS(0),
-            )
-            .ok()
-            .map_err(|_| {
-                "Не удалось расшифровать ссылку incy://crypt1/ (повреждена или неверный формат)"
-                    .to_string()
-            })?;
-        }
-        plaintext.truncate(out_len as usize);
-        Ok(plaintext)
-    }
-
-    #[cfg(test)]
-    pub fn aes_gcm_encrypt(
-        key: &[u8; 32],
-        iv: &[u8],
-        plaintext: &[u8],
-    ) -> Result<(Vec<u8>, [u8; 16]), String> {
-        use windows::Win32::Security::Cryptography::BCryptEncrypt;
-
-        let (_alg, h_key) = open_aes_gcm_key(key)?;
-        let mut iv_buf = iv.to_vec();
-        let mut tag = [0u8; 16];
-        let mut ciphertext = vec![0u8; plaintext.len()];
-        let mut out_len = 0u32;
-
-        let auth_info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
-            cbSize: std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
-            dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
-            pbNonce: iv_buf.as_mut_ptr(),
-            cbNonce: iv_buf.len() as u32,
-            pbTag: tag.as_mut_ptr(),
-            cbTag: tag.len() as u32,
-            ..Default::default()
-        };
-
-        unsafe {
-            BCryptEncrypt(
-                h_key.0,
-                Some(plaintext),
-                Some(&auth_info as *const _ as *const core::ffi::c_void),
-                None,
-                Some(&mut ciphertext),
-                &mut out_len,
-                BCRYPT_FLAGS(0),
-            )
-            .ok()
-            .map_err(|e| format!("BCryptEncrypt failed: {e}"))?;
-        }
-        ciphertext.truncate(out_len as usize);
-        Ok((ciphertext, tag))
-    }
-}
-
-#[cfg(not(windows))]
 mod incy_crypto {
     use super::*;
     use aes_gcm::aead::{AeadInPlace, KeyInit};
@@ -504,7 +334,7 @@ mod incy_crypto {
             );
         }
         let cipher = Aes256Gcm::new_from_slice(key)
-            .map_err(|e| format!("Aes256Gcm init failed: {e}"))?;
+            .map_err(|_| "Ошибка инициализации шифра подписки".to_string())?;
         let mut buf = ciphertext.to_vec();
         let nonce = Nonce::from_slice(iv);
         let tag = Tag::from_slice(tag);
@@ -541,21 +371,21 @@ mod incy_crypto {
 pub fn decrypt_incy_crypt1(link: &str) -> Result<(String, Option<String>), String> {
     let trimmed = link.trim();
     let prefix = "incy://crypt1/";
-    if trimmed.len() <= prefix.len() || !trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if trimmed.len() <= prefix.len() || !starts_with_ignore_ascii_case(trimmed, prefix) {
         return Err("Ожидалась ссылка формата incy://crypt1/...".to_string());
     }
     let payload = trimmed[prefix.len()..].trim_end_matches('/').trim();
     if payload.is_empty() {
-        return Err("Пустой payload в ссылке incy://crypt1/".to_string());
+        return Err("Пустая зашифрованная ссылка incy://crypt1/".to_string());
     }
 
     let wire = URL_SAFE_NO_PAD
         .decode(payload)
         .or_else(|_| URL_SAFE.decode(payload))
-        .map_err(|_| "Некорректная base64url-кодировка в ссылке incy://crypt1/".to_string())?;
+        .map_err(|_| "Некорректный формат ссылки incy://crypt1/".to_string())?;
 
     if wire.len() < 12 + 16 + 1 {
-        return Err("Слишком короткий payload в ссылке incy://crypt1/".to_string());
+        return Err("Повреждённая ссылка incy://crypt1/".to_string());
     }
     let iv = &wire[..12];
     let ct = &wire[12..wire.len() - 16];
@@ -565,13 +395,13 @@ pub fn decrypt_incy_crypt1(link: &str) -> Result<(String, Option<String>), Strin
     let plaintext = incy_crypto::aes_gcm_decrypt(&key, iv, ct, tag)?;
 
     let parsed: serde_json::Value = serde_json::from_slice(&plaintext)
-        .map_err(|_| "Некорректный JSON внутри ссылки incy://crypt1/".to_string())?;
+        .map_err(|_| "Некорректные данные внутри ссылки incy://crypt1/".to_string())?;
     let url_str = parsed
         .get("url")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "В ссылке incy://crypt1/ отсутствует поле url".to_string())?;
+        .ok_or_else(|| "В ссылке incy://crypt1/ отсутствует адрес подписки".to_string())?;
 
     let name = parsed
         .get("n")
@@ -581,12 +411,30 @@ pub fn decrypt_incy_crypt1(link: &str) -> Result<(String, Option<String>), Strin
     Ok((url_str, name))
 }
 
+/// Returns `true` if `raw` resolves to an unencrypted `http://` subscription URL
+/// that should require explicit user confirmation before connecting.
+pub fn is_insecure_http_subscription(raw: &str) -> bool {
+    if let Ok(resolved) = resolve_subscription_input(raw) {
+        if let Ok(u) = url::Url::parse(resolved.fetch_url.trim()) {
+            return u.scheme().eq_ignore_ascii_case("http");
+        }
+    }
+    false
+}
+
 fn validate_http_url(raw: &str) -> Result<url::Url, String> {
     let parsed =
         url::Url::parse(raw.trim()).map_err(|_| "Некорректный URL подписки".to_string())?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
         return Err("Поддерживаются только http:// и https:// ссылки подписок".to_string());
+    }
+    if let Some(host) = parsed.host_str() {
+        if crate::http_safe::is_forbidden_local_host(host) {
+            return Err("Локальные и приватные адреса не допускаются в ссылках подписок".to_string());
+        }
+    } else {
+        return Err("В ссылке подписки отсутствует имя хоста".to_string());
     }
     Ok(parsed)
 }
@@ -810,6 +658,21 @@ pub fn apply_fetched_userinfo(sub: &mut SubscriptionEntry, quota: Option<Subscri
     if quota.is_some() {
         sub.userinfo = quota;
     }
+    reclassify_priority_from_userinfo(sub);
+}
+
+/// Replaces `sub.userinfo` after a live HTTP fetch (clearing stale quota when provider removes
+/// the `Subscription-Userinfo` header, e.g. upgrade to unlimited).
+pub fn apply_refreshed_userinfo(sub: &mut SubscriptionEntry, quota: Option<SubscriptionQuota>) {
+    sub.userinfo = quota;
+    if sub.userinfo.is_none() && !sub.priority_manual {
+        sub.priority = SubscriptionPriority::Primary;
+        return;
+    }
+    reclassify_priority_from_userinfo(sub);
+}
+
+fn reclassify_priority_from_userinfo(sub: &mut SubscriptionEntry) {
     if !sub.priority_manual {
         if let Some(ref q) = sub.userinfo {
             if q.total_bytes == 0 {
@@ -914,6 +777,7 @@ fn unix_now() -> u64 {
 async fn resolve_ipv4_via_doh(host: &str) -> Vec<std::net::Ipv4Addr> {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(4))
         .build()
@@ -938,7 +802,10 @@ async fn resolve_ipv4_via_doh(host: &str) -> Vec<std::net::Ipv4Addr> {
         if !resp.status().is_success() {
             continue;
         }
-        let Ok(val) = resp.json::<serde_json::Value>().await else {
+        let Ok(bytes) = crate::http_safe::read_response_bytes_bounded(resp, 64 * 1024).await else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
             continue;
         };
         let Some(answers) = val.get("Answer").and_then(|v| v.as_array()) else {
@@ -951,7 +818,7 @@ async fn resolve_ipv4_via_doh(host: &str) -> Vec<std::net::Ipv4Addr> {
             }
             if let Some(data) = ans.get("data").and_then(|v| v.as_str()) {
                 if let Ok(ip) = data.trim().parse::<std::net::Ipv4Addr>() {
-                    if !ip.is_unspecified() && !ip.is_loopback() && !ips.contains(&ip) {
+                    if crate::http_safe::is_public_routable_ipv4(ip) && !ips.contains(&ip) {
                         ips.push(ip);
                     }
                 }
@@ -1001,8 +868,9 @@ pub async fn fetch_subscription_with_fallback(
         Err(e) => e,
     };
 
-    // If INCY profile got an unusable/rejected response directly (not HWID limit), retry once with Happ UA
-    if opts.ua_profile.eq_ignore_ascii_case("incy") && !direct_err.contains("Превышен лимит") {
+    // If INCY profile got an unusable response directly (and NOT a definitive HWID/client rejection),
+    // retry once with Happ UA.
+    if opts.ua_profile.eq_ignore_ascii_case("incy") && !is_server_rejection_error(&direct_err) {
         if let Ok((body, count, userinfo, profile_title, update_interval_hours)) =
             fetch_once(sub_url.trim(), None, 12, "Happ/4.8.11", opts.device_hwid, None).await
         {
@@ -1128,6 +996,8 @@ const ERR_HWID_LIMIT: &str = "Превышен лимит устройств (HW
 const ERR_HWID_REJECTED: &str = "Сервер отклонил HWID. Смените HWID или User-Agent.";
 
 pub fn is_server_rejection_error(err: &str) -> bool {
+    // Only treat explicit HWID/client rejections and HTTP 401/410 as definitive before proxy fallback;
+    // HTTP 403/404 can come from ISP DPI or Cloudflare geo-blocks where proxy fallback succeeds.
     err.contains("Превышен лимит")
         || err.contains("Сервер отклонил")
         || err.contains("отклонил клиент")
@@ -1135,8 +1005,6 @@ pub fn is_server_rejection_error(err: &str) -> bool {
         || err.contains("Clash YAML")
         || err.contains("Clash/Mihomo")
         || err.contains("HTTP 401")
-        || err.contains("HTTP 403")
-        || err.contains("HTTP 404")
         || err.contains("HTTP 410")
 }
 
@@ -1174,49 +1042,59 @@ async fn fetch_once(
     device_hwid: &str,
     override_addrs: Option<(&str, &[std::net::SocketAddr])>,
 ) -> Result<(String, usize, Option<SubscriptionQuota>, Option<String>, Option<u32>), String> {
-    let mut headers = HeaderMap::new();
-    let hwid_clean = sanitize_header_str(device_hwid);
-    if !hwid_clean.is_empty() {
-        if let Ok(v) = HeaderValue::from_str(&hwid_clean) {
-            headers.insert(HeaderName::from_static("x-hwid"), v);
-        }
-    }
+    const MAX_SUBSCRIPTION_BYTES: usize = 4 * 1024 * 1024; // 4 MiB cap against gzip bombs
+
+    let initial_url = validate_http_url(sub_url)?;
+    let initial_host = initial_url
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    let started_https = initial_url.scheme() == "https";
+
+    let mut base_headers = HeaderMap::new();
     #[cfg(target_os = "android")]
     {
-        headers.insert(
+        base_headers.insert(
             HeaderName::from_static("x-device-os"),
             HeaderValue::from_static("Android"),
         );
-        headers.insert(
+        base_headers.insert(
             HeaderName::from_static("x-ver-os"),
             HeaderValue::from_static("15"),
         );
-        headers.insert(
+        base_headers.insert(
             HeaderName::from_static("x-device-model"),
             HeaderValue::from_static("Android"),
         );
     }
     #[cfg(not(target_os = "android"))]
     {
-        headers.insert(
+        base_headers.insert(
             HeaderName::from_static("x-device-os"),
             HeaderValue::from_static("Windows"),
         );
-        headers.insert(
+        base_headers.insert(
             HeaderName::from_static("x-ver-os"),
             HeaderValue::from_static("11"),
         );
-        headers.insert(
+        base_headers.insert(
             HeaderName::from_static("x-device-model"),
             HeaderValue::from_static("PC"),
         );
     }
 
+    let hwid_clean = sanitize_header_str(device_hwid);
+    let hwid_val = if !hwid_clean.is_empty() {
+        HeaderValue::from_str(&hwid_clean).ok()
+    } else {
+        None
+    };
+
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(6))
-        .user_agent(user_agent)
-        .default_headers(headers);
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(user_agent);
 
     if let Some((host, addrs)) = override_addrs {
         builder = builder.resolve_to_addrs(host, addrs);
@@ -1224,7 +1102,7 @@ async fn fetch_once(
 
     if let Some(port) = socks_port {
         let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))
-            .map_err(|e| format!("Ошибка конфигурации прокси: {e}"))?;
+            .map_err(|_| "Ошибка настройки локального прокси".to_string())?;
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();
@@ -1232,13 +1110,43 @@ async fn fetch_once(
 
     let client = builder
         .build()
-        .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))?;
+        .map_err(|_| "Не удалось создать HTTP-клиент".to_string())?;
 
-    let resp = client
-        .get(sub_url)
-        .send()
-        .await
-        .map_err(|e| sanitize_reqwest_err(&e))?;
+    // Follow redirects manually (up to 6 hops): blocks HTTPS->HTTP downgrade, blocks private/loopback
+    // SSRF targets, and only sends `x-hwid` to the original host (never leaks HWID to third-party redirects).
+    let mut cur_url = initial_url;
+    let mut final_resp = None;
+    for _ in 0..7 {
+        let mut req = client.get(cur_url.clone()).headers(base_headers.clone());
+        let same_host = cur_url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&initial_host));
+        if same_host {
+            if let Some(ref v) = hwid_val {
+                req = req.header(HeaderName::from_static("x-hwid"), v.clone());
+            }
+        }
+        let resp = req.send().await.map_err(|e| sanitize_reqwest_err(&e))?;
+        if resp.status().is_redirection() {
+            let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                final_resp = Some(resp);
+                break;
+            };
+            let next_url = cur_url
+                .join(loc.trim())
+                .map_err(|_| "Некорректный адрес перенаправления".to_string())?;
+            if started_https && next_url.scheme() != "https" {
+                return Err("Запрещено перенаправление подписки с HTTPS на HTTP".to_string());
+            }
+            validate_http_url(next_url.as_str())?;
+            cur_url = next_url;
+            continue;
+        }
+        final_resp = Some(resp);
+        break;
+    }
+
+    let resp = final_resp.ok_or_else(|| "Слишком много перенаправлений подписки".to_string())?;
 
     let userinfo = header_utf8(resp.headers(), "subscription-userinfo")
         .and_then(|raw| parse_subscription_userinfo(raw, unix_now()));
@@ -1277,10 +1185,7 @@ async fn fetch_once(
         return Err(format!("Ошибка сервера: HTTP {}", status.as_u16()));
     }
 
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Ошибка чтения ответа: {}", sanitize_reqwest_err(&e)))?;
+    let body = crate::http_safe::read_response_text_bounded(resp, MAX_SUBSCRIPTION_BYTES).await?;
 
     let body_title = extract_profile_title_from_body(&body);
     let profile_title = header_title.or(body_title).or(cd_title);

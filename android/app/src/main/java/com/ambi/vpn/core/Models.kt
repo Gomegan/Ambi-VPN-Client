@@ -111,6 +111,7 @@ data class NodePublicView(
     val protocol: String = "",
     val needsXrayBridge: Boolean = false,
     val bridgeReason: String? = null,
+    val insecureTls: Boolean = false,
 )
 
 @Serializable
@@ -159,6 +160,8 @@ data class AppSnapshot(
     val autoConnectOnLaunch: Boolean = false,
     val autoUpdateSubscriptions: Boolean = true,
     val subUpdateIntervalHours: Int = 24,
+    val allowInsecureTls: Boolean = false,
+    val hasInsecureNodes: Boolean = false,
     val selectedMainTag: String? = null,
     val selectedBypassTag: String? = null,
     val selectedAiTag: String? = null,

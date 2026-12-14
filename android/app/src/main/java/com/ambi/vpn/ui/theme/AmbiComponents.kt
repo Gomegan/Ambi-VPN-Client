@@ -12,9 +12,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -30,6 +32,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -173,17 +178,27 @@ fun AmbiSquareIconButton(
     icon: @Composable () -> Unit,
 ) {
     val shape = RoundedCornerShape(AmbiDimens.RadiusControl)
-    Surface(
+    Box(
         modifier = modifier
-            .size(AmbiDimens.SquareBtnSize)
+            .defaultMinSize(minWidth = AmbiDimens.MinTouchTarget, minHeight = AmbiDimens.MinTouchTarget)
             .clip(shape)
-            .clickable(enabled = enabled, onClick = onClick),
-        shape = shape,
-        color = AmbiColors.BgElevated,
-        border = BorderStroke(1.dp, if (isDanger) AmbiColors.BorderSubtle else AmbiColors.BorderSubtle),
+            .semantics {
+                if (!contentDescription.isNullOrBlank()) {
+                    this.contentDescription = contentDescription
+                }
+            }
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            icon()
+        Surface(
+            modifier = Modifier.size(AmbiDimens.SquareBtnSize),
+            shape = shape,
+            color = AmbiColors.BgElevated,
+            border = BorderStroke(1.dp, if (isDanger) AmbiColors.DangerBorder else AmbiColors.BorderSubtle),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                icon()
+            }
         }
     }
 }
@@ -307,20 +322,32 @@ fun AmbiSwitch(
     val thumbColor = if (checked) Color.White else AmbiColors.TextSecondary
     Box(
         modifier = modifier
-            .size(width = 40.dp, height = 22.dp)
-            .clip(CircleShape)
-            .background(if (enabled) trackBg else trackBg.copy(alpha = 0.5f), CircleShape)
-            .border(1.dp, trackBorder, CircleShape)
-            .clickable(enabled = enabled) { onCheckedChange(!checked) }
-            .padding(horizontal = 3.dp),
-        contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
+            .defaultMinSize(minWidth = AmbiDimens.MinTouchTarget, minHeight = AmbiDimens.MinTouchTarget)
+            .clip(RoundedCornerShape(AmbiDimens.RadiusControl))
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            ),
+        contentAlignment = Alignment.Center,
     ) {
         Box(
             modifier = Modifier
-                .size(16.dp)
+                .size(width = 42.dp, height = 24.dp)
                 .clip(CircleShape)
-                .background(if (enabled) thumbColor else thumbColor.copy(alpha = 0.55f), CircleShape),
-        )
+                .background(if (enabled) trackBg else trackBg.copy(alpha = 0.5f), CircleShape)
+                .border(1.dp, trackBorder, CircleShape)
+                .padding(horizontal = 3.dp),
+            contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .background(if (enabled) thumbColor else thumbColor.copy(alpha = 0.55f), CircleShape),
+            )
+        }
     }
 }
 
@@ -452,36 +479,6 @@ fun flagDrawableRes(countryCode: String): Int? {
         "UA" -> R.drawable.flag_ua
         "US" -> R.drawable.flag_us
         else -> null
-    }
-}
-
-@Composable
-fun RouteLeadCircleIcon(
-    isAi: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier
-            .size(36.dp)
-            .background(AmbiColors.BgElevated, CircleShape)
-            .border(1.dp, Color(0xFF282832), CircleShape),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (isAi) {
-            Icon(
-                painter = painterResource(R.drawable.ic_ai_monogram),
-                contentDescription = "AI",
-                tint = AmbiColors.TextPrimary,
-                modifier = Modifier.size(20.dp),
-            )
-        } else {
-            Icon(
-                painter = painterResource(R.drawable.ic_globe_route),
-                contentDescription = null,
-                tint = Color(0xFFC8CDD6),
-                modifier = Modifier.size(18.dp),
-            )
-        }
     }
 }
 

@@ -7,9 +7,9 @@ use crate::store::{load_scan_cache, load_scan_cache_at};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::path::Path;
 
 pub const DEFAULT_MIXED_INBOUND_PORT: u16 = 17808;
@@ -190,9 +190,24 @@ fn build_tun_app_matcher(entries: &[AppRuleEntry], invert: bool) -> Option<Value
     }))
 }
 
-fn push_unique(list: &mut Vec<String>, item: String) {
-    if !list.contains(&item) {
+fn push_unique_with_set(list: &mut Vec<String>, seen: &mut HashSet<String>, item: String) {
+    if seen.insert(item.clone()) {
         list.push(item);
+    }
+}
+
+fn lookup_node_metric<'a>(
+    cache: &'a HashMap<String, NodeScanMetrics>,
+    node: &Node,
+) -> Option<&'a NodeScanMetrics> {
+    if let Some(m) = cache.get(&node.key) {
+        return Some(m);
+    }
+    let legacy = format!("{}:{}:{}", node.server, node.port, node.name);
+    if legacy != node.key {
+        cache.get(&legacy)
+    } else {
+        None
     }
 }
 
@@ -251,18 +266,18 @@ pub fn select_best_top5_tags(
     candidates: &[String],
     scan_cache: &HashMap<String, NodeScanMetrics>,
 ) -> Vec<String> {
-    let meta_by_tag: HashMap<&str, (&str, bool)> = nodes
+    let node_by_tag: HashMap<&str, &Node> = nodes
         .iter()
-        .map(|n| (n.tag.as_str(), (n.key.as_str(), n.needs_xray_bridge)))
+        .map(|n| (n.tag.as_str(), n))
         .collect();
 
     let mut top5: Vec<ScoredCandidate<'_>> = candidates
         .iter()
         .filter_map(|tag| {
-            let (key, needs_xray_bridge) = meta_by_tag.get(tag.as_str()).copied()?;
-            let metrics = scan_cache.get(key)?;
+            let node = node_by_tag.get(tag.as_str()).copied()?;
+            let metrics = lookup_node_metric(scan_cache, node)?;
             // Never mix Xray-bridge and native sing-box measurements across path changes.
-            if metrics.measured_via_bridge != Some(needs_xray_bridge) {
+            if metrics.measured_via_bridge != Some(node.needs_xray_bridge) {
                 return None;
             }
             if metrics.anti_tspu_ok != Some(true) {
@@ -277,7 +292,7 @@ pub fn select_best_top5_tags(
                 tag: tag.as_str(),
                 ttfb_ms,
                 mbps,
-                needs_xray_bridge,
+                needs_xray_bridge: node.needs_xray_bridge,
                 score: 0.0,
             })
         })
@@ -340,36 +355,44 @@ fn sort_tags_by_latency(
     let Some(cache) = scan_cache else {
         return candidates.to_vec();
     };
-    let meta_by_tag: HashMap<&str, (&str, bool)> = nodes
+    let node_by_tag: HashMap<&str, &Node> = nodes
         .iter()
-        .map(|n| (n.tag.as_str(), (n.key.as_str(), n.needs_xray_bridge)))
+        .map(|n| (n.tag.as_str(), n))
         .collect();
-    let mut ordered: Vec<(usize, u64, bool, String)> = candidates
+    let mut ordered: Vec<(u8, u64, bool, usize, String)> = candidates
         .iter()
         .enumerate()
         .map(|(idx, tag)| {
-            let (ttfb, needs_xray) = meta_by_tag
+            let (alive_rank, ttfb, needs_xray) = node_by_tag
                 .get(tag.as_str())
                 .copied()
-                .map(|(k, xr)| {
-                    let raw = cache.get(k).and_then(|m| m.ttfb_ms).unwrap_or(u64::MAX);
-                    let eff = if xr && raw != u64::MAX {
+                .map(|node| {
+                    let metric = lookup_node_metric(cache, node)
+                        .filter(|m| m.measured_via_bridge == Some(node.needs_xray_bridge));
+                    let rank = match metric.and_then(|m| m.anti_tspu_ok) {
+                        Some(true) => 0u8,
+                        None => 1u8,
+                        Some(false) => 2u8,
+                    };
+                    let raw = metric.and_then(|m| m.ttfb_ms).unwrap_or(u64::MAX);
+                    let eff = if node.needs_xray_bridge && raw != u64::MAX {
                         ((raw as f64) / XRAY_BRIDGE_SCORE_FACTOR).round() as u64
                     } else {
                         raw
                     };
-                    (eff, xr)
+                    (rank, eff, node.needs_xray_bridge)
                 })
-                .unwrap_or((u64::MAX, false));
-            (idx, ttfb, needs_xray, tag.clone())
+                .unwrap_or((1, u64::MAX, false));
+            (alive_rank, ttfb, needs_xray, idx, tag.clone())
         })
         .collect();
     ordered.sort_by(|a, b| {
-        a.1.cmp(&b.1)
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.3.cmp(&b.3))
     });
-    ordered.into_iter().map(|(_, _, _, tag)| tag).collect()
+    ordered.into_iter().map(|(_, _, _, _, tag)| tag).collect()
 }
 
 /// Computes `proxy-eu`, `proxy-ai`, `proxy-voice` outbound lists and targets identically
@@ -479,17 +502,21 @@ pub fn build_selector_plan_with_cache(
     let has_auto_eu = !eu_urltest_tags.is_empty();
     let has_auto_bypass = !bypass_urltest_tags.is_empty();
 
-    let key_by_tag: HashMap<&str, &str> = nodes
+    let node_by_tag: HashMap<&str, &Node> = nodes
         .iter()
-        .map(|n| (n.tag.as_str(), n.key.as_str()))
+        .map(|n| (n.tag.as_str(), n))
         .collect();
     let ai_urltest_tags: Vec<String> = if let Some(cache) = scan_cache {
         let gemini_ok: Vec<String> = primary_regular_non_tiktok_tags
             .iter()
             .filter(|tag| {
-                key_by_tag
+                node_by_tag
                     .get(tag.as_str())
-                    .and_then(|k| cache.get(*k))
+                    .copied()
+                    .and_then(|n| {
+                        lookup_node_metric(cache, n)
+                            .filter(|m| m.measured_via_bridge == Some(n.needs_xray_bridge))
+                    })
                     .is_some_and(|m| {
                         m.anti_tspu_ok == Some(true)
                             && is_gemini_ok_status(m.gemini_status.as_deref())
@@ -503,9 +530,13 @@ pub fn build_selector_plan_with_cache(
             let openai_ok: Vec<String> = primary_regular_non_tiktok_tags
                 .iter()
                 .filter(|tag| {
-                    key_by_tag
+                    node_by_tag
                         .get(tag.as_str())
-                        .and_then(|k| cache.get(*k))
+                        .copied()
+                        .and_then(|n| {
+                            lookup_node_metric(cache, n)
+                                .filter(|m| m.measured_via_bridge == Some(n.needs_xray_bridge))
+                        })
                         .is_some_and(|m| {
                             m.anti_tspu_ok == Some(true)
                                 && is_openai_ok_status(m.openai_status.as_deref())
@@ -519,9 +550,13 @@ pub fn build_selector_plan_with_cache(
                 let alive_explicit_ai: Vec<String> = primary_ai_tags
                     .iter()
                     .filter(|tag| {
-                        key_by_tag
+                        node_by_tag
                             .get(tag.as_str())
-                            .and_then(|k| cache.get(*k))
+                            .copied()
+                            .and_then(|n| {
+                                lookup_node_metric(cache, n)
+                                    .filter(|m| m.measured_via_bridge == Some(n.needs_xray_bridge))
+                            })
                             .is_none_or(|m| m.anti_tspu_ok != Some(false))
                     })
                     .cloned()
@@ -539,62 +574,61 @@ pub fn build_selector_plan_with_cache(
     let has_auto_ai = !ai_urltest_tags.is_empty();
 
     let mut eu_outbounds = Vec::new();
+    let mut eu_seen = HashSet::new();
     if has_auto_eu {
-        eu_outbounds.push("auto-eu".to_string());
+        push_unique_with_set(&mut eu_outbounds, &mut eu_seen, "auto-eu".to_string());
     }
     if has_auto_bypass {
-        eu_outbounds.push("auto-bypass".to_string());
+        push_unique_with_set(&mut eu_outbounds, &mut eu_seen, "auto-bypass".to_string());
     }
     for t in &eu_urltest_tags {
-        push_unique(&mut eu_outbounds, t.clone());
+        push_unique_with_set(&mut eu_outbounds, &mut eu_seen, t.clone());
     }
     for t in &all_bypass_tags {
-        push_unique(&mut eu_outbounds, t.clone());
+        push_unique_with_set(&mut eu_outbounds, &mut eu_seen, t.clone());
     }
     for t in &all_active_tags {
-        push_unique(&mut eu_outbounds, t.clone());
+        push_unique_with_set(&mut eu_outbounds, &mut eu_seen, t.clone());
     }
 
     let mut ai_outbounds = Vec::new();
+    let mut ai_seen = HashSet::new();
     if has_auto_ai {
-        ai_outbounds.push("auto-ai".to_string());
+        push_unique_with_set(&mut ai_outbounds, &mut ai_seen, "auto-ai".to_string());
     }
     if has_auto_bypass {
-        ai_outbounds.push("auto-bypass".to_string());
+        push_unique_with_set(&mut ai_outbounds, &mut ai_seen, "auto-bypass".to_string());
     }
     for t in &ai_urltest_tags {
-        push_unique(&mut ai_outbounds, t.clone());
+        push_unique_with_set(&mut ai_outbounds, &mut ai_seen, t.clone());
     }
     for t in &all_ai_tags {
-        push_unique(&mut ai_outbounds, t.clone());
+        push_unique_with_set(&mut ai_outbounds, &mut ai_seen, t.clone());
     }
-    push_unique(&mut ai_outbounds, "proxy-eu".to_string());
+    push_unique_with_set(&mut ai_outbounds, &mut ai_seen, "proxy-eu".to_string());
     for t in &all_bypass_tags {
-        push_unique(&mut ai_outbounds, t.clone());
+        push_unique_with_set(&mut ai_outbounds, &mut ai_seen, t.clone());
     }
     for t in &all_active_tags {
-        push_unique(&mut ai_outbounds, t.clone());
+        push_unique_with_set(&mut ai_outbounds, &mut ai_seen, t.clone());
     }
 
     let mut voice_outbounds = Vec::new();
+    let mut voice_seen = HashSet::new();
     if has_auto_bypass {
-        voice_outbounds.push("auto-bypass".to_string());
+        push_unique_with_set(&mut voice_outbounds, &mut voice_seen, "auto-bypass".to_string());
     }
     for t in &all_voice_tags {
-        push_unique(&mut voice_outbounds, t.clone());
+        push_unique_with_set(&mut voice_outbounds, &mut voice_seen, t.clone());
     }
-    push_unique(&mut voice_outbounds, "proxy-eu".to_string());
+    push_unique_with_set(&mut voice_outbounds, &mut voice_seen, "proxy-eu".to_string());
     for t in &all_bypass_tags {
-        push_unique(&mut voice_outbounds, t.clone());
+        push_unique_with_set(&mut voice_outbounds, &mut voice_seen, t.clone());
     }
     for t in &all_active_tags {
-        push_unique(&mut voice_outbounds, t.clone());
+        push_unique_with_set(&mut voice_outbounds, &mut voice_seen, t.clone());
     }
 
-    let node_by_tag: HashMap<&str, &Node> = nodes
-        .iter()
-        .map(|n| (n.tag.as_str(), n))
-        .collect();
     let udp_base_pool = if !primary_regular_non_tiktok_tags.is_empty() {
         &primary_regular_non_tiktok_tags
     } else if !primary_non_bypass_tags.is_empty() {
@@ -621,8 +655,7 @@ pub fn build_selector_plan_with_cache(
             node_by_tag
                 .get(tag.as_str())
                 .and_then(|n| {
-                    cache
-                        .get(&n.key)
+                    lookup_node_metric(cache, n)
                         .filter(|m| m.measured_via_bridge == Some(n.needs_xray_bridge))
                 })
                 .is_some_and(|m| m.anti_tspu_ok == Some(true))
@@ -634,7 +667,7 @@ pub fn build_selector_plan_with_cache(
         .filter_map(|(idx, tag)| {
             let node = node_by_tag.get(tag.as_str()).copied()?;
             let metric = scan_cache.and_then(|c| {
-                c.get(&node.key)
+                lookup_node_metric(c, node)
                     .filter(|m| m.measured_via_bridge == Some(node.needs_xray_bridge))
             });
             let alive_rank = match metric.and_then(|m| m.anti_tspu_ok) {
@@ -674,21 +707,22 @@ pub fn build_selector_plan_with_cache(
     }
     let has_auto_udp = !auto_udp_tags.is_empty();
     let mut udp_outbounds = Vec::new();
+    let mut udp_seen = HashSet::new();
     if has_auto_udp {
-        udp_outbounds.push("auto-udp".to_string());
+        push_unique_with_set(&mut udp_outbounds, &mut udp_seen, "auto-udp".to_string());
     }
     for t in &auto_udp_tags {
-        push_unique(&mut udp_outbounds, t.clone());
+        push_unique_with_set(&mut udp_outbounds, &mut udp_seen, t.clone());
     }
-    push_unique(&mut udp_outbounds, "proxy-eu".to_string());
+    push_unique_with_set(&mut udp_outbounds, &mut udp_seen, "proxy-eu".to_string());
     if has_auto_bypass {
-        push_unique(&mut udp_outbounds, "auto-bypass".to_string());
+        push_unique_with_set(&mut udp_outbounds, &mut udp_seen, "auto-bypass".to_string());
     }
     for t in &all_bypass_tags {
-        push_unique(&mut udp_outbounds, t.clone());
+        push_unique_with_set(&mut udp_outbounds, &mut udp_seen, t.clone());
     }
     for t in &all_active_tags {
-        push_unique(&mut udp_outbounds, t.clone());
+        push_unique_with_set(&mut udp_outbounds, &mut udp_seen, t.clone());
     }
 
     let scored_top5 = if has_auto_eu {
@@ -699,8 +733,20 @@ pub fn build_selector_plan_with_cache(
         Vec::new()
     };
     let best_eu_tag = scored_top5.first().cloned();
+    // Preserve failover redundancy: if only 1 node has Phase 2 speed metrics (e.g. after single-node
+    // test), backfill remaining slots up to Top-5 from latency-sorted candidates.
     let effective_auto_eu_tags = if scored_top5.is_empty() {
-        eu_urltest_tags
+        sort_tags_by_latency(nodes, &eu_urltest_tags, scan_cache)
+    } else if scored_top5.len() == 1 && eu_urltest_tags.len() > 1 {
+        let mut pool = scored_top5;
+        let mut pool_seen: HashSet<String> = pool.iter().cloned().collect();
+        for t in sort_tags_by_latency(nodes, &eu_urltest_tags, scan_cache) {
+            if pool.len() >= TOP5_SPEED_POOL_SIZE {
+                break;
+            }
+            push_unique_with_set(&mut pool, &mut pool_seen, t);
+        }
+        pool
     } else {
         scored_top5
     };
@@ -713,12 +759,22 @@ pub fn build_selector_plan_with_cache(
         Vec::new()
     };
     let best_ai_tag = scored_ai_top5.first().cloned();
-    let effective_auto_ai_tags = if !scored_ai_top5.is_empty() {
-        scored_ai_top5
-    } else {
+    let effective_auto_ai_tags = if scored_ai_top5.is_empty() {
         let mut sorted = sort_tags_by_latency(nodes, &ai_urltest_tags, scan_cache);
         sorted.truncate(TOP5_SPEED_POOL_SIZE);
         sorted
+    } else if scored_ai_top5.len() == 1 && ai_urltest_tags.len() > 1 {
+        let mut pool = scored_ai_top5;
+        let mut pool_seen: HashSet<String> = pool.iter().cloned().collect();
+        for t in sort_tags_by_latency(nodes, &ai_urltest_tags, scan_cache) {
+            if pool.len() >= TOP5_SPEED_POOL_SIZE {
+                break;
+            }
+            push_unique_with_set(&mut pool, &mut pool_seen, t);
+        }
+        pool
+    } else {
+        scored_ai_top5
     };
 
     let scored_voice_top5 = if !primary_voice_tags.is_empty() {
@@ -734,11 +790,14 @@ pub fn build_selector_plan_with_cache(
             .next()
     });
 
+    let is_reserved_auto_tag = |tag: &str| {
+        matches!(tag, "auto-eu" | "auto-ai" | "auto-udp" | "auto-bypass")
+    };
     let manual_main_tag = state
         .selected_main_tag
         .as_deref()
         .filter(|tag| {
-            *tag != "auto-bypass"
+            !is_reserved_auto_tag(tag)
                 && !all_bypass_tags.iter().any(|b| b == *tag)
                 && eu_outbounds.iter().any(|x| x == tag)
         })
@@ -747,7 +806,7 @@ pub fn build_selector_plan_with_cache(
         .selected_ai_tag
         .as_deref()
         .filter(|tag| {
-            *tag != "auto-bypass"
+            !is_reserved_auto_tag(tag)
                 && !all_bypass_tags.iter().any(|b| b == *tag)
                 && ai_outbounds.iter().any(|x| x == tag)
         })
@@ -759,16 +818,12 @@ pub fn build_selector_plan_with_cache(
 
     let fallback_normal_eu: Option<String> = if has_auto_eu {
         Some("auto-eu".to_string())
-    } else if let Some(ref best) = best_eu_tag {
-        Some(best.clone())
     } else {
         non_bypass_active_tags.first().cloned()
     };
 
     let fallback_normal_ai: String = if has_auto_ai {
         "auto-ai".to_string()
-    } else if let Some(ref best) = best_ai_tag {
-        best.clone()
     } else {
         "proxy-eu".to_string()
     };
@@ -784,10 +839,9 @@ pub fn build_selector_plan_with_cache(
             let Some(norm_fallback) = fallback_normal_eu.clone() else {
                 return Err("Нет ни одного обычного (не-Обход) сервера. Переключите сценарий на «Обход блокировок» или добавьте обычный сервер.".to_string());
             };
-            let udp = if let Some(ref manual) = manual_main_tag {
-                manual.clone()
-            } else {
-                fallback_normal_udp
+            let udp = match manual_main_tag.as_deref() {
+                Some(manual) if udp_outbounds.iter().any(|x| x == manual) => manual.to_string(),
+                _ => fallback_normal_udp,
             };
             let eu = manual_main_tag.unwrap_or(norm_fallback);
             let ai = manual_ai_tag.unwrap_or(fallback_normal_ai);
@@ -804,9 +858,7 @@ pub fn build_selector_plan_with_cache(
                 })
                 .map(|s| s.to_string());
             if let Some(tag) = manual_bypass {
-                let ai_route = if has_auto_bypass && all_bypass_tags.iter().all(|b| b != &tag) {
-                    "auto-bypass".to_string()
-                } else if ai_outbounds.iter().any(|x| x == &tag) {
+                let ai_route = if ai_outbounds.iter().any(|x| x == &tag) {
                     tag.clone()
                 } else if has_auto_bypass {
                     "auto-bypass".to_string()
@@ -836,14 +888,10 @@ pub fn build_selector_plan_with_cache(
                     "auto-bypass".to_string(),
                 )
             } else {
-                let fb = fallback_normal_eu.unwrap_or_else(|| eu_outbounds[0].clone());
-                // Never auto-switch onto Reserve without explicit user action
-                (
-                    fb,
-                    "proxy-eu".to_string(),
-                    "proxy-eu".to_string(),
-                    "proxy-eu".to_string(),
-                )
+                return Err(
+                    "Нет серверов для режима «Обход блокировок». Добавьте сервер обхода или переключитесь на «Обычный режим»."
+                        .to_string(),
+                );
             }
         }
     };
@@ -897,6 +945,7 @@ pub fn generate_singbox_config(
 enum ConfigTarget<'a> {
     Desktop {
         ui_dir: &'a Path,
+        rules_dir: Option<&'a Path>,
         bind_interface: Option<&'a str>,
     },
     Android,
@@ -938,10 +987,38 @@ pub fn generate_singbox_config_desktop(
     clash_secret: String,
     bind_interface: Option<&str>,
 ) -> Result<GeneratedSingBox, String> {
+    generate_singbox_config_desktop_with_rules(
+        project_root,
+        ui_dir,
+        None,
+        nodes,
+        xray_routes,
+        state,
+        mode,
+        ports,
+        clash_secret,
+        bind_interface,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_singbox_config_desktop_with_rules(
+    project_root: &Path,
+    ui_dir: &Path,
+    rules_dir_override: Option<&Path>,
+    nodes: &[Node],
+    xray_routes: &[XrayBridgeRoute],
+    state: &AppState,
+    mode: AppMode,
+    ports: RuntimePorts,
+    clash_secret: String,
+    bind_interface: Option<&str>,
+) -> Result<GeneratedSingBox, String> {
     generate_singbox_config_inner(
         project_root,
         ConfigTarget::Desktop {
             ui_dir,
+            rules_dir: rules_dir_override,
             bind_interface,
         },
         nodes,
@@ -1006,11 +1083,10 @@ fn generate_singbox_config_inner(
 
     let mut outbounds: Vec<Value> = Vec::new();
     let mut all_tags: Vec<String> = Vec::new();
-    let mut server_domains: BTreeSet<String> = BTreeSet::new();
 
     for node in nodes {
-        if node.server.parse::<std::net::IpAddr>().is_err() {
-            server_domains.insert(node.server.clone());
+        if node.role == NodeRole::Direct {
+            continue;
         }
 
         let sb_tag = node.tag.clone();
@@ -1034,6 +1110,11 @@ fn generate_singbox_config_inner(
         } else if let NodeBackend::SingBox(val) = &node.backend {
             let mut v = val.clone();
             v["tag"] = json!(sb_tag);
+            if !state.allow_insecure_tls {
+                if let Some(tls_map) = v.get_mut("tls").and_then(|t| t.as_object_mut()) {
+                    tls_map.remove("insecure");
+                }
+            }
             if let Some(iface) = desktop_bind_iface {
                 if v.get("bind_interface").is_none() && v.get("detour").is_none() {
                     v["bind_interface"] = json!(iface);
@@ -1211,7 +1292,7 @@ fn generate_singbox_config_inner(
                 "type": "tun",
                 "tag": "tun-in",
                 "interface_name": "rfvpn-tun",
-                "address": ["172.19.10.1/30"],
+                "address": ["172.19.10.1/30", "fdfe:dcba:9876::1/126"],
                 "mtu": 1480,
                 "auto_route": true,
                 "strict_route": true,
@@ -1223,13 +1304,17 @@ fn generate_singbox_config_inner(
                     "169.254.0.0/16",
                     "127.0.0.0/8",
                     "224.0.0.0/4",
-                    "255.255.255.255/32"
+                    "255.255.255.255/32",
+                    "::1/128",
+                    "fe80::/10",
+                    "fc00::/7",
+                    "ff00::/8"
                 ]
             }),
             ConfigTarget::Android => json!({
                 "type": "tun",
                 "tag": "tun-in",
-                "address": ["172.19.10.1/30"],
+                "address": ["172.19.10.1/30", "fdfe:dcba:9876::1/126"],
                 "mtu": 1480,
                 "auto_route": false,
                 "strict_route": false,
@@ -1239,11 +1324,14 @@ fn generate_singbox_config_inner(
         inbounds.insert(0, tun_inbound);
     }
 
-    let direct_dns_ip = if state.direct_dns.trim().is_empty() {
-        "77.88.8.8"
-    } else {
-        state.direct_dns.trim()
-    };
+    let direct_dns_ip: String = state
+        .direct_dns
+        .trim()
+        .parse::<IpAddr>()
+        .ok()
+        .filter(|ip| crate::http_safe::is_public_routable_ip(*ip))
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "77.88.8.8".to_string());
 
     let mut dns_rules: Vec<Value> = match target {
         ConfigTarget::Desktop { .. } => vec![json!({
@@ -1252,12 +1340,6 @@ fn generate_singbox_config_inner(
         })],
         ConfigTarget::Android => Vec::new(),
     };
-    if !server_domains.is_empty() {
-        dns_rules.push(json!({
-            "domain": server_domains.into_iter().collect::<Vec<_>>(),
-            "server": "dns-direct"
-        }));
-    }
 
     if mode == AppMode::Tun {
         match target {
@@ -1297,6 +1379,11 @@ fn generate_singbox_config_inner(
     }
 
     dns_rules.push(json!({
+        "rule_set": ["user-block"],
+        "action": "predefined",
+        "rcode": "NXDOMAIN"
+    }));
+    dns_rules.push(json!({
         "domain_suffix": ["resolver.arpa", "in-addr.arpa", "ip6.arpa"],
         "action": "predefined",
         "rcode": "NXDOMAIN"
@@ -1314,7 +1401,13 @@ fn generate_singbox_config_inner(
         "rule_set": ["user-us"],
         "server": "dns-proxy"
     }));
-    let rules_dir = project_root.join("rules");
+    let rules_dir = match target {
+        ConfigTarget::Desktop {
+            rules_dir: Some(override_dir),
+            ..
+        } => override_dir.to_path_buf(),
+        _ => project_root.join("rules"),
+    };
     let present_extra_ru_tags: Vec<&'static str> = OPTIONAL_RU_GEOSITE_TAGS
         .iter()
         .copied()
@@ -1349,7 +1442,7 @@ fn generate_singbox_config_inner(
             });
             if let Some(iface) = desktop_bind_iface {
                 let is_loopback = direct_dns_ip
-                    .parse::<std::net::IpAddr>()
+                    .parse::<IpAddr>()
                     .is_ok_and(|ip| ip.is_loopback());
                 if !is_loopback {
                     srv["bind_interface"] = json!(iface);
@@ -1358,8 +1451,9 @@ fn generate_singbox_config_inner(
             srv
         }
         ConfigTarget::Android => json!({
-            "type": "local",
-            "tag": "dns-direct"
+            "type": "udp",
+            "tag": "dns-direct",
+            "server": direct_dns_ip
         }),
     };
 
@@ -1382,10 +1476,10 @@ fn generate_singbox_config_inner(
     let mut rules: Vec<Value> = vec![
         json!({"action": "sniff"}),
         json!({"protocol": "dns", "action": "hijack-dns"}),
-        // Reject Android netd Opportunistic DoT probes to virtual TUN DNS subnet immediately
-        // instead of letting `ip_is_private -> direct` time out on port 853.
+        // Reject Android netd / OS Opportunistic DoT probes on virtual TUN DNS and localhost
+        // before `ip_is_private -> direct`, and reject all DoT (port 853) so DNS uses hijacked resolvers.
         json!({
-            "ip_cidr": ["172.19.10.0/30"],
+            "ip_cidr": ["172.19.10.0/30", "fdfe:dcba:9876::/126"],
             "port": [853],
             "action": "reject"
         }),
@@ -1395,11 +1489,26 @@ fn generate_singbox_config_inner(
             "port": [853],
             "action": "reject"
         }),
+        json!({
+            "network": ["tcp", "udp"],
+            "port": [853],
+            "action": "reject"
+        }),
+        // Prevent SSRF to loopback / local TUN subnets via unauthenticated local `mixed-in`.
+        json!({
+            "inbound": ["mixed-in"],
+            "ip_cidr": ["127.0.0.0/8", "::1/128", "172.19.10.0/30", "fdfe:dcba:9876::/126"],
+            "action": "reject"
+        }),
     ];
     rules.extend(test_rules);
     rules.push(json!({
         "inbound": ["socks-telemetry"],
         "outbound": "proxy-udp"
+    }));
+    rules.push(json!({
+        "rule_set": ["user-block"],
+        "action": "reject"
     }));
 
     rules.push(json!({
@@ -1416,14 +1525,6 @@ fn generate_singbox_config_inner(
             "outbound": "direct"
         }));
     }
-    rules.push(json!({
-        "protocol": "bittorrent",
-        "outbound": "direct"
-    }));
-    rules.push(json!({
-        "rule_set": ["user-block"],
-        "action": "reject"
-    }));
 
     if mode == AppMode::Tun {
         match target {
@@ -1462,20 +1563,77 @@ fn generate_singbox_config_inner(
         }
     }
 
+    // Only bypass BitTorrent automatically in VariantB ("all apps") so users who explicitly add
+    // a torrent client in VariantA ("selected apps only") do not silently leak their real IP.
+    if state.route_policy == RoutePolicy::VariantB {
+        rules.push(json!({
+            "protocol": "bittorrent",
+            "outbound": "direct"
+        }));
+    }
+
     rules.push(json!({
         "rule_set": ["user-direct"],
         "outbound": "direct"
     }));
-    // Reject HTTP/3 QUIC for Gemini/AI domains so Chrome falls back to TCP rules reliably
+
+    // Separate VOICE-UDP outbound for Discord UDP calls BEFORE `user-eu` so `discord.media`
+    // in `user-eu` never swallows Discord voice UDP onto TCP-centric `proxy-eu`.
+    match target {
+        ConfigTarget::Desktop { .. } => {
+            rules.push(json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    {"network": ["udp"]},
+                    {"process_path_regex": [r"(?i).*\\discord\\.*\.exe$"]}
+                ],
+                "outbound": "proxy-voice"
+            }));
+            rules.push(json!({
+                "domain_suffix": ["discord.media", "discordapp.net"],
+                "network": ["udp"],
+                "outbound": "proxy-voice"
+            }));
+        }
+        ConfigTarget::Android => {
+            if plan.voice_target != "proxy-eu"
+                && plan.voice_target != plan.eu_target
+                && plan.voice_target != plan.udp_target
+            {
+                rules.push(json!({
+                    "type": "logical",
+                    "mode": "and",
+                    "rules": [
+                        {"network": ["udp"]},
+                        {"package_name": ["com.discord"]}
+                    ],
+                    "outbound": "proxy-voice"
+                }));
+            }
+            rules.push(json!({
+                "domain_suffix": ["discord.media", "discordapp.net"],
+                "network": ["udp"],
+                "outbound": "proxy-voice"
+            }));
+        }
+    }
+
+    // Reject HTTP/3 QUIC for Gemini/AI, YouTube, and user-eu domains so browsers stay on TCP/HTTP2.
     rules.push(json!({
         "rule_set": ["user-us"],
         "network": ["udp"],
         "port": [443],
         "action": "reject"
     }));
-    // Reject HTTP/3 QUIC for YouTube so playback stays on smooth TCP/HTTP2 without UDP-over-TCP drops
     rules.push(json!({
         "domain_suffix": ["youtube.com", "googlevideo.com", "ytimg.com"],
+        "network": ["udp"],
+        "port": [443],
+        "action": "reject"
+    }));
+    rules.push(json!({
+        "rule_set": ["user-eu"],
         "network": ["udp"],
         "port": [443],
         "action": "reject"
@@ -1497,41 +1655,8 @@ fn generate_singbox_config_inner(
         "outbound": "direct"
     }));
 
-    // Separate VOICE-UDP outbound for Discord UDP calls
-    match target {
-        ConfigTarget::Desktop { .. } => {
-            rules.push(json!({
-                "type": "logical",
-                "mode": "and",
-                "rules": [
-                    {"network": ["udp"]},
-                    {"process_path_regex": [r"(?i).*\\discord\\.*\.exe$"]}
-                ],
-                "outbound": "proxy-voice"
-            }));
-        }
-        ConfigTarget::Android => {
-            if plan.voice_target != "proxy-eu" && plan.voice_target != plan.eu_target {
-                rules.push(json!({
-                    "type": "logical",
-                    "mode": "and",
-                    "rules": [
-                        {"network": ["udp"]},
-                        {"package_name": ["com.discord"]}
-                    ],
-                    "outbound": "proxy-voice"
-                }));
-            }
-            rules.push(json!({
-                "domain_suffix": ["discord.media", "discordapp.net"],
-                "network": ["udp"],
-                "outbound": "proxy-voice"
-            }));
-        }
-    }
-
-    // Reject browser HTTP/3 QUIC on UDP/443 across all proxied traffic so browsers fall back to
-    // clean TCP/HTTP2 rather than queueing QUIC-over-TCP inside VLESS/Trojan streams.
+    // Reject browser HTTP/3 QUIC on UDP/443 across all remaining proxied traffic so browsers fall back
+    // to clean TCP/HTTP2 rather than queueing QUIC-over-TCP inside VLESS/Trojan streams.
     rules.push(json!({
         "network": ["udp"],
         "port": [443],
@@ -1610,7 +1735,8 @@ fn generate_singbox_config_inner(
         ConfigTarget::Desktop { ui_dir, .. } => json!({
             "external_controller": format!("127.0.0.1:{}", ports.clash_port),
             "external_ui": path_str(ui_dir),
-            "secret": clash_secret
+            "secret": clash_secret,
+            "access_control_allow_origin": ["http://127.0.0.1"]
         }),
         ConfigTarget::Android => json!({
             "external_controller": format!("127.0.0.1:{}", ports.clash_port),
@@ -1666,6 +1792,7 @@ mod tests {
             protocol: "vless".into(),
             needs_xray_bridge: false,
             bridge_reason: None,
+            insecure_tls: false,
             backend: NodeBackend::SingBox(json!({
                 "type": "vless",
                 "tag": tag,
@@ -2623,5 +2750,146 @@ mod tests {
             tel_route_idx < priv_idx,
             "socks-telemetry -> proxy-udp must precede ip_is_private"
         );
+    }
+
+    #[test]
+    fn ipv6_tun_security_guards_and_real_singbox_tun_check() {
+        let mut insecure_node = mk_node("n1", "DE-insecure", NodeRole::Eu, false);
+        insecure_node.insecure_tls = true;
+        if let NodeBackend::SingBox(ref mut v) = insecure_node.backend {
+            v["tls"] = json!({
+                "enabled": true,
+                "server_name": "de.example.invalid",
+                "insecure": true
+            });
+        }
+        let nodes = vec![insecure_node];
+
+        // 1. Reserved selector tag "auto-eu" as manual_main_tag must not create a self-loop
+        let state_loop = AppState {
+            selected_main_tag: Some("auto-eu".to_string()),
+            allow_insecure_tls: false,
+            ..AppState::default()
+        };
+        let plan = build_selector_plan(&nodes, &state_loop).unwrap();
+        assert!(plan.auto_mode_active);
+        assert_eq!(plan.eu_target, "auto-eu");
+
+        // 2. TrafficScenario::Bypass with no bypass nodes must fail explicitly
+        let state_bypass = AppState {
+            active_scenario: TrafficScenario::Bypass,
+            ..AppState::default()
+        };
+        assert!(
+            build_selector_plan(&nodes, &state_bypass).is_err(),
+            "Bypass scenario without bypass nodes must return Err"
+        );
+
+        // 3. allow_insecure_tls = false strips tls.insecure; true preserves it
+        let tmp = std::env::temp_dir().join(format!("ambi_ipv6_tun_{}", random_hex(4)));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = crate::paths::Paths::from_data_root(&tmp).unwrap();
+        crate::store::ensure_user_rule_files_exist(&paths);
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        for srs in ["geosite-category-ru.srs", "geoip-ru.srs"] {
+            let src = repo_root.join("rules").join(srs);
+            if src.is_file() {
+                let _ = std::fs::copy(src, paths.rules_dir.join(srs));
+            }
+        }
+
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            test_socks_port: 17899,
+            telemetry_socks_port: 17902,
+            clash_port: 19097,
+            xray_bridge_port: 20170,
+        };
+        let gen_strict = generate_singbox_config(
+            &tmp,
+            &nodes,
+            &[],
+            &state_loop,
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+
+        let ob_strict = gen_strict.config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "DE-insecure")
+            .unwrap();
+        assert!(
+            ob_strict["tls"].get("insecure").is_none(),
+            "tls.insecure must be stripped when allow_insecure_tls=false"
+        );
+
+        // Dual-stack IPv6 TUN address + mixed-in SSRF reject + user-block DNS NXDOMAIN
+        let tun_in = gen_strict.config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == "tun-in")
+            .unwrap();
+        let tun_addrs = tun_in["address"].as_array().unwrap();
+        assert!(tun_addrs.iter().any(|a| a == "172.19.10.1/30"));
+        assert!(tun_addrs.iter().any(|a| a == "fdfe:dcba:9876::1/126"));
+
+        let dns_rules = gen_strict.config["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules
+            .iter()
+            .any(|r| r["rule_set"] == json!(["user-block"]) && r["rcode"] == "NXDOMAIN"));
+
+        let route_rules = gen_strict.config["route"]["rules"].as_array().unwrap();
+        assert!(route_rules
+            .iter()
+            .any(|r| r["inbound"] == json!(["mixed-in"]) && r["action"] == "reject"));
+
+        let state_allow_insecure = AppState {
+            allow_insecure_tls: true,
+            ..AppState::default()
+        };
+        let gen_relaxed = generate_singbox_config(
+            &tmp,
+            &nodes,
+            &[],
+            &state_allow_insecure,
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+        let ob_relaxed = gen_relaxed.config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "DE-insecure")
+            .unwrap();
+        assert_eq!(ob_relaxed["tls"]["insecure"], true);
+
+        // Validate generated Desktop IPv6 TUN config against real sing-box binary if present
+        let singbox_exe = repo_root.join("bin").join("sing-box.exe");
+        if singbox_exe.is_file() {
+            let sb_path = paths.runtime_dir.join("sing-box-tun-check.json");
+            std::fs::create_dir_all(&paths.runtime_dir).unwrap();
+            std::fs::write(&sb_path, serde_json::to_vec_pretty(&gen_strict.config).unwrap())
+                .unwrap();
+            let sb_out = std::process::Command::new(&singbox_exe)
+                .args(["check", "-c"])
+                .arg(&sb_path)
+                .output()
+                .expect("run sing-box check on IPv6 TUN config");
+            assert!(
+                sb_out.status.success(),
+                "sing-box check failed on IPv6 TUN config: {}{}",
+                String::from_utf8_lossy(&sb_out.stdout),
+                String::from_utf8_lossy(&sb_out.stderr)
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

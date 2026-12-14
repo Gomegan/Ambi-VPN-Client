@@ -229,12 +229,25 @@ pub fn resolve_exe_path(
     running_by_name: &HashMap<String, PathBuf>,
 ) -> Option<PathBuf> {
     let trimmed = target.trim().trim_matches('"');
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > 300 || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    // Security: strictly reject UNC network paths (`\\server\share`) and Win32 device prefixes
+    // so `/icon/...` requests can never trigger SMB Net-NTLMv2 authentication or hang on LAN I/O.
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
         return None;
     }
 
     if trimmed.contains('\\') || trimmed.contains('/') {
         let direct = PathBuf::from(trimmed);
+        let mut comps = direct.components();
+        let is_local_drive = matches!(
+            comps.next(),
+            Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))
+        ) && matches!(comps.next(), Some(std::path::Component::RootDir));
+        if !is_local_drive {
+            return None;
+        }
         return if direct.is_file() { Some(direct) } else { None };
     }
 

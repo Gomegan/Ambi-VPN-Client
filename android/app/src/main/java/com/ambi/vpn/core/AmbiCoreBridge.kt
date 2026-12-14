@@ -61,6 +61,7 @@ private data class CmdAddSubscription(
     val ua_profile: String = "happ",
     val custom_ua: String = "",
     val force_reserve: Boolean? = null,
+    val allow_http: Boolean = false,
 )
 
 @Serializable
@@ -83,6 +84,7 @@ private data class CmdById(
 private data class CmdImportDeeplink(
     val cmd: String = "import_deeplink",
     val input: String,
+    val allow_http: Boolean = false,
 )
 
 @Serializable
@@ -114,6 +116,7 @@ private data class CmdUpdateSettings(
     val auto_connect_on_launch: Boolean? = null,
     val auto_update_subscriptions: Boolean? = null,
     val sub_update_interval_hours: Int? = null,
+    val allow_insecure_tls: Boolean? = null,
 )
 
 @Serializable
@@ -211,6 +214,7 @@ object AmbiCoreBridge {
         uaProfile: String = "happ",
         customUa: String = "",
         forceReserve: Boolean? = null,
+        allowHttp: Boolean = false,
     ): AppSnapshot = invokeTyped(
         CmdAddSubscription(
             name = name,
@@ -219,6 +223,7 @@ object AmbiCoreBridge {
             ua_profile = uaProfile,
             custom_ua = customUa,
             force_reserve = forceReserve,
+            allow_http = allowHttp,
         ),
     )
 
@@ -247,8 +252,8 @@ object AmbiCoreBridge {
     suspend fun deleteSubscription(id: String): AppSnapshot =
         invokeTyped(CmdById(cmd = "delete_subscription", id = id))
 
-    suspend fun importDeeplink(input: String): AppSnapshot =
-        invokeTyped(CmdImportDeeplink(input = input))
+    suspend fun importDeeplink(input: String, allowHttp: Boolean = false): AppSnapshot =
+        invokeTyped(CmdImportDeeplink(input = input, allow_http = allowHttp))
 
     suspend fun setRoutePolicy(policy: String): AppSnapshot =
         invokeTyped(CmdSetRoutePolicy(policy = policy))
@@ -279,6 +284,7 @@ object AmbiCoreBridge {
         autoConnectOnLaunch: Boolean? = null,
         autoUpdateSubscriptions: Boolean? = null,
         subUpdateIntervalHours: Int? = null,
+        allowInsecureTls: Boolean? = null,
     ): AppSnapshot = invokeTyped(
         CmdUpdateSettings(
             direct_dns = directDns,
@@ -287,6 +293,7 @@ object AmbiCoreBridge {
             auto_connect_on_launch = autoConnectOnLaunch,
             auto_update_subscriptions = autoUpdateSubscriptions,
             sub_update_interval_hours = subUpdateIntervalHours,
+            allow_insecure_tls = allowInsecureTls,
         ),
     )
 

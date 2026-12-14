@@ -9,7 +9,7 @@
 
 # Go sing-box JNI exports + Cgo reverse-JNI callbacks (libsingbox_jni.so)
 -keep class com.ambi.vpn.engine.NativeSingbox {
-    public native <methods>;
+    native <methods>;
     public static boolean onProtectSocket(int);
     public static int onFindConnectionOwner(int, java.lang.String, int, java.lang.String, int);
     public static java.lang.String onPackageNameByUid(int);
@@ -19,7 +19,7 @@
 
 # Go Xray JNI exports (libxray_jni.so)
 -keep class com.ambi.vpn.engine.NativeXray {
-    public native <methods>;
+    native <methods>;
     *;
 }
 

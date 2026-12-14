@@ -37,6 +37,7 @@ import com.ambi.vpn.core.RoutePolicies
 import com.ambi.vpn.core.TrafficScenarios
 import com.ambi.vpn.core.TunnelPhase
 import com.ambi.vpn.engine.NativeSingbox
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -272,13 +273,33 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         val stopFilter = IntentFilter(ServiceIpcContract.ACTION_REQUEST_STOP)
         val uiFilter = IntentFilter(ServiceIpcContract.ACTION_UI_VISIBILITY)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(stopRequestReceiver, stopFilter, Context.RECEIVER_NOT_EXPORTED)
-            registerReceiver(uiVisibilityReceiver, uiFilter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(
+                stopRequestReceiver,
+                stopFilter,
+                ServiceIpcContract.PERMISSION_INTERNAL_IPC,
+                null,
+                Context.RECEIVER_NOT_EXPORTED,
+            )
+            registerReceiver(
+                uiVisibilityReceiver,
+                uiFilter,
+                ServiceIpcContract.PERMISSION_INTERNAL_IPC,
+                null,
+                Context.RECEIVER_NOT_EXPORTED,
+            )
         } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(stopRequestReceiver, stopFilter)
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(uiVisibilityReceiver, uiFilter)
+            registerReceiver(
+                stopRequestReceiver,
+                stopFilter,
+                ServiceIpcContract.PERMISSION_INTERNAL_IPC,
+                null,
+            )
+            registerReceiver(
+                uiVisibilityReceiver,
+                uiFilter,
+                ServiceIpcContract.PERMISSION_INTERNAL_IPC,
+                null,
+            )
         }
         val screenFilter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
@@ -289,7 +310,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: return START_NOT_STICKY
+        val action = intent?.action
         when (action) {
             ServiceIpcContract.ACTION_START_VPN,
             ServiceIpcContract.ACTION_START_SCAN_CORE -> {
@@ -315,6 +336,9 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                     demoteAndStop()
                     return START_NOT_STICKY
                 }
+                if (!scanOnly) {
+                    saveLastVpnPlan(planJson, directDns)
+                }
 
                 serviceScope.launch {
                     lifecycleMutex.withLock {
@@ -331,8 +355,62 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                     demoteAndStop()
                 }
             }
+
+            // System Always-on VPN start (`android.net.VpnService` or null intent restart)
+            null, SERVICE_INTERFACE -> {
+                promoteForeground(
+                    statusText = getString(R.string.notif_status_connecting),
+                    showStopAction = true,
+                )
+                val restored = loadLastVpnPlan()
+                if (restored == null) {
+                    broadcastStatus(
+                        TunnelPhase.ERROR,
+                        error = "Откройте Ambi для запуска VPN (Always-on)",
+                    )
+                    demoteAndStop()
+                    return START_NOT_STICKY
+                }
+                val (plan, directDns) = restored
+                serviceScope.launch {
+                    lifecycleMutex.withLock {
+                        startTunnelLocked(plan, directDns, scanOnly = false)
+                    }
+                }
+            }
         }
         return START_NOT_STICKY
+    }
+
+    private fun saveLastVpnPlan(planJson: String, directDns: String) {
+        runCatching {
+            val runtimeDir = File(filesDir, "runtime").apply { mkdirs() }
+            val dst = File(runtimeDir, "last-vpn-plan.json")
+            val tmp = File(runtimeDir, "last-vpn-plan.json.tmp")
+            val wrapper = JSONObject().apply {
+                put("planJson", planJson)
+                put("directDns", directDns)
+            }
+            tmp.writeText(wrapper.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(dst)) {
+                dst.writeText(wrapper.toString(), Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
+    private fun loadLastVpnPlan(): Pair<PreparedTunnelPlan, String>? {
+        return runCatching {
+            val file = File(filesDir, "runtime/last-vpn-plan.json")
+            if (!file.isFile) return@runCatching null
+            val obj = JSONObject(file.readText(Charsets.UTF_8))
+            val planJson = obj.optString("planJson", "")
+            val directDns = obj.optString("directDns", "77.88.8.8").ifBlank { "77.88.8.8" }
+            if (planJson.isBlank()) return@runCatching null
+            val plan = AmbiJson.decodeFromString<PreparedTunnelPlan>(planJson)
+            if (!File(plan.singboxConfigPath).isFile) return@runCatching null
+            plan to directDns
+        }.getOrNull()
     }
 
     override fun onRevoke() {
@@ -593,11 +671,14 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             .setSession("Ambi VPN")
             .setMtu(1480)
             .addAddress("172.19.10.1", 30)
+            .addAddress("fdfe:dcba:9876::1", 126)
             .addDnsServer("172.19.10.2")
             .addRoute("0.0.0.0", 0)
+            .addRoute("::", 0)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            builder.setMetered(false)
+            val isMetered = networkTracker?.currentSnapshot()?.metered ?: false
+            builder.setMetered(isMetered)
         }
 
         applyPerAppRules(builder, plan)
@@ -633,7 +714,8 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             }
         } else {
             // Variant B ("All except excluded"): always exclude self so `:vpn` and `:xray` sockets never loop.
-            runCatching { builder.addDisallowedApplication(selfPkg) }
+            // Fail-closed: if Android refuses to exclude self, abort TUN creation instead of risking an infinite loop.
+            builder.addDisallowedApplication(selfPkg)
             for (pkg in plan.androidExcludedPackages) {
                 val trimmed = pkg.trim()
                 if (trimmed.isEmpty() || trimmed == selfPkg) continue
@@ -844,6 +926,8 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                             }
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Throwable) {
                     // Clash API stream reconnects cleanly on transient EOF/reset.
                 } finally {
@@ -908,14 +992,12 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         }
 
         private fun readHttpHeaders(inp: java.io.InputStream): Pair<ByteArray, Int>? {
-            val acc = ByteArrayOutputStream()
-            val one = ByteArray(1)
-            while (acc.size() < 16_384) {
-                val n = inp.read(one)
-                if (n <= 0) return null
-                acc.write(one[0].toInt())
-                val buf = acc.toByteArray()
-                val sz = buf.size
+            val buf = ByteArray(16_384)
+            var sz = 0
+            while (sz < buf.size) {
+                val b = inp.read()
+                if (b < 0) return null
+                buf[sz++] = b.toByte()
                 if (sz >= 4 &&
                     buf[sz - 4] == '\r'.code.toByte() &&
                     buf[sz - 3] == '\n'.code.toByte() &&
@@ -928,42 +1010,53 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             return null
         }
 
-        private fun drainChunkedBody(inp: java.io.InputStream): Boolean {
-            val lineBuf = ByteArrayOutputStream()
-            while (true) {
-                lineBuf.reset()
-                while (lineBuf.size() < 256) {
-                    val b = inp.read()
-                    if (b < 0) return false
-                    lineBuf.write(b)
-                    val arr = lineBuf.toByteArray()
-                    if (arr.size >= 2 && arr[arr.size - 2] == '\r'.code.toByte() && arr[arr.size - 1] == '\n'.code.toByte()) {
-                        break
-                    }
+        private fun readCrlfLine(inp: java.io.InputStream, buf: ByteArray, maxLen: Int): Int {
+            var sz = 0
+            val limit = maxLen.coerceAtMost(buf.size)
+            while (sz < limit) {
+                val b = inp.read()
+                if (b < 0) return -1
+                buf[sz++] = b.toByte()
+                if (sz >= 2 &&
+                    buf[sz - 2] == '\r'.code.toByte() &&
+                    buf[sz - 1] == '\n'.code.toByte()
+                ) {
+                    return sz
                 }
-                val sizeStr = String(lineBuf.toByteArray(), Charsets.US_ASCII)
+            }
+            return -1
+        }
+
+        private fun drainChunkedBody(inp: java.io.InputStream): Boolean {
+            val lineBuf = ByteArray(1024)
+            var totalDrained = 0
+            var chunkCount = 0
+            while (chunkCount < 256) {
+                chunkCount++
+                val n = readCrlfLine(inp, lineBuf, 256)
+                if (n < 2) return false
+                val sizeStr = String(lineBuf, 0, n, Charsets.US_ASCII)
                     .trim()
                     .substringBefore(';')
                 val chunkLen = sizeStr.toIntOrNull(16) ?: return false
+                if (chunkLen < 0 || chunkLen > 262_144) return false
                 if (chunkLen == 0) {
-                    // Consume trailing CRLF after last-chunk (and optional trailers up to empty CRLF)
-                    while (true) {
-                        lineBuf.reset()
-                        while (lineBuf.size() < 1024) {
-                            val b = inp.read()
-                            if (b < 0) return false
-                            lineBuf.write(b)
-                            val arr = lineBuf.toByteArray()
-                            if (arr.size >= 2 && arr[arr.size - 2] == '\r'.code.toByte() && arr[arr.size - 1] == '\n'.code.toByte()) {
-                                break
-                            }
-                        }
-                        if (lineBuf.size() <= 2) return true
+                    // Consume trailing CRLF after last-chunk (and bounded optional trailers up to empty CRLF)
+                    var trailers = 0
+                    while (trailers < 64) {
+                        trailers++
+                        val tn = readCrlfLine(inp, lineBuf, 1024)
+                        if (tn < 2) return false
+                        if (tn == 2) return true
                     }
+                    return false
                 }
+                totalDrained += chunkLen
+                if (totalDrained > 262_144) return false
                 val data = ByteArray(chunkLen + 2)
                 if (!readExactBytes(inp, data, data.size)) return false
             }
+            return false
         }
 
         fun probe(
@@ -1064,6 +1157,9 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                     } else {
                         TelemetryProbeOutcome.Measured(rttMs)
                     }
+                } catch (e: CancellationException) {
+                    reset()
+                    throw e
                 } catch (e: Throwable) {
                     val retryIdleClose = !openedFresh && attempt == 0 && e !is SocketTimeoutException
                     reset()
@@ -1930,7 +2026,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                 putExtra(ServiceIpcContract.EXTRA_ERROR, error)
             }
         }
-        sendBroadcast(intent)
+        sendBroadcast(intent, ServiceIpcContract.PERMISSION_INTERNAL_IPC)
         if (phaseChanged) {
             AmbiTileService.requestTileSync(this)
         }
@@ -1962,7 +2058,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         return when {
             bps < 1024L -> "${bps} Б/с"
             bps < 1024L * 1024L -> "${bps / 1024L} КБ/с"
-            else -> String.format("%.1f МБ/с", bps / (1024.0 * 1024.0))
+            else -> String.format(Locale.US, "%.1f МБ/с", bps / (1024.0 * 1024.0))
         }
     }
 

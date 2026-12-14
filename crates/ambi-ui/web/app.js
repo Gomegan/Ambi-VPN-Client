@@ -2,7 +2,7 @@
   "use strict";
 
   let snap = null;
-  let appVersion = "1.0.10";
+  let appVersion = "1.0.11";
   let lastScanRunning = false;
   let activeTab = "connect";
   let appsSubTab = "apps";
@@ -11,6 +11,7 @@
   let serverFilter = "all";
   let serverSort = "default";
   let subsExpanded = false;
+  let advancedExpanded = false;
   let diagExpanded = false;
   let diagLogKind = "runner";
   let diagLogs = null;
@@ -161,7 +162,7 @@
     renderUpdateBanner();
     showNotice(false, `Загрузка обновления Ambi v${availableUpdate.latestVersion}…`);
     try {
-      await rpc("install_update", { info: availableUpdate });
+      await rpc("install_update", {});
     } catch (e) {
       updateInstalling = false;
       renderUpdateBanner();
@@ -205,6 +206,10 @@
     if (dialog.getAttribute("closedby") !== "none") dialog.close();
   });
 
+  dialog.addEventListener("close", () => {
+    dialog.returnValue = "";
+  });
+
   function showModal(title, html, { lockClose = false, onMount = null } = {}) {
     dialogTitle.textContent = title;
     dialogBody.innerHTML = html;
@@ -216,6 +221,37 @@
 
   function closeModal() {
     if (dialog.open) dialog.close();
+  }
+
+  // Preserves active input value/selection and scroll offset across background snapshot ticks.
+  function withPreservedFocusAndScroll(container, renderFn) {
+    const scrollHost = $("main-scroll");
+    const prevScroll = scrollHost ? scrollHost.scrollTop : 0;
+    const active = document.activeElement;
+    let saved = null;
+    if (active && container.contains(active) && active.id && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT")) {
+      saved = {
+        id: active.id,
+        value: active.value,
+        isText: active.tagName === "TEXTAREA" || (active.tagName === "INPUT" && ["text", "search", "url", "password"].includes(active.type)),
+        selStart: active.selectionStart,
+        selEnd: active.selectionEnd,
+      };
+    }
+    renderFn();
+    if (saved) {
+      const next = $(saved.id);
+      if (next) {
+        if (saved.isText) next.value = saved.value;
+        next.focus({ preventScroll: true });
+        if (saved.isText && typeof saved.selStart === "number" && typeof saved.selEnd === "number") {
+          try {
+            next.setSelectionRange(saved.selStart, saved.selEnd);
+          } catch {}
+        }
+      }
+    }
+    if (scrollHost) scrollHost.scrollTop = prevScroll;
   }
 
   function isBypassActive() {
@@ -327,8 +363,8 @@
     const modeLabel =
       mode === "tun"
         ? snap.route_policy === "variant_a"
-          ? "Выбранные программы · TUN"
-          : "Все программы · TUN"
+          ? "Только выбранные программы"
+          : "Все программы"
         : "Системный прокси";
 
     const nodes = snap.nodes || [];
@@ -451,11 +487,21 @@
         </div>
       `;
     }
+    if (snap.has_insecure_nodes && !snap.allow_insecure_tls) {
+      html += `
+        <div class="alert-banner">
+          <span>Некоторые серверы в подписке требуют отключить проверку TLS-сертификата. По умолчанию это запрещено.</span>
+          <button id="btn-allow-insecure-connect" type="button" class="btn btn-sm">Разрешить…</button>
+        </div>
+      `;
+    }
     if (snap.last_error) {
       html += `<div class="alert-banner is-err"><span>${esc(snap.last_error)}</span></div>`;
     }
 
-    el.innerHTML = html;
+    withPreservedFocusAndScroll(el, () => {
+      el.innerHTML = html;
+    });
 
     $("btn-connect-cta").addEventListener("click", handleConnectToggle);
     $("card-route-main").addEventListener("click", () => openNodePicker("main"));
@@ -465,6 +511,7 @@
     });
     $("btn-empty-add-sub")?.addEventListener("click", handleQuickAddSub);
     $("btn-reconnect-dirty")?.addEventListener("click", () => runAction("reconnect_tun"));
+    $("btn-allow-insecure-connect")?.addEventListener("click", openAllowInsecureTlsModal);
   }
 
   async function handleConnectToggle() {
@@ -679,7 +726,9 @@
       html += `</div>`;
     }
 
-    el.innerHTML = html;
+    withPreservedFocusAndScroll(el, () => {
+      el.innerHTML = html;
+    });
 
     $("btn-quick-sub").addEventListener("click", handleQuickAddSub);
     $("btn-manual-sub")?.addEventListener("click", () => openSubModal(null));
@@ -693,12 +742,8 @@
     });
     const searchEl = $("srv-search");
     searchEl.addEventListener("input", (e) => {
-      const pos = e.target.selectionStart;
       serverSearch = e.target.value;
       renderServers();
-      const again = $("srv-search");
-      again.focus();
-      again.setSelectionRange(pos, pos);
     });
     el.querySelectorAll("[data-filter]").forEach((b) => {
       b.addEventListener("click", () => {
@@ -759,10 +804,16 @@
   async function handleQuickAddSub() {
     try {
       const res = await rpc("quick_add_subscription_clipboard");
-      if (res && res.added) {
-        showNotice(false, "Подписка добавлена из буфера обмена");
+      if (res && res.detected) {
+        openSubModal(
+          null,
+          res.clipboard || "",
+          res.name || "",
+          res.ua_profile || "happ",
+          !!res.is_raw
+        );
       } else {
-        openSubModal(null, res?.clipboard || "");
+        openSubModal(null);
       }
     } catch (e) {
       showNotice(true, e.message);
@@ -779,11 +830,14 @@
       (snap.domain_rules?.us?.length || 0) +
       (snap.domain_rules?.block?.length || 0);
 
+    const activeAppsCount =
+      snap.route_policy === "variant_a" ? snap.variant_a_count : snap.variant_b_count;
+
     let html = `
       <div class="page-header">
         <h1 class="page-title">Программы и сайты</h1>
         <div class="segmented">
-          <button type="button" class="seg-btn ${appsSubTab === "apps" ? "is-active" : ""}" data-subtab="apps">Программы (${snap.variant_a_count})</button>
+          <button type="button" class="seg-btn ${appsSubTab === "apps" ? "is-active" : ""}" data-subtab="apps">Программы (${activeAppsCount})</button>
           <button type="button" class="seg-btn ${appsSubTab === "sites" ? "is-active" : ""}" data-subtab="sites">Сайты и домены (${totalDomains})</button>
         </div>
       </div>
@@ -885,7 +939,9 @@
       `;
     }
 
-    el.innerHTML = html;
+    withPreservedFocusAndScroll(el, () => {
+      el.innerHTML = html;
+    });
 
     el.querySelectorAll("[data-subtab]").forEach((b) => {
       b.addEventListener("click", () => {
@@ -950,65 +1006,6 @@
     let html = `
       <div class="page-header"><h1 class="page-title">Настройки</h1></div>
 
-      <div class="section-label">Подключение</div>
-      <div class="panel-list">
-        <div class="panel-row">
-          <div class="row-meta"><div class="row-title">Режим работы</div></div>
-          <div class="segmented">
-            <button type="button" class="seg-btn ${snap.mode === "tun" ? "is-active" : ""}" data-mode="tun">TUN</button>
-            <button type="button" class="seg-btn ${snap.mode === "proxy" ? "is-active" : ""}" data-mode="proxy">Системный прокси</button>
-          </div>
-        </div>
-        <div class="panel-row">
-          <div class="row-meta"><div class="row-title">Стек TUN</div></div>
-          <div class="segmented">
-            <button type="button" class="seg-btn ${snap.stack === "gvisor" ? "is-active" : ""}" data-stack="gvisor">gVisor</button>
-            <button type="button" class="seg-btn ${snap.stack === "mixed" ? "is-active" : ""}" data-stack="mixed">Mixed</button>
-          </div>
-        </div>
-        <div class="panel-row">
-          <div class="row-meta">
-            <div class="row-title">Прямой РФ DNS</div>
-            <div class="row-sub">DNS для российских сайтов и исключений</div>
-          </div>
-          <div class="flex-row" style="flex-wrap:nowrap;flex-shrink:0">
-            <input id="inp-dns" type="text" class="input mono" style="width:140px" value="${esc(snap.direct_dns)}">
-            <button id="btn-save-dns" type="button" class="btn btn-sm">Применить</button>
-          </div>
-        </div>
-        <div class="panel-row">
-          <div class="row-meta">
-            <div class="row-title">Device HWID (для подписок)</div>
-            <div class="row-sub">Идентификатор устройства для привязки подписки</div>
-          </div>
-          <div class="flex-row" style="flex-wrap:nowrap;flex-shrink:0">
-            <input id="inp-hwid" type="text" class="input mono" style="width:clamp(185px,25vw,248px);font-size:12px" value="${esc(snap.device_hwid)}">
-            <button id="btn-save-hwid" type="button" class="btn btn-sm">Сохранить</button>
-            <button id="btn-reset-hwid" type="button" class="btn btn-sm">Сбросить</button>
-          </div>
-        </div>
-        <div class="panel-row" style="flex-direction:column;align-items:stretch;gap:8px">
-          <div class="row-meta">
-            <div class="row-title">Локальные прокси-порты</div>
-            <div class="row-sub">${esc(proxySub)}</div>
-          </div>
-          <div class="flex-row" style="justify-content:space-between">
-            <span style="color:var(--text-secondary)">HTTP прокси</span>
-            <div class="flex-row">
-              <span class="mono num">${addr}</span>
-              <button type="button" class="btn btn-sm" data-copy="http://${addr}" data-copy-lbl="HTTP-прокси скопирован">Копировать</button>
-            </div>
-          </div>
-          <div class="flex-row" style="justify-content:space-between">
-            <span style="color:var(--text-secondary)">SOCKS5 прокси</span>
-            <div class="flex-row">
-              <span class="mono num">${addr}</span>
-              <button type="button" class="btn btn-sm" data-copy="socks5://${addr}" data-copy-lbl="SOCKS5-прокси скопирован">Копировать</button>
-            </div>
-          </div>
-        </div>
-      </div>
-
       <div class="section-label">Поведение</div>
       <div class="panel-list">
         <div class="panel-row">
@@ -1040,7 +1037,7 @@
           <input id="sw-autosubs" type="checkbox" class="switch-input" ${snap.auto_update_subscriptions ? "checked" : ""}>
         </div>
         <div class="panel-row">
-          <div class="row-meta"><div class="row-title">Интервал по умолчанию</div></div>
+          <div class="row-meta"><div class="row-title">Интервал обновления</div></div>
           <div class="segmented">
             ${[6, 12, 24, 72].map((h) => `<button type="button" class="seg-btn ${snap.sub_update_interval_hours === h ? "is-active" : ""}" data-sub-int="${h}">${h} ч</button>`).join("")}
           </div>
@@ -1051,7 +1048,7 @@
       <div class="panel-list">
         <div class="panel-row">
           <div class="row-meta">
-            <div class="row-title">Базы РФ (.srs)</div>
+            <div class="row-title">Базы российских сайтов</div>
             <div class="row-sub">${esc(geoDate)}</div>
           </div>
           <button id="btn-geo-upd" type="button" class="btn btn-sm" ${snap.geo_updating ? "disabled" : ""}>${snap.geo_updating ? "Обновление…" : "Обновить базы РФ"}</button>
@@ -1082,10 +1079,81 @@
         </div>
       </div>
 
-      <button id="btn-toggle-diag" type="button" class="collapsible-header">
-        <span>Диагностика и логи</span>
-        <span style="color:var(--text-muted);font-weight:500;font-size:12.5px">${diagExpanded ? "Свернуть" : "Открыть"}</span>
-      </button>
+      <details id="adv-settings-details" class="adv-details" ${advancedExpanded ? "open" : ""}>
+        <summary class="adv-summary">
+          <span>Расширенные настройки</span>
+          <span class="adv-summary-hint">Сеть, DNS, HWID, Zashboard и логи</span>
+        </summary>
+        <div class="adv-content">
+          <div class="panel-list">
+            <div class="panel-row">
+              <div class="row-meta"><div class="row-title">Режим работы</div></div>
+              <div class="segmented">
+                <button type="button" class="seg-btn ${snap.mode === "tun" ? "is-active" : ""}" data-mode="tun">TUN</button>
+                <button type="button" class="seg-btn ${snap.mode === "proxy" ? "is-active" : ""}" data-mode="proxy">Системный прокси</button>
+              </div>
+            </div>
+            <div class="panel-row">
+              <div class="row-meta"><div class="row-title">Стек TUN</div></div>
+              <div class="segmented">
+                <button type="button" class="seg-btn ${snap.stack === "gvisor" ? "is-active" : ""}" data-stack="gvisor">gVisor</button>
+                <button type="button" class="seg-btn ${snap.stack === "mixed" ? "is-active" : ""}" data-stack="mixed">Mixed</button>
+              </div>
+            </div>
+            <div class="panel-row">
+              <div class="row-meta">
+                <div class="row-title">Прямой РФ DNS</div>
+                <div class="row-sub">DNS для российских сайтов и исключений</div>
+              </div>
+              <div class="flex-row" style="flex-wrap:nowrap;flex-shrink:0">
+                <input id="inp-dns" type="text" class="input mono" style="width:140px" value="${esc(snap.direct_dns)}">
+                <button id="btn-save-dns" type="button" class="btn btn-sm">Применить</button>
+              </div>
+            </div>
+            <div class="panel-row">
+              <div class="row-meta">
+                <div class="row-title">Device HWID (для подписок)</div>
+                <div class="row-sub">Идентификатор устройства для привязки подписки</div>
+              </div>
+              <div class="flex-row" style="flex-wrap:nowrap;flex-shrink:0">
+                <input id="inp-hwid" type="text" class="input mono" style="width:clamp(165px,22vw,228px);font-size:12px" value="${esc(snap.device_hwid)}">
+                <button id="btn-save-hwid" type="button" class="btn btn-sm">Сохранить</button>
+                <button id="btn-reset-hwid" type="button" class="btn btn-sm">Сбросить</button>
+              </div>
+            </div>
+            <div class="panel-row">
+              <div class="row-meta">
+                <div class="row-title">Разрешить небезопасный TLS (allowInsecure)</div>
+                <div class="row-sub">Отключает проверку сертификата для серверов с allowInsecure=1. Включайте только при доверии к провайдеру.</div>
+              </div>
+              <input id="sw-allow-insecure" type="checkbox" class="switch-input" ${snap.allow_insecure_tls ? "checked" : ""}>
+            </div>
+            <div class="panel-row" style="flex-direction:column;align-items:stretch;gap:8px">
+              <div class="row-meta">
+                <div class="row-title">Локальные прокси-порты</div>
+                <div class="row-sub">${esc(proxySub)}</div>
+              </div>
+              <div class="flex-row" style="justify-content:space-between">
+                <span style="color:var(--text-secondary)">HTTP прокси</span>
+                <div class="flex-row">
+                  <span class="mono num">${addr}</span>
+                  <button type="button" class="btn btn-sm" data-copy="http://${addr}" data-copy-lbl="HTTP-прокси скопирован">Копировать</button>
+                </div>
+              </div>
+              <div class="flex-row" style="justify-content:space-between">
+                <span style="color:var(--text-secondary)">SOCKS5 прокси</span>
+                <div class="flex-row">
+                  <span class="mono num">${addr}</span>
+                  <button type="button" class="btn btn-sm" data-copy="socks5://${addr}" data-copy-lbl="SOCKS5-прокси скопирован">Копировать</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <button id="btn-toggle-diag" type="button" class="collapsible-header">
+            <span>Диагностика, Zashboard и логи ядер</span>
+            <span style="color:var(--text-muted);font-weight:500;font-size:12.5px">${diagExpanded ? "Свернуть" : "Открыть"}</span>
+          </button>
     `;
 
     if (diagExpanded) {
@@ -1101,31 +1169,37 @@
       };
       const shownLog = (logMap[diagLogKind] || "").trim() || "Лог пуст";
       html += `
-        <div class="panel" style="display:flex;flex-direction:column;gap:10px">
-          <div class="row-sub">Адаптер: ${esc(snap.adapter_summary)}</div>
-          <div class="row-sub">Папка данных: <span class="mono">${esc(snap.data_root)}</span></div>
-          <div class="row-sub num">PID ядра: ${pidStr} · Админ: ${snap.elevated_runner ? "да" : "нет"} · Xray-мост: ${snap.has_xray_bridge ? "активен" : "не требуется"} · Порты: ${portsStr}</div>
-          <div class="flex-row">
-            <button id="btn-open-data" type="button" class="btn btn-sm">Открыть папку данных</button>
-            <button id="btn-open-zash" type="button" class="btn btn-sm">Открыть Zashboard</button>
-            <button id="btn-copy-diag" type="button" class="btn btn-primary btn-sm">Скопировать отчёт</button>
-            <button id="btn-reset-net" type="button" class="btn btn-danger btn-sm">Сбросить сеть</button>
-          </div>
-          <div class="flex-row" style="justify-content:space-between">
-            <div class="pills">
-              ${[
-                ["runner", "runner.log"],
-                ["singbox", "sing-box.log"],
-                ["xray", "xray.log"],
-                ["tray", "tray.log"],
-              ].map(([k, lbl]) => `<button type="button" class="pill-btn ${diagLogKind === k ? "is-active" : ""}" data-log-kind="${k}">${lbl}</button>`).join("")}
+          <div class="panel" style="display:flex;flex-direction:column;gap:10px">
+            <div class="row-sub">Ядра: <span class="mono">sing-box ${esc(snap.singbox_version)} · Xray ${esc(snap.xray_version)} · TUN: ${esc(tunMgr)}</span></div>
+            <div class="row-sub">Адаптер: ${esc(snap.adapter_summary)}</div>
+            <div class="row-sub">Папка данных: <span class="mono">${esc(snap.data_root)}</span></div>
+            <div class="row-sub num">PID ядра: ${pidStr} · Админ: ${snap.elevated_runner ? "да" : "нет"} · Xray-мост: ${snap.has_xray_bridge ? "активен" : "не требуется"} · Порты: ${portsStr}</div>
+            <div class="flex-row">
+              <button id="btn-open-data" type="button" class="btn btn-sm">Открыть папку данных</button>
+              <button id="btn-open-zash" type="button" class="btn btn-sm">Открыть Zashboard</button>
+              <button id="btn-copy-diag" type="button" class="btn btn-primary btn-sm">Скопировать отчёт</button>
+              <button id="btn-reset-net" type="button" class="btn btn-danger btn-sm">Сбросить сеть</button>
             </div>
-            <button id="btn-reload-logs" type="button" class="btn btn-sm">Обновить логи</button>
+            <div class="flex-row" style="justify-content:space-between">
+              <div class="pills">
+                ${[
+                  ["runner", "runner.log"],
+                  ["singbox", "sing-box.log"],
+                  ["xray", "xray.log"],
+                  ["tray", "tray.log"],
+                ].map(([k, lbl]) => `<button type="button" class="pill-btn ${diagLogKind === k ? "is-active" : ""}" data-log-kind="${k}">${lbl}</button>`).join("")}
+              </div>
+              <button id="btn-reload-logs" type="button" class="btn btn-sm">Обновить логи</button>
+            </div>
+            <pre class="log-box selectable">${esc(shownLog)}</pre>
           </div>
-          <pre class="log-box selectable">${esc(shownLog)}</pre>
-        </div>
       `;
     }
+
+    html += `
+        </div>
+      </details>
+    `;
 
     const updBtnHtml = availableUpdate
       ? `<button id="btn-about-upd" type="button" class="btn btn-primary btn-sm" ${updateInstalling ? "disabled" : ""}>${updateInstalling ? "Установка…" : `Обновить до v${esc(availableUpdate.latestVersion)}`}</button>`
@@ -1137,7 +1211,7 @@
           <img src="http://ambi.localhost/mascot/normal.svg" width="34" height="24" alt="">
           <div class="row-meta">
             <div class="row-title">Ambi v${esc(appVersion)} · ${esc(pkgLabel)}</div>
-            <div class="row-sub mono num">sing-box ${esc(snap.singbox_version)} · Xray ${esc(snap.xray_version)} · TUN: ${esc(tunMgr)}</div>
+            <div class="row-sub">Умная маршрутизация трафика для Windows</div>
           </div>
         </div>
         <div class="about-actions">
@@ -1150,17 +1224,31 @@
       </div>
     `;
 
-    el.innerHTML = html;
+    withPreservedFocusAndScroll(el, () => {
+      el.innerHTML = html;
+    });
 
+    const advDetails = $("adv-settings-details");
+    advDetails?.addEventListener("toggle", () => {
+      advancedExpanded = advDetails.open;
+    });
     el.querySelectorAll("[data-mode]").forEach((b) => {
       b.addEventListener("click", () => runAction("set_mode", { mode: b.dataset.mode }));
     });
     el.querySelectorAll("[data-stack]").forEach((b) => {
       b.addEventListener("click", () => runAction("set_stack", { stack: b.dataset.stack }));
     });
-    $("btn-save-dns").addEventListener("click", () => runAction("set_direct_dns", { dns: $("inp-dns").value }, "Прямой DNS сохранён"));
-    $("btn-save-hwid").addEventListener("click", () => runAction("set_hwid", { hwid: $("inp-hwid").value }, "Device HWID сохранён"));
-    $("btn-reset-hwid").addEventListener("click", () => runAction("reset_hwid", {}, "Device HWID сброшен"));
+    $("btn-save-dns")?.addEventListener("click", () => runAction("set_direct_dns", { dns: $("inp-dns").value }, "Прямой DNS сохранён"));
+    $("btn-save-hwid")?.addEventListener("click", () => runAction("set_hwid", { hwid: $("inp-hwid").value }, "Device HWID сохранён"));
+    $("btn-reset-hwid")?.addEventListener("click", () => runAction("reset_hwid", {}, "Device HWID сброшен"));
+    $("sw-allow-insecure")?.addEventListener("change", (e) => {
+      if (e.target.checked) {
+        e.target.checked = false;
+        openAllowInsecureTlsModal();
+      } else {
+        runAction("set_allow_insecure_tls", { enabled: false }, "Проверка TLS-сертификатов включена");
+      }
+    });
     el.querySelectorAll("[data-copy]").forEach((b) => {
       b.addEventListener("click", () => runAction("copy_text", { text: b.dataset.copy }, b.dataset.copyLbl));
     });
@@ -1354,9 +1442,19 @@
     }
   }
 
-  function openSubModal(sub = null, prefillUrl = "", prefillName = "", prefillUa = null) {
+  function openAllowInsecureTlsModal() {
+    openConfirmModal(
+      "Отключить проверку TLS-сертификата?",
+      "Некоторые серверы в вашей подписке требуют allowInsecure=1. Включение этой опции позволяет подключаться к серверам с самоподписанным или несовпадающим сертификатом, что снижает защиту от подмены трафика (MITM). Применяется после переподключения.",
+      "Разрешить allowInsecure",
+      true,
+      () => runAction("set_allow_insecure_tls", { enabled: true }, "Небезопасный TLS разрешён (переподключите VPN)")
+    );
+  }
+
+  function openSubModal(sub = null, prefillUrl = "", prefillName = "", prefillUa = null, prefillRaw = false) {
     const isEdit = !!sub;
-    let sourceType = "url";
+    let sourceType = prefillRaw ? "raw" : "url";
     const uaInit = sub?.ua_profile || prefillUa || "happ";
     const prioInit = sub ? (sub.priority_manual ? sub.priority : "auto") : "auto";
 
@@ -1366,8 +1464,8 @@
         ${
           !isEdit
             ? `<div class="pills">
-                 <button type="button" class="pill-btn is-active" data-src="url">Ссылка / incy://</button>
-                 <button type="button" class="pill-btn" data-src="raw">Список узлов вручную</button>
+                 <button type="button" class="pill-btn ${sourceType === "url" ? "is-active" : ""}" data-src="url">Ссылка / incy://</button>
+                 <button type="button" class="pill-btn ${sourceType === "raw" ? "is-active" : ""}" data-src="raw">Список узлов вручную</button>
                </div>`
             : ""
         }
@@ -1376,7 +1474,7 @@
           <input id="sub-name" class="input" style="width:100%" placeholder="Из подписки" value="${esc(sub?.name || prefillName)}">
         </div>
         <div>
-          <label id="sub-url-lbl" class="field-label" for="sub-url">${isEdit ? "Новая ссылка (оставьте пустым, чтобы не менять)" : "Ссылка подписки (https://... или incy://crypt1/...)"}</label>
+          <label id="sub-url-lbl" class="field-label" for="sub-url">${isEdit ? "Новая ссылка (оставьте пустым, чтобы не менять)" : sourceType === "raw" ? "Строки vless://, vmess://, ss://, trojan://, hy2:// или JSON" : "Ссылка подписки (https://... или incy://crypt1/...)"}</label>
           <div class="field-row">
             <input id="sub-url" class="input" placeholder="https://... или incy://crypt1/..." value="${esc(prefillUrl)}">
             <button id="sub-paste" type="button" class="btn btn-sm">Вставить</button>
@@ -1392,6 +1490,7 @@
               <option value="hiddify" ${uaInit === "hiddify" ? "selected" : ""}>Hiddify</option>
               <option value="v2rayn" ${uaInit === "v2rayn" ? "selected" : ""}>v2rayN</option>
               <option value="clash" ${uaInit === "clash" ? "selected" : ""}>Clash</option>
+              <option value="flclash" ${uaInit === "flclash" ? "selected" : ""}>FlClash</option>
               <option value="custom" ${uaInit === "custom" ? "selected" : ""}>Свой User-Agent</option>
             </select>
           </div>
@@ -1434,32 +1533,56 @@
             if (clip) root.querySelector("#sub-url").value = clip;
           });
           root.querySelector("#sub-cancel").addEventListener("click", closeModal);
-          root.querySelector("#sub-save").addEventListener("click", async () => {
+          const submitSub = async (allowHttp) => {
             const saveBtn = root.querySelector("#sub-save");
             const errEl = root.querySelector("#sub-err");
             saveBtn.disabled = true;
             saveBtn.textContent = "Сохранение…";
             errEl.hidden = true;
+            const payload = {
+              id: sub?.id,
+              name: root.querySelector("#sub-name").value,
+              is_raw: sourceType === "raw",
+              url_or_raw: root.querySelector("#sub-url").value,
+              ua_profile: root.querySelector("#sub-ua").value,
+              custom_ua: root.querySelector("#sub-custom-ua").value,
+              priority: root.querySelector("#sub-prio").value,
+              allow_http: allowHttp,
+            };
             try {
-              const payload = {
-                id: sub?.id,
-                name: root.querySelector("#sub-name").value,
-                is_raw: sourceType === "raw",
-                url_or_raw: root.querySelector("#sub-url").value,
-                ua_profile: root.querySelector("#sub-ua").value,
-                custom_ua: root.querySelector("#sub-custom-ua").value,
-                priority: root.querySelector("#sub-prio").value,
-              };
               await rpc(isEdit ? "update_subscription" : "add_subscription", payload);
               closeModal();
               showNotice(false, isEdit ? "Подписка обновлена" : "Подписка добавлена");
             } catch (e) {
-              errEl.textContent = e.message;
+              const msg = String(e.message || "");
+              if (msg.startsWith("HTTP_CONFIRM_REQUIRED:") && !allowHttp) {
+                const warnText = msg.slice("HTTP_CONFIRM_REQUIRED:".length).trim();
+                openConfirmModal(
+                  "Незашифрованное HTTP-соединение",
+                  warnText,
+                  isEdit ? "Всё равно сохранить" : "Всё равно добавить",
+                  true,
+                  async () => {
+                    try {
+                      await rpc(isEdit ? "update_subscription" : "add_subscription", {
+                        ...payload,
+                        allow_http: true,
+                      });
+                      showNotice(false, isEdit ? "Подписка обновлена" : "Подписка добавлена");
+                    } catch (err2) {
+                      showNotice(true, err2.message);
+                    }
+                  }
+                );
+                return;
+              }
+              errEl.textContent = msg;
               errEl.hidden = false;
               saveBtn.disabled = false;
               saveBtn.textContent = isEdit ? "Сохранить" : "Добавить";
             }
-          });
+          };
+          root.querySelector("#sub-save").addEventListener("click", () => submitSub(false));
         },
       }
     );
@@ -1616,7 +1739,8 @@
       : "Подписки не затрагиваются";
     showModal(
       "Импорт резервной копии",
-      `<div class="row-sub">Программы: ${s.apps_count} · Домены: ${s.domains_count} · Роли серверов: ${s.overrides_count}</div>
+      `<div class="row-sub">Файл: <span class="mono">${esc(r.filename || "backup.json")}</span></div>
+       <div class="row-sub">Программы: ${s.apps_count} · Домены: ${s.domains_count} · Роли серверов: ${s.overrides_count}</div>
        <div class="row-sub">${esc(subsNote)}</div>
        <div class="dialog-actions">
          <button id="imp-cancel" type="button" class="btn btn-sm">Отмена</button>
@@ -1627,7 +1751,7 @@
           root.querySelector("#imp-cancel").addEventListener("click", closeModal);
           root.querySelector("#imp-ok").addEventListener("click", async () => {
             closeModal();
-            const res = await runAction("apply_import_backup", { path: r.path });
+            const res = await runAction("apply_import_backup", {});
             if (res?.message) showNotice(false, res.message);
           });
         },

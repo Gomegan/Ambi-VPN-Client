@@ -91,6 +91,22 @@ enum Commands {
     },
     /// Запустить аварийный сброс сети reset-network.ps1 (с запросом UAC)
     Reset,
+    /// Сгенерировать пару ключей Ed25519 для подписи SHA256SUMS.txt
+    UpdateKeygen {
+        #[arg(long)]
+        out_secret: PathBuf,
+        #[arg(long)]
+        out_public: Option<PathBuf>,
+    },
+    /// Подписать файл контрольных сумм SHA256SUMS.txt приватным ключом Ed25519
+    UpdateSign {
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 fn main() {
@@ -99,6 +115,76 @@ fn main() {
         if let Err(e) = service::run_windows_service() {
             eprintln!("Ошибка AmbiService: {e}");
             std::process::exit(1);
+        }
+        return;
+    }
+    if let Commands::UpdateKeygen {
+        out_secret,
+        out_public,
+    } = cli.command
+    {
+        let (sk, pk) = rf_vpn_core::updater::generate_ed25519_keypair_hex();
+        if let Some(parent) = out_secret.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&out_secret, format!("{sk}\n")) {
+            eprintln!("Не удалось записать секретный ключ: {e}");
+            std::process::exit(1);
+        }
+        if let Some(pub_path) = out_public {
+            if let Some(parent) = pub_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = std::fs::write(&pub_path, format!("{pk}\n")) {
+                eprintln!("Не удалось записать публичный ключ: {e}");
+                std::process::exit(1);
+            }
+        }
+        println!("{pk}");
+        return;
+    }
+    if let Commands::UpdateSign {
+        key_file,
+        input,
+        output,
+    } = cli.command
+    {
+        let secret_hex = if let Some(kf) = key_file {
+            match std::fs::read_to_string(&kf) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("Не удалось прочитать файл ключа {}: {e}", kf.display());
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            match std::env::var("AMBI_UPDATE_SIGNING_KEY") {
+                Ok(s) if !s.trim().is_empty() => s,
+                _ => {
+                    eprintln!("Укажите --key-file или переменную окружения AMBI_UPDATE_SIGNING_KEY");
+                    std::process::exit(1);
+                }
+            }
+        };
+        let payload = match std::fs::read(&input) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Не удалось прочитать {}: {e}", input.display());
+                std::process::exit(1);
+            }
+        };
+        match rf_vpn_core::updater::sign_ed25519_bytes(&payload, &secret_hex) {
+            Ok(sig) => {
+                if let Err(e) = std::fs::write(&output, format!("{sig}\n")) {
+                    eprintln!("Не удалось записать подпись {}: {e}", output.display());
+                    std::process::exit(1);
+                }
+                println!("Подпись сохранена: {}", output.display());
+            }
+            Err(e) => {
+                eprintln!("Ошибка подписи: {e}");
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -256,9 +342,11 @@ fn main() {
             } else {
                 paths.root.join("reset-network.ps1")
             };
-            let mut cmd = Command::new("powershell.exe");
+            let mut cmd = Command::new(rf_vpn_core::win_util::powershell_exe_path());
             cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                .arg(&script);
+                .arg(&script)
+                .arg("-UserRuntimeDir")
+                .arg(&paths.runtime_dir);
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -274,6 +362,7 @@ fn main() {
                     }
                 })
         }
+        Commands::UpdateKeygen { .. } | Commands::UpdateSign { .. } => Ok(()),
     };
 
     if let Err(e) = res {

@@ -1,7 +1,9 @@
 use crate::models::PhysicalNicInfo;
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::Child;
 use std::ptr::{null, null_mut};
@@ -26,7 +28,7 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject, PROCESS_ALL_ACCESS,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -330,7 +332,7 @@ pub fn detect_physical_nic() -> Result<PhysicalNicInfo, String> {
             return Err(format!("GetAdaptersAddresses failed with error {ret}"));
         }
 
-        let mut candidates: Vec<(bool, u8, u8, PhysicalNicInfo)> = Vec::new();
+        let mut candidates: Vec<(u8, bool, u8, u8, PhysicalNicInfo)> = Vec::new();
         let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !ptr.is_null() {
             let ad = &*ptr;
@@ -340,9 +342,24 @@ pub fn detect_physical_nic() -> Result<PhysicalNicInfo, String> {
             let is_up = ad.OperStatus.0 == 1; // IfOperStatusUp
 
             let is_virtual_tunnel = is_virtual_or_tunnel_adapter(&alias, &desc, ad.IfType);
+            let alias_low = alias.to_lowercase();
+            let desc_low = desc.to_lowercase();
+            let is_loopback_or_self = ad.IfType == 24
+                || alias_low == "rfvpn-tun"
+                || alias_low.contains("loopback")
+                || desc_low.contains("loopback");
+            let is_vm_fallback_nic = is_virtual_tunnel
+                && !is_loopback_or_self
+                && !is_conflicting_vpn_adapter(&alias, &desc, ad.IfType)
+                && (ad.IfType == 6 || ad.IfType == 71);
 
-            if is_up && !is_virtual_tunnel {
+            if is_up && (!is_virtual_tunnel || is_vm_fallback_nic) {
                 let has_gateway = !ad.FirstGatewayAddress.is_null();
+                let is_best = preferred_if_index == Some(if_idx);
+                if is_vm_fallback_nic && !has_gateway && !is_best {
+                    ptr = ad.Next;
+                    continue;
+                }
                 let mut dns_servers = Vec::new();
                 let mut dns_ptr = ad.FirstDnsServerAddress;
                 while !dns_ptr.is_null() {
@@ -356,9 +373,10 @@ pub fn detect_physical_nic() -> Result<PhysicalNicInfo, String> {
                     dns_ptr = dns_ad.Next;
                 }
 
-                let is_best = preferred_if_index == Some(if_idx);
+                let tier = if is_virtual_tunnel { 1u8 } else { 0u8 };
                 let media_rank = if ad.IfType == 6 || ad.IfType == 71 { 0u8 } else { 1u8 };
                 candidates.push((
+                    tier,
                     is_best,
                     if has_gateway { 0 } else { 1 },
                     media_rank,
@@ -374,13 +392,159 @@ pub fn detect_physical_nic() -> Result<PhysicalNicInfo, String> {
             ptr = ad.Next;
         }
 
-        candidates.sort_by_key(|(is_best, gw_rank, media_rank, _)| (!*is_best, *gw_rank, *media_rank));
+        candidates.sort_by_key(|(tier, is_best, gw_rank, media_rank, _)| {
+            (*tier, !*is_best, *gw_rank, *media_rank)
+        });
         candidates
             .into_iter()
             .next()
-            .map(|(_, _, _, info)| info)
+            .map(|(_, _, _, _, info)| info)
             .ok_or_else(|| "Не найден активный физический сетевой адаптер".to_string())
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WinInetProxyBackup {
+    pub prev_enabled: bool,
+    pub prev_server: Option<String>,
+    pub prev_override: Option<String>,
+    pub applied_server: String,
+}
+
+fn read_reg_sz(hkey: HKEY, name: &str) -> Option<String> {
+    let wname = to_wide_null(name);
+    let mut buf: Vec<u16> = vec![0; 1024];
+    let mut byte_size: u32 = (buf.len() * 2) as u32;
+    let mut str_type = REG_SZ;
+    unsafe {
+        if RegQueryValueExW(
+            hkey,
+            PCWSTR(wname.as_ptr()),
+            None,
+            Some(&mut str_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut byte_size),
+        )
+        .is_ok()
+        {
+            let chars = (byte_size as usize) / 2;
+            let trimmed: Vec<u16> = buf[..chars.min(buf.len())]
+                .iter()
+                .take_while(|&&c| c != 0)
+                .copied()
+                .collect();
+            Some(OsString::from_wide(&trimmed).to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    }
+}
+
+pub fn read_system_proxy_backup_snapshot(applied_server: &str) -> WinInetProxyBackup {
+    let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let enable_name = to_wide_null("ProxyEnable");
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey).is_err()
+        {
+            return WinInetProxyBackup {
+                applied_server: applied_server.to_string(),
+                ..Default::default()
+            };
+        }
+        let mut enabled_val: u32 = 0;
+        let mut size: u32 = 4;
+        let mut rtype = REG_DWORD;
+        let prev_enabled = RegQueryValueExW(
+            hkey,
+            PCWSTR(enable_name.as_ptr()),
+            None,
+            Some(&mut rtype),
+            Some(&mut enabled_val as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok()
+            && enabled_val != 0;
+        let prev_server = read_reg_sz(hkey, "ProxyServer");
+        let prev_override = read_reg_sz(hkey, "ProxyOverride");
+        let _ = RegCloseKey(hkey);
+        WinInetProxyBackup {
+            prev_enabled,
+            prev_server,
+            prev_override,
+            applied_server: applied_server.to_string(),
+        }
+    }
+}
+
+pub fn set_system_proxy_with_backup(runtime_dir: &Path, host_port: &str) -> Result<(), String> {
+    let backup_path = runtime_dir.join("proxy-backup.json");
+    if !backup_path.exists() {
+        let snap = read_system_proxy_backup_snapshot(host_port);
+        if let Ok(text) = serde_json::to_string_pretty(&snap) {
+            let _ = std::fs::write(&backup_path, text.as_bytes());
+        }
+    }
+    set_system_proxy(host_port)
+}
+
+pub fn restore_or_clear_system_proxy(runtime_dir: &Path) -> Result<(), String> {
+    let backup_path = runtime_dir.join("proxy-backup.json");
+    let backup = std::fs::read_to_string(&backup_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<WinInetProxyBackup>(&s).ok());
+    let res = if let Some(b) = backup {
+        restore_system_proxy_snapshot(&b)
+    } else {
+        clear_system_proxy()
+    };
+    let _ = std::fs::remove_file(&backup_path);
+    res
+}
+
+pub fn restore_system_proxy_snapshot(snap: &WinInetProxyBackup) -> Result<(), String> {
+    let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let enable_name = to_wide_null("ProxyEnable");
+    let server_name = to_wide_null("ProxyServer");
+    let override_name = to_wide_null("ProxyOverride");
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let res = RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), 0, KEY_WRITE, &mut hkey);
+        if res.is_err() {
+            return Err(format!("Не удалось открыть ключ реестра Internet Settings: {:?}", res));
+        }
+
+        let flag: u32 = if snap.prev_enabled { 1 } else { 0 };
+        let flag_bytes = std::slice::from_raw_parts(&flag as *const u32 as *const u8, 4);
+        let _ = RegSetValueExW(hkey, PCWSTR(enable_name.as_ptr()), 0, REG_DWORD, Some(flag_bytes));
+
+        match snap.prev_server.as_deref() {
+            Some(s) if !s.is_empty() => {
+                let w = to_wide_null(s);
+                let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2);
+                let _ = RegSetValueExW(hkey, PCWSTR(server_name.as_ptr()), 0, REG_SZ, Some(bytes));
+            }
+            _ => {
+                let _ = RegDeleteValueW(hkey, PCWSTR(server_name.as_ptr()));
+            }
+        }
+        match snap.prev_override.as_deref() {
+            Some(s) if !s.is_empty() => {
+                let w = to_wide_null(s);
+                let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2);
+                let _ = RegSetValueExW(hkey, PCWSTR(override_name.as_ptr()), 0, REG_SZ, Some(bytes));
+            }
+            _ => {
+                let _ = RegDeleteValueW(hkey, PCWSTR(override_name.as_ptr()));
+            }
+        }
+
+        let _ = RegCloseKey(hkey);
+        InternetSetOptionW(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null_mut(), 0);
+        InternetSetOptionW(null_mut(), INTERNET_OPTION_REFRESH, null_mut(), 0);
+    }
+    Ok(())
 }
 
 pub fn set_system_proxy(host_port: &str) -> Result<(), String> {
@@ -503,13 +667,21 @@ pub fn get_system_proxy_status() -> (bool, String) {
 }
 
 /// Opens a URL in the default browser.
-/// - When running unelevated (e.g. Tray / Web Panel), uses native `ShellExecuteW("open")`
-///   with a `cmd /C start "" "<url>"` fallback and logs any error to `log_path`.
-/// - When running elevated (e.g. UAC CLI), uses `explorer.exe` so the browser stays unelevated.
+/// - Only permits `http://` and `https://` URLs (prevents arbitrary shell/file execution).
+/// - When running unelevated, uses native `ShellExecuteW("open")` without `cmd.exe` fallback
+///   (avoids `&` command splitting on query parameters).
+/// - When running elevated, uses `%SystemRoot%\explorer.exe` so the browser stays unelevated.
 pub fn open_url_smart(url: &str, log_path: Option<&Path>) {
+    let trimmed = url.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if !(low.starts_with("http://") || low.starts_with("https://")) {
+        append_win_log(log_path, "[WARN] Отклонён небезопасный URL в open_url_smart");
+        return;
+    }
+
     if is_elevated() {
-        let mut cmd = std::process::Command::new("explorer.exe");
-        cmd.arg(url);
+        let mut cmd = std::process::Command::new(crate::win_util::windows_binary_path("explorer.exe"));
+        cmd.arg(trimmed);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -522,7 +694,7 @@ pub fn open_url_smart(url: &str, log_path: Option<&Path>) {
     }
 
     let verb = to_wide_null("open");
-    let target = to_wide_null(url);
+    let target = to_wide_null(trimmed);
     let hinst = unsafe {
         ShellExecuteW(
             None,
@@ -537,20 +709,10 @@ pub fn open_url_smart(url: &str, log_path: Option<&Path>) {
         append_win_log(
             log_path,
             &format!(
-                "[WARN] ShellExecuteW(\"open\", <url>) returned code {}, trying cmd /C start fallback...",
+                "[WARN] ShellExecuteW(\"open\", <url>) returned code {}",
                 hinst.0 as isize
             ),
         );
-        let mut cmd = std::process::Command::new("cmd.exe");
-        cmd.args(["/C", "start", "", url]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        if let Err(e) = cmd.spawn() {
-            append_win_log(log_path, &format!("[ERROR] cmd /C start fallback failed: {e}"));
-        }
     }
 }
 
@@ -641,11 +803,9 @@ impl JobGuard {
 
     pub fn assign(&self, child: &Child) -> Result<(), String> {
         unsafe {
-            let proc = OpenProcess(PROCESS_ALL_ACCESS, false, child.id())
-                .map_err(|e| format!("OpenProcess failed: {e}"))?;
-            let res = AssignProcessToJobObject(self.handle, proc);
-            let _ = CloseHandle(proc);
-            res.map_err(|e| format!("AssignProcessToJobObject failed: {e}"))
+            let proc_handle = HANDLE(child.as_raw_handle());
+            AssignProcessToJobObject(self.handle, proc_handle)
+                .map_err(|e| format!("AssignProcessToJobObject failed: {e}"))
         }
     }
 }

@@ -100,8 +100,15 @@ val syncBundledRules by tasks.registering(Copy::class) {
     into(projectDir.resolve("src/main/assets/rules"))
 }
 
+val syncBundledLicenses by tasks.registering(Copy::class) {
+    from(rootProject.projectDir.resolve("..")) {
+        include("LICENSE", "THIRD_PARTY_NOTICES.txt")
+    }
+    into(projectDir.resolve("src/main/assets/licenses"))
+}
+
 tasks.named("preBuild") {
-    dependsOn(syncBundledRules)
+    dependsOn(syncBundledRules, syncBundledLicenses)
 }
 
 dependencies {

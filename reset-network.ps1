@@ -1,23 +1,30 @@
 ﻿<#
 .SYNOPSIS
     Emergency network reset utility for Ambi / rf-vpn.
-    Safely stops Ambi tunnels (including AmbiService and UAC TUN runners), resets local
-    Windows system proxy settings, clears stale rfvpn-tun routes, and flushes DNS cache.
-    Never touches external VPNs (Happ, system-wide xray, etc.).
+    Safely stops Ambi tunnels (including AmbiService and UAC TUN runners), restores or resets
+    only Ambi's Windows system proxy settings, clears stale rfvpn-tun routes, and flushes DNS cache.
+    Never touches external VPNs (Happ, corporate proxies, system-wide xray, etc.).
 #>
 [CmdletBinding()]
 param(
     [switch]$DryRun,
     [switch]$PauseOnExit,
     [switch]$NoElevate,
-    [switch]$IncludeGui
+    [switch]$IncludeGui,
+    [string]$UserRuntimeDir = ''
 )
 
 $ErrorActionPreference = 'Continue'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $CandidateRuntimeDirs = New-Object System.Collections.Generic.List[string]
-$CandidateRuntimeDirs.Add((Join-Path $ScriptDir 'runtime'))
+if ($UserRuntimeDir -and $UserRuntimeDir.Trim().Length -gt 0) {
+    $CandidateRuntimeDirs.Add($UserRuntimeDir.Trim())
+}
+$portableRuntime = Join-Path $ScriptDir 'runtime'
+if (-not ($CandidateRuntimeDirs -contains $portableRuntime)) {
+    $CandidateRuntimeDirs.Add($portableRuntime)
+}
 if ($env:LOCALAPPDATA -and $env:LOCALAPPDATA.Trim().Length -gt 0) {
     $installedRuntime = Join-Path $env:LOCALAPPDATA 'Ambi\runtime'
     if (-not ($CandidateRuntimeDirs -contains $installedRuntime)) {
@@ -31,28 +38,53 @@ function Test-IsAdmin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Reset-CurrentUserProxy {
-    param([bool]$IsDryRun)
-    $inetKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
-    $props = Get-ItemProperty -Path $inetKey -ErrorAction SilentlyContinue
-    if (-not $props) { return $false }
-    $proxyEnabled = $props.ProxyEnable
-    $proxyServer = $props.ProxyServer
-    $autoConfig = $props.AutoConfigURL
+function Get-KnownAmbiProxyServers {
+    $servers = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    [void]$servers.Add('127.0.0.1:17808')
+    [void]$servers.Add('localhost:17808')
+    [void]$servers.Add('127.0.0.1:10808')
+    [void]$servers.Add('localhost:10808')
 
-    if ($proxyEnabled -eq 1 -or ($proxyServer -match '127\.0\.0\.1|localhost')) {
-        Write-Host "  -> Обнаружен системный прокси текущего пользователя: ProxyEnable=$proxyEnabled, ProxyServer='$proxyServer'" -ForegroundColor Yellow
-        if (-not $IsDryRun) {
-            Set-ItemProperty -Path $inetKey -Name 'ProxyEnable' -Value 0 -Type DWord -ErrorAction SilentlyContinue
-            if ($proxyServer -match '127\.0\.0\.1|localhost') {
-                Remove-ItemProperty -Path $inetKey -Name 'ProxyServer' -ErrorAction SilentlyContinue
-                Remove-ItemProperty -Path $inetKey -Name 'ProxyOverride' -ErrorAction SilentlyContinue
-            }
-            if ($autoConfig -match '127\.0\.0\.1|localhost') {
-                Remove-ItemProperty -Path $inetKey -Name 'AutoConfigURL' -ErrorAction SilentlyContinue
-            }
-            if (-not ('WinInetRefresh' -as [type])) {
-                Add-Type -TypeDefinition @"
+    foreach ($rtDir in $CandidateRuntimeDirs) {
+        $ctrlFile = Join-Path $rtDir 'control.json'
+        if (Test-Path $ctrlFile) {
+            try {
+                $ctrl = Get-Content $ctrlFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($ctrl.mixed_port) {
+                    [void]$servers.Add("127.0.0.1:$($ctrl.mixed_port)")
+                    [void]$servers.Add("localhost:$($ctrl.mixed_port)")
+                }
+            } catch {}
+        }
+        $bakFile = Join-Path $rtDir 'proxy-backup.json'
+        if (Test-Path $bakFile) {
+            try {
+                $bak = Get-Content $bakFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($bak.applied_server) {
+                    [void]$servers.Add($bak.applied_server.Trim())
+                }
+            } catch {}
+        }
+    }
+    return $servers
+}
+
+function Find-ProxyBackup {
+    foreach ($rtDir in $CandidateRuntimeDirs) {
+        $bakFile = Join-Path $rtDir 'proxy-backup.json'
+        if (Test-Path $bakFile) {
+            try {
+                $bak = Get-Content $bakFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                return @{ Path = $bakFile; Data = $bak }
+            } catch {}
+        }
+    }
+    return $null
+}
+
+function Invoke-WinInetRefresh {
+    if (-not ('WinInetRefresh' -as [type])) {
+        Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class WinInetRefresh {
@@ -64,31 +96,79 @@ public static class WinInetRefresh {
     }
 }
 "@
-            }
-            [WinInetRefresh]::Refresh() | Out-Null
-            Write-Host "  -> Системный прокси отключён и обновлён." -ForegroundColor Green
-        }
-        return $true
     }
-    return $false
+    [WinInetRefresh]::Refresh() | Out-Null
+}
+
+function Reset-CurrentUserProxy {
+    param([bool]$IsDryRun)
+    $inetKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+    $props = Get-ItemProperty -Path $inetKey -ErrorAction SilentlyContinue
+    if (-not $props) { return $false }
+    $proxyEnabled = $props.ProxyEnable
+    $proxyServer = if ($props.ProxyServer) { $props.ProxyServer.Trim() } else { '' }
+
+    $knownServers = Get-KnownAmbiProxyServers
+    $matchesAmbi = ($proxyServer.Length -gt 0) -and $knownServers.Contains($proxyServer)
+
+    if (-not $matchesAmbi) {
+        if ($proxyEnabled -eq 1 -and $proxyServer.Length -gt 0) {
+            Write-Host "  -> Обнаружен сторонний системный прокси ('$proxyServer') — оставлен без изменений." -ForegroundColor DarkYellow
+        }
+        return $false
+    }
+
+    Write-Host "  -> Обнаружен системный прокси Ambi: ProxyEnable=$proxyEnabled, ProxyServer='$proxyServer'" -ForegroundColor Yellow
+    if (-not $IsDryRun) {
+        $backupInfo = Find-ProxyBackup
+        if ($backupInfo -and $backupInfo.Data) {
+            $b = $backupInfo.Data
+            $prevEnable = if ($b.prev_enabled) { 1 } else { 0 }
+            Set-ItemProperty -Path $inetKey -Name 'ProxyEnable' -Value $prevEnable -Type DWord -ErrorAction SilentlyContinue
+            if ($b.prev_server) {
+                Set-ItemProperty -Path $inetKey -Name 'ProxyServer' -Value $b.prev_server -Type String -ErrorAction SilentlyContinue
+            } else {
+                Remove-ItemProperty -Path $inetKey -Name 'ProxyServer' -ErrorAction SilentlyContinue
+            }
+            if ($b.prev_override) {
+                Set-ItemProperty -Path $inetKey -Name 'ProxyOverride' -Value $b.prev_override -Type String -ErrorAction SilentlyContinue
+            } else {
+                Remove-ItemProperty -Path $inetKey -Name 'ProxyOverride' -ErrorAction SilentlyContinue
+            }
+            Remove-Item $backupInfo.Path -Force -ErrorAction SilentlyContinue
+            Write-Host "  -> Прежние настройки системного прокси восстановлены из proxy-backup.json." -ForegroundColor Green
+        } else {
+            Set-ItemProperty -Path $inetKey -Name 'ProxyEnable' -Value 0 -Type DWord -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $inetKey -Name 'ProxyServer' -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $inetKey -Name 'ProxyOverride' -ErrorAction SilentlyContinue
+            Write-Host "  -> Системный прокси Ambi отключён и обновлён." -ForegroundColor Green
+        }
+        Invoke-WinInetRefresh
+    }
+    return $true
 }
 
 function Stop-AmbiServiceTunnelViaPipe {
     param([bool]$IsDryRun)
     if ($IsDryRun) { return $false }
+    $pipe = $null
     try {
-        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'AmbiService', [System.IO.Pipes.PipeDirection]::InOut)
+        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'AmbiService', [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
         $pipe.Connect(800)
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         $writer = New-Object System.IO.StreamWriter($pipe, $utf8NoBom)
         $writer.AutoFlush = $true
         $reader = New-Object System.IO.StreamReader($pipe, $utf8NoBom)
         $writer.WriteLine('{"cmd":"stop","data_dir":""}')
-        $null = $reader.ReadLine()
-        $pipe.Dispose()
+        $readTask = $reader.ReadLineAsync()
+        $null = $readTask.Wait(1500)
         return $true
     } catch {
         return $false
+    } finally {
+        if ($pipe) {
+            $pipe.Dispose()
+        }
     }
 }
 
@@ -97,11 +177,20 @@ if (-not $DryRun -and -not $NoElevate -and -not (Test-IsAdmin)) {
     $null = Reset-CurrentUserProxy -IsDryRun:$false
     $null = Stop-AmbiServiceTunnelViaPipe -IsDryRun:$false
 
+    $effectiveUserRt = if ($UserRuntimeDir -and $UserRuntimeDir.Trim().Length -gt 0) {
+        $UserRuntimeDir.Trim()
+    } elseif ($env:LOCALAPPDATA -and $env:LOCALAPPDATA.Trim().Length -gt 0) {
+        Join-Path $env:LOCALAPPDATA 'Ambi\runtime'
+    } else {
+        $portableRuntime
+    }
+
     Write-Host "[Ambi] Запрос прав администратора (UAC) для полной очистки сети и TUN..." -ForegroundColor Yellow
     $argList = @(
         '-NoProfile',
         '-ExecutionPolicy', 'Bypass',
-        '-File', "`"$PSCommandPath`""
+        '-File', "`"$PSCommandPath`"",
+        '-UserRuntimeDir', "`"$effectiveUserRt`""
     )
     if ($IncludeGui) {
         $argList += '-IncludeGui'
@@ -112,8 +201,12 @@ if (-not $DryRun -and -not $NoElevate -and -not (Test-IsAdmin)) {
         $argList = @('-WindowStyle', 'Hidden') + $argList
     }
     try {
+        $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if (-not (Test-Path $psExe)) {
+            $psExe = 'powershell.exe'
+        }
         $startParams = @{
-            FilePath     = 'powershell.exe'
+            FilePath     = $psExe
             ArgumentList = $argList
             Verb         = 'RunAs'
             Wait         = $true
@@ -134,13 +227,20 @@ Write-Host "=== Ambi: Аварийный сброс сети ===" -ForegroundCol
 Write-Host ("Режим: " + ($(if ($DryRun) { "DryRun (без изменений)" } else { "Боевой сброс" })))
 Write-Host ("Права администратора: " + (Test-IsAdmin))
 
-# 1. Stop tunnel via AmbiService Named Pipe and/or local control.json IPC
-Write-Host "[1/5] Штатная остановка активного туннеля (AmbiService / control.json)..."
+# 1. Reset Windows WinINET System Proxy FIRST (only if pointing to Ambi) so local IPC calls never route through a dead proxy
+Write-Host "[1/5] Проверка системного прокси Windows (WinINET)..."
+if (-not (Reset-CurrentUserProxy -IsDryRun:$DryRun)) {
+    Write-Host "  -> Системный прокси Ambi не активен."
+}
+
+# 2. Stop tunnel via AmbiService Named Pipe and/or local control.json IPC
+Write-Host "[2/5] Штатная остановка активного туннеля (AmbiService / control.json)..."
 if (Stop-AmbiServiceTunnelViaPipe -IsDryRun:$DryRun) {
     Write-Host "  -> Служба AmbiService штатно остановила туннель." -ForegroundColor Green
     Start-Sleep -Milliseconds 600
 }
 
+[System.Net.WebRequest]::DefaultWebProxy = $null
 $foundCtrl = $false
 foreach ($rtDir in $CandidateRuntimeDirs) {
     $ctrlFile = Join-Path $rtDir 'control.json'
@@ -165,9 +265,9 @@ if (-not $foundCtrl) {
     Write-Host "  -> Активный control.json не найден."
 }
 
-# 2. Terminate leftover processes belonging ONLY to this Ambi installation folder
+# 3. Terminate leftover processes belonging ONLY to this Ambi installation folder
 #    (exclude live AmbiService SCM host process so SCM does not treat it as a crash; never touch Happ or external xray)
-Write-Host "[2/5] Поиск зависших процессов Ambi в '$ScriptDir'..."
+Write-Host "[3/5] Поиск зависших процессов Ambi в '$ScriptDir'..."
 $servicePid = 0
 $svcInfo = Get-CimInstance Win32_Service -Filter "Name='AmbiService'" -ErrorAction SilentlyContinue
 if ($svcInfo -and $svcInfo.ProcessId) {
@@ -203,32 +303,26 @@ if ($targets) {
     Write-Host "  -> Зависших процессов Ambi не найдено."
 }
 
-# 3. Reset Windows WinINET System Proxy if enabled or pointing to localhost/127.0.0.1
-Write-Host "[3/5] Проверка системного прокси Windows (WinINET)..."
-if (-not (Reset-CurrentUserProxy -IsDryRun:$DryRun)) {
-    Write-Host "  -> Системный прокси уже выключен."
-}
-
 # 4. Clean stale routes for rfvpn-tun if any remain
 Write-Host "[4/5] Проверка остаточных маршрутов интерфейса 'rfvpn-tun'..."
 $staleRoutes = Get-NetRoute -InterfaceAlias 'rfvpn-tun' -ErrorAction SilentlyContinue
 if ($staleRoutes) {
     foreach ($r in $staleRoutes) {
-        Write-Host ("  -> Удаление маршрута {0} (NextHop {1})" -f $r.DestinationPrefix, $r.NextHop) -ForegroundColor Yellow
+        Write-Host ("  -> Удаление маршрута {0} (NextHop {1}, {2})" -f $r.DestinationPrefix, $r.NextHop, $r.AddressFamily) -ForegroundColor Yellow
         if (-not $DryRun) {
-            Remove-NetRoute -InterfaceAlias 'rfvpn-tun' -DestinationPrefix $r.DestinationPrefix -Confirm:$false -ErrorAction SilentlyContinue
+            Remove-NetRoute -InterfaceAlias 'rfvpn-tun' -DestinationPrefix $r.DestinationPrefix -AddressFamily $r.AddressFamily -NextHop $r.NextHop -Confirm:$false -ErrorAction SilentlyContinue
         }
     }
 } else {
     Write-Host "  -> Остаточных маршрутов 'rfvpn-tun' нет."
 }
 
-# 5. Flush DNS cache and clean runtime lock files in both Portable and Installed locations
+# 5. Flush DNS cache and clean runtime lock files in all candidate locations
 Write-Host "[5/5] Очистка кэша DNS и runtime-файлов..."
 if (-not $DryRun) {
     Clear-DnsClientCache -ErrorAction SilentlyContinue
     foreach ($rtDir in $CandidateRuntimeDirs) {
-        @((Join-Path $rtDir 'control.json'), (Join-Path $rtDir 'sing-box.json'), (Join-Path $rtDir 'xray.json')) | ForEach-Object {
+        @((Join-Path $rtDir 'control.json'), (Join-Path $rtDir 'sing-box.json'), (Join-Path $rtDir 'xray.json'), (Join-Path $rtDir 'pending-meta.json')) | ForEach-Object {
             if (Test-Path $_) {
                 Remove-Item $_ -Force -ErrorAction SilentlyContinue
             }

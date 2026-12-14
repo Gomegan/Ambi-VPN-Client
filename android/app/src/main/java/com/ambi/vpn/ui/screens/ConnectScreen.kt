@@ -74,9 +74,14 @@ fun ConnectScreen(
     onOpenPicker: (PickerTarget) -> Unit,
     onOpenAppsTab: () -> Unit,
     onOpenAddSubscription: () -> Unit,
+    onRequestAllowInsecureTls: () -> Unit,
 ) {
-    val activeScenario = snapshot?.activeScenario ?: tunnelState.activeScenario
     val phase = tunnelState.phase
+    val activeScenario = if (phase == TunnelPhase.CONNECTED) {
+        tunnelState.activeScenario
+    } else {
+        snapshot?.activeScenario ?: tunnelState.activeScenario
+    }
     val mascotState = when {
         phase == TunnelPhase.CONNECTED && activeScenario == TrafficScenarios.BYPASS -> MascotState.BYPASS
         phase == TunnelPhase.CONNECTED -> MascotState.NORMAL
@@ -94,9 +99,9 @@ fun ConnectScreen(
 
     val routePolicy = snapshot?.routePolicy ?: RoutePolicies.VARIANT_B
     val policySubtitle = if (routePolicy == RoutePolicies.VARIANT_A) {
-        "Выбранные приложения · TUN"
+        "Только выбранные приложения"
     } else {
-        "Все приложения · TUN"
+        "Все приложения"
     }
 
     val isConnectedOrBusy = phase == TunnelPhase.CONNECTED || phase == TunnelPhase.CONNECTING
@@ -157,23 +162,15 @@ fun ConnectScreen(
             }
 
             if (phase == TunnelPhase.CONNECTED) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "↓ ${formatSpeed(tunnelState.downBps)}   ↑ ${formatSpeed(tunnelState.upBps)}",
-                        style = TextStyle(
-                            fontSize = 13.sp,
-                            fontFamily = FontFamily.SansSerif,
-                            fontFeatureSettings = "tnum, zero 0",
-                        ),
-                        color = AmbiColors.OkText,
-                    )
-                    if (tunnelState.hasXrayBridge) {
-                        AmbiBadge(text = "Hybrid Xray", tone = BadgeTone.NEUTRAL)
-                    }
-                }
+                Text(
+                    text = "↓ ${formatSpeed(tunnelState.downBps)}   ↑ ${formatSpeed(tunnelState.upBps)}",
+                    style = TextStyle(
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.SansSerif,
+                        fontFeatureSettings = "tnum, zero 0",
+                    ),
+                    color = AmbiColors.OkText,
+                )
             } else if (!tunnelState.lastError.isNullOrBlank()) {
                 Text(
                     text = tunnelState.lastError,
@@ -422,6 +419,33 @@ fun ConnectScreen(
                         AmbiButton(
                             text = "Переподключить",
                             onClick = onReconnect,
+                            compact = true,
+                        )
+                    }
+                }
+            }
+
+            if (snapshot.hasInsecureNodes && !snapshot.allowInsecureTls) {
+                Surface(
+                    shape = RoundedCornerShape(AmbiDimens.RadiusCard),
+                    color = AmbiColors.AmberBg,
+                    border = BorderStroke(1.dp, AmbiColors.AmberBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "Некоторые серверы в подписке требуют отключить проверку TLS-сертификата. По умолчанию это запрещено.",
+                            color = AmbiColors.AmberText,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        AmbiButton(
+                            text = "Разрешить…",
+                            onClick = onRequestAllowInsecureTls,
                             compact = true,
                         )
                     }

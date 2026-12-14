@@ -2,6 +2,8 @@ package com.ambi.vpn.core
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -10,6 +12,7 @@ import com.ambi.vpn.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
@@ -22,7 +25,7 @@ data class AndroidUpdateInfo(
     val latestVersion: String,
     val assetName: String,
     val downloadUrl: String,
-    val expectedSha256: String?,
+    val expectedSha256: String,
 )
 
 object AppUpdater {
@@ -33,6 +36,11 @@ object AppUpdater {
     private const val LATEST_WEB_URL =
         "https://github.com/$OWNER/$REPO/releases/latest"
 
+    private const val MAX_TEXT_BYTES = 2 * 1024 * 1024
+    private const val MAX_APK_BYTES = 256L * 1024L * 1024L
+    private const val PREFS_NAME = "ambi_updater_prefs"
+    private const val KEY_PENDING_APK = "pending_apk_path"
+
     private val ALLOWED_HOSTS = setOf(
         "github.com",
         "objects.githubusercontent.com",
@@ -42,19 +50,31 @@ object AppUpdater {
 
     private val ALLOWED_METADATA_HOSTS = ALLOWED_HOSTS + "api.github.com"
 
-    /**
-     * When the VPN tunnel (or ephemeral core proxy) is listening on `mixedPort`,
-     * route checks and APK downloads through VPN first so the app's own self-exclusion
-     * (`addDisallowedApplication`) never forces updates over an unproxied carrier link.
-     */
+    private val SAFE_ASSET_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{1,150}$")
+    private val SAFE_TAG_REGEX = Regex("^[vV]?[0-9]+\\.[0-9]+(\\.[0-9]+)?$")
+
     internal fun proxyAttemptOrder(mixedPort: Int?): List<Int?> =
         if (mixedPort != null && mixedPort > 0) listOf(mixedPort, null) else listOf(null)
 
+    fun isSafeAssetName(name: String): Boolean {
+        val trimmed = name.trim()
+        if (!SAFE_ASSET_REGEX.matches(trimmed)) return false
+        if (trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\')) return false
+        return true
+    }
+
     fun isAllowedDownloadUrl(rawUrl: String): Boolean {
-        val uri = runCatching { Uri.parse(rawUrl.trim()) }.getOrNull() ?: return false
-        if (!uri.scheme.equals("https", ignoreCase = true)) return false
-        val host = uri.host?.lowercase().orEmpty()
-        return host in ALLOWED_HOSTS
+        val url = runCatching { URL(rawUrl.trim()) }.getOrNull() ?: return false
+        if (!url.protocol.equals("https", ignoreCase = true)) return false
+        if (!url.userInfo.isNullOrEmpty()) return false
+        if (url.port != -1 && url.port != 443) return false
+        val host = url.host?.lowercase().orEmpty()
+        if (host !in ALLOWED_HOSTS) return false
+        if (host == "github.com") {
+            val prefix = "/$OWNER/$REPO/releases/download/".lowercase()
+            if (!url.path.lowercase().startsWith(prefix)) return false
+        }
+        return true
     }
 
     fun isNewerVersion(current: String, latest: String): Boolean {
@@ -68,7 +88,9 @@ object AppUpdater {
     }
 
     private fun parseSemver(raw: String): List<Long>? {
-        val clean = raw.trim().trimStart('v', 'V').substringBefore('-').substringBefore('+').trim()
+        val trimmed = raw.trim().trimStart('v', 'V')
+        if (trimmed.contains('-')) return null
+        val clean = trimmed.substringBefore('+').trim()
         if (clean.isEmpty()) return null
         val parts = clean.split('.')
         if (parts.size > 3) return null
@@ -78,6 +100,18 @@ object AppUpdater {
             nums.getOrElse(1) { 0L },
             nums.getOrElse(2) { 0L },
         )
+    }
+
+    private fun isMatchingAndroidApk(name: String): Boolean {
+        if (!isSafeAssetName(name)) return false
+        val low = name.lowercase()
+        return low.startsWith("ambi-") && low.endsWith("-arm64-v8a.apk")
+    }
+
+    private fun isFallbackAndroidApk(name: String): Boolean {
+        if (!isSafeAssetName(name)) return false
+        val low = name.lowercase()
+        return low.startsWith("ambi-") && low.endsWith(".apk")
     }
 
     suspend fun checkForUpdate(mixedPort: Int?): AndroidUpdateInfo? = withContext(Dispatchers.IO) {
@@ -102,7 +136,9 @@ object AppUpdater {
         if (obj.optBoolean("draft", false) || obj.optBoolean("prerelease", false)) {
             return@withContext null
         }
-        val latestVer = obj.optString("tag_name", "").trim().trimStart('v', 'V')
+        val tag = obj.optString("tag_name", "").trim()
+        if (!SAFE_TAG_REGEX.matches(tag)) return@withContext null
+        val latestVer = tag.trimStart('v', 'V')
         if (!isNewerVersion(BuildConfig.VERSION_NAME, latestVer)) {
             return@withContext null
         }
@@ -110,18 +146,21 @@ object AppUpdater {
         val assets = obj.optJSONArray("assets") ?: return@withContext null
         var apkName: String? = null
         var apkUrl: String? = null
-        var sumsUrl: String? = null
+        val sumUrls = mutableListOf<String>()
 
         for (i in 0 until assets.length()) {
             val a = assets.optJSONObject(i) ?: continue
             val name = a.optString("name", "")
             val url = a.optString("browser_download_url", "")
             val low = name.lowercase()
-            if (low.startsWith("ambi-") && low.endsWith(".apk")) {
+            if (isMatchingAndroidApk(name)) {
                 apkName = name
                 apkUrl = url
-            } else if (low == "sha256sums.txt") {
-                sumsUrl = url
+            } else if (apkName == null && isFallbackAndroidApk(name)) {
+                apkName = name
+                apkUrl = url
+            } else if (low == "sha256sums-android.txt" || low == "sha256sums.txt") {
+                if (isAllowedDownloadUrl(url)) sumUrls.add(url)
             }
         }
 
@@ -129,7 +168,7 @@ object AppUpdater {
             latestVer = latestVer,
             apkName = apkName,
             apkUrl = apkUrl,
-            sumsUrl = sumsUrl,
+            sumsUrls = sumUrls,
             mixedPort = mixedPort,
         )
     }
@@ -137,7 +176,8 @@ object AppUpdater {
     private fun checkForUpdateViaWeb(mixedPort: Int?): AndroidUpdateInfo? {
         val finalUrl = resolveFinalUrlWithFallback(LATEST_WEB_URL, mixedPort)
         val tag = extractReleaseTagFromWebUrl(finalUrl) ?: return null
-        val latestVer = tag.trim().trimStart('v', 'V')
+        if (!SAFE_TAG_REGEX.matches(tag)) return null
+        val latestVer = tag.trimStart('v', 'V')
         if (!isNewerVersion(BuildConfig.VERSION_NAME, latestVer)) {
             return null
         }
@@ -148,14 +188,17 @@ object AppUpdater {
 
         var apkName: String? = null
         var apkUrl: String? = null
-        var sumsUrl: String? = null
+        val sumUrls = mutableListOf<String>()
         for ((name, url) in assets) {
             val low = name.lowercase()
-            if (apkName == null && low.startsWith("ambi-") && low.endsWith(".apk")) {
+            if (isMatchingAndroidApk(name)) {
                 apkName = name
                 apkUrl = url
-            } else if (sumsUrl == null && low == "sha256sums.txt") {
-                sumsUrl = url
+            } else if (apkName == null && isFallbackAndroidApk(name)) {
+                apkName = name
+                apkUrl = url
+            } else if (low == "sha256sums-android.txt" || low == "sha256sums.txt") {
+                if (isAllowedDownloadUrl(url)) sumUrls.add(url)
             }
         }
 
@@ -163,7 +206,7 @@ object AppUpdater {
             latestVer = latestVer,
             apkName = apkName,
             apkUrl = apkUrl,
-            sumsUrl = sumsUrl,
+            sumsUrls = sumUrls,
             mixedPort = mixedPort,
         )
     }
@@ -172,27 +215,34 @@ object AppUpdater {
         latestVer: String,
         apkName: String?,
         apkUrl: String?,
-        sumsUrl: String?,
+        sumsUrls: List<String>,
         mixedPort: Int?,
     ): AndroidUpdateInfo? {
-        if (apkName.isNullOrBlank() || apkUrl.isNullOrBlank() || !isAllowedDownloadUrl(apkUrl)) {
+        if (apkName.isNullOrBlank() || !isSafeAssetName(apkName) || apkUrl.isNullOrBlank() || !isAllowedDownloadUrl(apkUrl)) {
             return null
         }
 
+        // Fail-closed: require a matching SHA-256 entry from SHA256SUMS-android.txt or SHA256SUMS.txt
         var expectedSha: String? = null
-        if (!sumsUrl.isNullOrBlank() && isAllowedDownloadUrl(sumsUrl)) {
-            runCatching {
+        for (sumsUrl in sumsUrls) {
+            val parsed = runCatching {
                 val sums = fetchTextWithFallback(sumsUrl, mixedPort, null)
-                expectedSha = parseSha256Sums(sums, apkName)
+                parseSha256Sums(sums, apkName)
+            }.getOrNull()
+            if (!parsed.isNullOrBlank()) {
+                expectedSha = parsed
+                break
             }
         }
+        val verifiedSha = expectedSha
+            ?: error("В релизе отсутствует контрольная сумма SHA-256 для $apkName — установка заблокирована")
 
         return AndroidUpdateInfo(
             currentVersion = BuildConfig.VERSION_NAME,
             latestVersion = latestVer,
             assetName = apkName,
             downloadUrl = apkUrl,
-            expectedSha256 = expectedSha,
+            expectedSha256 = verifiedSha,
         )
     }
 
@@ -202,7 +252,7 @@ object AppUpdater {
         if (pos < 0) return null
         val raw = finalUrl.substring(pos + marker.length)
         val tag = raw.split('?', '#', '/').firstOrNull()?.trim().orEmpty()
-        return tag.takeIf { it.isNotEmpty() }
+        return tag.takeIf { it.isNotEmpty() && SAFE_TAG_REGEX.matches(it) }
     }
 
     private fun parseExpandedAssetsHtml(html: String, tag: String): List<Pair<String, String>> {
@@ -219,7 +269,7 @@ object AppUpdater {
                 end++
             }
             val filename = html.substring(start, end).trim()
-            if (filename.isNotEmpty() && !filename.contains('/') && seen.add(filename)) {
+            if (isSafeAssetName(filename) && seen.add(filename)) {
                 out.add(filename to "https://github.com$needle$filename")
             }
             idx = end
@@ -247,6 +297,13 @@ object AppUpdater {
         var currentUrl = urlStr
         repeat(8) {
             val url = URL(currentUrl)
+            if (!url.protocol.equals("https", ignoreCase = true) ||
+                !url.userInfo.isNullOrEmpty() ||
+                (url.port != -1 && url.port != 443) ||
+                url.host.lowercase() !in allowedHosts
+            ) {
+                error("Недопустимый URL обновления")
+            }
             var conn: HttpURLConnection? = null
             var keepOpen = false
             try {
@@ -264,8 +321,12 @@ object AppUpdater {
                     if (loc.isEmpty()) error("HTTP $code")
                     val resolved = URL(url, loc)
                     val hostLow = resolved.host?.lowercase().orEmpty()
-                    if (!resolved.protocol.equals("https", ignoreCase = true) || hostLow !in allowedHosts) {
-                        error("Недопустимый redirect host")
+                    if (!resolved.protocol.equals("https", ignoreCase = true) ||
+                        !resolved.userInfo.isNullOrEmpty() ||
+                        (resolved.port != -1 && resolved.port != 443) ||
+                        hostLow !in allowedHosts
+                    ) {
+                        error("Недопустимый redirect URL")
                     }
                     currentUrl = resolved.toString()
                 } else if (code in 200..299) {
@@ -304,11 +365,88 @@ object AppUpdater {
         throw lastErr ?: IllegalStateException("Не удалось подключиться к GitHub")
     }
 
+    private fun extractCertSha256Set(pkgInfo: PackageInfo): Set<String> {
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val si = pkgInfo.signingInfo ?: return emptySet()
+            if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
+        } else {
+            @Suppress("DEPRECATION")
+            pkgInfo.signatures
+        } ?: return emptySet()
+        val md = MessageDigest.getInstance("SHA-256")
+        return sigs.map { sig ->
+            md.reset()
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun verifyDownloadedApk(context: Context, apkFile: File) {
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+        } ?: error("Скачанный файл не является корректным APK")
+
+        if (archiveInfo.packageName != context.packageName) {
+            error("APK не совпадает с идентификатором приложения Ambi")
+        }
+
+        val installedInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            pm.getPackageInfo(context.packageName, flags)
+        }
+
+        val archiveCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            archiveInfo.longVersionCode
+        } else {
+            archiveInfo.versionCode.toLong()
+        }
+        val installedCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            installedInfo.longVersionCode
+        } else {
+            installedInfo.versionCode.toLong()
+        }
+        if (archiveCode < installedCode) {
+            error("Обнаружена попытка отката на более старую версию APK")
+        }
+
+        val installedCerts = extractCertSha256Set(installedInfo)
+        val archiveCerts = extractCertSha256Set(archiveInfo)
+        if (installedCerts.isEmpty() || archiveCerts.isEmpty() || installedCerts.intersect(archiveCerts).isEmpty()) {
+            error("Подпись загруженного APK не совпадает с текущей установленной версией Ambi")
+        }
+    }
+
     suspend fun downloadApk(context: Context, info: AndroidUpdateInfo, mixedPort: Int?): File =
         withContext(Dispatchers.IO) {
+            require(isSafeAssetName(info.assetName)) { "Недопустимое имя файла обновления" }
             require(isAllowedDownloadUrl(info.downloadUrl)) { "Недопустимый URL обновления" }
+            val expectedSha = info.expectedSha256.trim()
+            require(expectedSha.length == 64 && expectedSha.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) {
+                "Отсутствует контрольная сумма SHA-256 обновления"
+            }
+
             val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+            // Clean stale APKs from previous updates
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name != info.assetName) {
+                    runCatching { f.delete() }
+                }
+            }
+
             val target = File(dir, info.assetName)
+            val canonicalDir = dir.canonicalFile
+            require(target.canonicalFile.parentFile == canonicalDir) {
+                "Недопустимый путь сохранения обновления"
+            }
             val tmp = File(dir, "${info.assetName}.tmp")
 
             var actualSha: String? = null
@@ -327,11 +465,14 @@ object AppUpdater {
                 throw lastErr ?: IllegalStateException("Не удалось загрузить обновление")
             }
 
-            if (!info.expectedSha256.isNullOrBlank() &&
-                !actualSha.equals(info.expectedSha256, ignoreCase = true)
-            ) {
+            if (!actualSha.equals(expectedSha, ignoreCase = true)) {
                 tmp.delete()
                 error("Контрольная сумма APK не совпала")
+            }
+
+            runCatching { verifyDownloadedApk(context, tmp) }.onFailure { err ->
+                tmp.delete()
+                throw err
             }
 
             if (target.exists()) target.delete()
@@ -342,10 +483,23 @@ object AppUpdater {
             target
         }
 
+    fun consumePendingApk(context: Context): File? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val path = prefs.getString(KEY_PENDING_APK, null) ?: return null
+        prefs.edit().remove(KEY_PENDING_APK).apply()
+        val f = File(path)
+        return if (f.isFile) f else null
+    }
+
     fun launchApkInstaller(context: Context, apkFile: File) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
         ) {
+            // Persist downloaded verified APK across Android 11+ permission restart
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_PENDING_APK, apkFile.absolutePath)
+                .apply()
             val permIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}"),
@@ -353,6 +507,7 @@ object AppUpdater {
             context.startActivity(permIntent)
             return
         }
+        verifyDownloadedApk(context, apkFile)
         val uri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
@@ -373,7 +528,10 @@ object AppUpdater {
             if (idx <= 0) continue
             val hash = trimmed.substring(0, idx).trim()
             val name = trimmed.substring(idx).trim().trimStart('*').trim()
-            if (hash.length == 64 && name.equals(filename, ignoreCase = true)) {
+            if (hash.length == 64 &&
+                hash.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' } &&
+                name.equals(filename, ignoreCase = true)
+            ) {
                 return hash.lowercase()
             }
         }
@@ -393,7 +551,21 @@ object AppUpdater {
                     accept = accept,
                     allowedHosts = ALLOWED_METADATA_HOSTS,
                 ).second
-                return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val baos = ByteArrayOutputStream()
+                conn.inputStream.use { input ->
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_TEXT_BYTES) {
+                            error("Ответ сервера обновлений превышает допустимый размер")
+                        }
+                        baos.write(buf, 0, n)
+                    }
+                }
+                return baos.toString(Charsets.UTF_8.name())
             } catch (t: Throwable) {
                 lastErr = t
             } finally {
@@ -414,7 +586,16 @@ object AppUpdater {
                 accept = null,
                 allowedHosts = ALLOWED_HOSTS,
             ).second
+            val contentLen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                conn.contentLengthLong
+            } else {
+                conn.contentLength.toLong()
+            }
+            if (contentLen > MAX_APK_BYTES) {
+                error("Файл обновления превышает допустимый размер")
+            }
             val digest = MessageDigest.getInstance("SHA-256")
+            var totalBytes = 0L
             conn.inputStream.use { input ->
                 outFile.outputStream().use { output ->
                     val buf = ByteArray(16 * 1024)
@@ -422,6 +603,10 @@ object AppUpdater {
                         val read = input.read(buf)
                         if (read < 0) break
                         if (read == 0) continue
+                        totalBytes += read
+                        if (totalBytes > MAX_APK_BYTES) {
+                            error("Файл обновления превысил допустимый лимит размера")
+                        }
                         digest.update(buf, 0, read)
                         output.write(buf, 0, read)
                     }

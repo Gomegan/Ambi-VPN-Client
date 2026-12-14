@@ -19,10 +19,10 @@ use controller::{
     read_diagnostics_logs, refresh_all_subscriptions_impl, refresh_clash_resolved_routes,
     refresh_subscription_impl, remove_domain_rule_impl, reset_all_settings_impl,
     reset_device_hwid_impl, reset_network_impl, resolve_conflicts_and_connect_vpn,
-    select_ai_node_impl, select_main_node_impl, set_auto_connect_on_launch_impl,
-    set_auto_update_subscriptions_impl, set_autostart_impl, set_device_hwid_impl,
-    set_direct_dns_impl, set_minimize_to_tray_impl, set_mode_impl, set_node_role_impl,
-    set_route_policy_impl, set_stack_impl, set_sub_update_interval_hours_impl,
+    select_ai_node_impl, select_main_node_impl, set_allow_insecure_tls_impl,
+    set_auto_connect_on_launch_impl, set_auto_update_subscriptions_impl, set_autostart_impl,
+    set_device_hwid_impl, set_direct_dns_impl, set_minimize_to_tray_impl, set_mode_impl,
+    set_node_role_impl, set_route_policy_impl, set_stack_impl, set_sub_update_interval_hours_impl,
     start_auto_failover_watcher, start_ping_scan_impl, start_primary_scan_impl,
     start_reserve_scan_impl, start_single_speed_test_impl, start_udp_telemetry_watcher,
     stop_auto_failover_watcher, stop_scan_impl, stop_udp_telemetry_watcher, toggle_app_rule_impl,
@@ -43,7 +43,6 @@ use rf_vpn_core::runner::{cleanup_orphan_system_proxy, stop_active, Paths};
 use rf_vpn_core::scanner::ScannerManager;
 use rf_vpn_core::store::load_state;
 use rf_vpn_core::subscriptions::resolve_subscription_input;
-use rf_vpn_core::updater::UpdateInfo;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -178,8 +177,33 @@ fn build_http_response(
         .status(status)
         .header(CONTENT_TYPE, mime)
         .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .header(
+            "Content-Security-Policy",
+            "default-src 'self' http://ambi.localhost; img-src 'self' http://ambi.localhost data:; style-src 'self' http://ambi.localhost 'unsafe-inline'; script-src 'self' http://ambi.localhost; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        )
         .body(body)
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"")))
+}
+
+fn percent_decode_path_segment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn handle_custom_protocol(
@@ -237,10 +261,7 @@ fn handle_custom_protocol(
     }
     if let Some(rest) = path.strip_prefix("/icon/") {
         let encoded = rest.strip_suffix(".png").unwrap_or(rest);
-        let decoded = url::form_urlencoded::parse(format!("k={encoded}").as_bytes())
-            .find(|(k, _)| k == "k")
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_else(|| encoded.to_string());
+        let decoded = percent_decode_path_segment(encoded);
         if let Some(png) = get_app_icon_png(&decoded, &shared.app_icons_cache) {
             return build_http_response(StatusCode::OK, "image/png", Cow::Owned(png));
         }
@@ -278,6 +299,14 @@ fn create_main_window(
     let webview = WebViewBuilder::new_with_web_context(web_context)
         .with_background_color((13, 13, 15, 255))
         .with_devtools(cfg!(debug_assertions))
+        .with_browser_accelerator_keys(cfg!(debug_assertions))
+        .with_hotkeys_zoom(false)
+        .with_navigation_handler(|uri| {
+            let low = uri.to_ascii_lowercase();
+            low == "http://ambi.localhost" || low.starts_with("http://ambi.localhost/")
+        })
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_drag_drop_handler(|_| true)
         .with_additional_browser_args(
             "--disable-extensions --disable-background-networking --disable-component-update --disable-sync --disable-features=msEdgeOnRamp,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions --js-flags=--max-old-space-size=64",
         )
@@ -286,6 +315,10 @@ fn create_main_window(
         })
         .with_url("http://ambi.localhost/")
         .with_ipc_handler(move |req| {
+            let origin = req.uri().to_string().to_ascii_lowercase();
+            if origin != "http://ambi.localhost" && !origin.starts_with("http://ambi.localhost/") {
+                return;
+            }
             let raw = req.body().clone();
             let sh = Arc::clone(&shared_ipc);
             let px = proxy_ipc.clone();
@@ -367,48 +400,17 @@ async fn dispatch_ipc(
         "ready" => {
             let snap = refresh_and_build_snapshot(Arc::clone(&shared)).await;
             let val = serde_json::to_value(&snap).unwrap_or(Value::Null);
-            // Background update check on startup (once)
-            static UPDATE_CHECKED: AtomicBool = AtomicBool::new(false);
-            if !UPDATE_CHECKED.swap(true, Ordering::SeqCst) {
-                let sh_u = Arc::clone(&shared);
-                let px_u = proxy.clone();
-                tokio::spawn(async move {
-                    if let Ok(Some(info)) = check_desktop_update_async(sh_u).await {
-                        if let Ok(v) = serde_json::to_value(&info) {
-                            push_event_js(&px_u, "update_available", &v);
-                        }
-                    }
-                });
+            // Replay cached update banner / pending conflict prompt if window was reopened from tray
+            if let Some(info) = lock_or_recover(&shared.pending_update).clone() {
+                if let Ok(v) = serde_json::to_value(&info) {
+                    push_event_js(&proxy, "update_available", &v);
+                }
+            }
+            if let Some(conflicts_val) = lock_or_recover(&shared.pending_tun_conflicts).take() {
+                push_event_js(&proxy, "tun_conflicts", &conflicts_val);
             }
             if let Some(link) = PENDING_DEEPLINK.lock().ok().and_then(|mut g| g.take()) {
                 push_event_js(&proxy, "deeplink", &Value::String(link));
-            }
-            if snap.auto_connect_on_launch && !snap.connected {
-                let sh_c = Arc::clone(&shared);
-                let px_c = proxy.clone();
-                let mode = snap.mode;
-                tokio::spawn(async move {
-                    if mode == AppMode::Tun {
-                        let report = check_tun_conflicts_async(Arc::clone(&sh_c)).await;
-                        if report.is_empty() {
-                            if let Err(e) = connect_vpn(Arc::clone(&sh_c), Some(mode)).await {
-                                push_event_js(&px_c, "notice", &json!({ "is_err": true, "text": e }));
-                            }
-                            push_snapshot_bg(sh_c, px_c);
-                        } else {
-                            push_event_js(
-                                &px_c,
-                                "tun_conflicts",
-                                &json!({ "mode": mode, "report": report }),
-                            );
-                        }
-                    } else {
-                        if let Err(e) = connect_vpn(Arc::clone(&sh_c), Some(mode)).await {
-                            push_event_js(&px_c, "notice", &json!({ "is_err": true, "text": e }));
-                        }
-                        push_snapshot_bg(sh_c, px_c);
-                    }
-                });
             }
             Ok(json!({ "version": APP_VERSION, "snapshot": val }))
         }
@@ -487,28 +489,39 @@ async fn dispatch_ipc(
         }
 
         "quick_add_subscription_clipboard" => {
+            // Security & privacy: never auto-fetch clipboard URLs (avoid leaking x-hwid to random URLs).
+            // Only classify the clipboard text and return prefill fields for explicit user confirmation.
             let raw_clip = clipboard_win::get_clipboard_string().unwrap_or_default();
             match try_classify_clipboard_subscription(&raw_clip) {
-                Some((is_raw, clean)) => {
+                Some((is_url, clean)) => {
                     let ua_prof = if clean.to_ascii_lowercase().starts_with("incy://") {
                         "incy"
                     } else {
                         "happ"
                     };
-                    let r = add_subscription_impl(
-                        Arc::clone(&shared),
-                        String::new(),
-                        if is_raw { "raw" } else { "url" }.to_string(),
-                        clean,
-                        ua_prof.to_string(),
-                        String::new(),
-                        None,
-                    )
-                    .await;
-                    push_snapshot_bg(shared, proxy.clone());
-                    r.map(|_| json!({ "added": true }))
+                    let suggested_name = if is_url {
+                        resolve_subscription_input(&clean)
+                            .ok()
+                            .and_then(|r| r.suggested_name)
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    Ok(json!({
+                        "detected": true,
+                        "is_raw": !is_url,
+                        "clipboard": clean,
+                        "name": suggested_name,
+                        "ua_profile": ua_prof,
+                    }))
                 }
-                None => Ok(json!({ "added": false, "clipboard": raw_clip })),
+                None => Ok(json!({
+                    "detected": false,
+                    "is_raw": false,
+                    "clipboard": "",
+                    "name": "",
+                    "ua_profile": "happ",
+                })),
             }
         }
 
@@ -533,6 +546,7 @@ async fn dispatch_ipc(
             let ua_profile = p.get("ua_profile").and_then(|v| v.as_str()).unwrap_or("happ").to_string();
             let custom_ua = p.get("custom_ua").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let force_reserve = parse_force_reserve_str(p.get("priority").and_then(|v| v.as_str()));
+            let allow_http = p.get("allow_http").and_then(|v| v.as_bool()).unwrap_or(false);
             let r = add_subscription_impl(
                 Arc::clone(&shared),
                 name,
@@ -541,6 +555,7 @@ async fn dispatch_ipc(
                 ua_profile,
                 custom_ua,
                 force_reserve,
+                allow_http,
             )
             .await;
             push_snapshot_bg(shared, proxy.clone());
@@ -559,6 +574,7 @@ async fn dispatch_ipc(
             let ua_profile = p.get("ua_profile").and_then(|v| v.as_str()).unwrap_or("happ").to_string();
             let custom_ua = p.get("custom_ua").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let force_reserve = parse_force_reserve_str(p.get("priority").and_then(|v| v.as_str()));
+            let allow_http = p.get("allow_http").and_then(|v| v.as_bool()).unwrap_or(false);
             let r = update_subscription_settings_impl(
                 Arc::clone(&shared),
                 sub_id,
@@ -567,6 +583,7 @@ async fn dispatch_ipc(
                 custom_ua,
                 new_url_opt,
                 force_reserve,
+                allow_http,
             )
             .await;
             push_snapshot_bg(shared, proxy.clone());
@@ -807,6 +824,13 @@ async fn dispatch_ipc(
             r.map(|_| Value::Null)
         }
 
+        "set_allow_insecure_tls" => {
+            let val = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let r = set_allow_insecure_tls_impl(&shared, val);
+            push_snapshot_bg(shared, proxy.clone());
+            r.map(|_| Value::Null)
+        }
+
         "update_geo_databases" => {
             let r = update_rf_geo_databases_impl(Arc::clone(&shared)).await;
             push_snapshot_bg(shared, proxy.clone());
@@ -843,9 +867,10 @@ async fn dispatch_ipc(
             .flatten();
             if let Some(path) = picked {
                 let (_, summary) = load_and_validate_backup_file(&path)?;
+                *lock_or_recover(&shared.pending_backup_path) = Some(path.clone());
                 Ok(json!({
                     "picked": true,
-                    "path": path.to_string_lossy().into_owned(),
+                    "filename": path.file_name().and_then(|n| n.to_str()).unwrap_or("backup.json"),
                     "summary": {
                         "apps_count": summary.apps_count,
                         "domains_count": summary.domains_count,
@@ -854,13 +879,17 @@ async fn dispatch_ipc(
                     }
                 }))
             } else {
+                *lock_or_recover(&shared.pending_backup_path) = None;
                 Ok(json!({ "picked": false }))
             }
         }
 
         "apply_import_backup" => {
-            let path = p.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let (backup, _) = load_and_validate_backup_file(std::path::Path::new(path))?;
+            // Security: only read the file explicitly selected by the user in native rfd FileDialog.
+            let path = lock_or_recover(&shared.pending_backup_path)
+                .take()
+                .ok_or_else(|| "Сначала выберите файл резервной копии".to_string())?;
+            let (backup, _) = load_and_validate_backup_file(&path)?;
             let r = apply_backup_impl(&shared, backup);
             push_snapshot_bg(shared, proxy.clone());
             r.map(|msg| json!({ "message": msg }))
@@ -924,15 +953,16 @@ async fn dispatch_ipc(
 
         "check_updates" => {
             let res = check_desktop_update_async(Arc::clone(&shared)).await?;
+            *lock_or_recover(&shared.pending_update) = res.clone();
             Ok(serde_json::to_value(&res).unwrap_or(Value::Null))
         }
 
         "install_update" => {
-            let info: UpdateInfo = p
-                .get("info")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .ok_or_else(|| "Некорректные данные обновления".to_string())?;
+            // Security: never trust UpdateInfo (download_url/asset_name/expected_sha256) from WebView IPC.
+            // Always install the verified UpdateInfo stored in Rust state by check_updates.
+            let info = lock_or_recover(&shared.pending_update)
+                .clone()
+                .ok_or_else(|| "Нет проверенного обновления. Сначала проверьте наличие обновлений.".to_string())?;
             download_and_launch_desktop_update(Arc::clone(&shared), info).await?;
             shared.exit_requested.store(true, Ordering::SeqCst);
             let _ = proxy.send_event(UserEvent::ExitNow);
@@ -1010,6 +1040,9 @@ fn main() {
         core_versions_cache: OnceLock::new(),
         auto_sub_updating: AtomicBool::new(false),
         geo_updating: AtomicBool::new(false),
+        pending_update: Mutex::new(None),
+        pending_backup_path: Mutex::new(None),
+        pending_tun_conflicts: Mutex::new(None),
     });
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1025,6 +1058,59 @@ fn main() {
     spawn_win32_tray(Arc::clone(&shared), move |cmd| {
         let _ = tray_proxy.send_event(UserEvent::Tray(cmd));
     });
+
+    // Startup background update check + auto-connect (works even when launched with `--autostart` minimized to tray!)
+    {
+        let sh_boot = Arc::clone(&shared);
+        let px_boot = proxy.clone();
+        rt_handle.spawn(async move {
+            let st_boot = {
+                let _g = sh_boot.lock_state();
+                load_state(&sh_boot.paths)
+            };
+            let paths_c = sh_boot.paths.clone();
+            let already_connected = tokio::task::spawn_blocking(move || check_live_control(&paths_c))
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+
+            if st_boot.auto_connect_on_launch && !already_connected {
+                let mode = st_boot.mode;
+                if mode == AppMode::Tun {
+                    let report = check_tun_conflicts_async(Arc::clone(&sh_boot)).await;
+                    if report.is_empty() {
+                        if let Err(e) = connect_vpn(Arc::clone(&sh_boot), Some(mode)).await {
+                            push_event_js(&px_boot, "notice", &json!({ "is_err": true, "text": e }));
+                        }
+                        push_snapshot_bg(Arc::clone(&sh_boot), px_boot.clone());
+                    } else {
+                        let payload = json!({ "mode": mode, "report": report });
+                        if WINDOW_VISIBLE_FLAG.load(Ordering::Relaxed) {
+                            push_event_js(&px_boot, "tun_conflicts", &payload);
+                        } else {
+                            *lock_or_recover(&sh_boot.pending_tun_conflicts) = Some(payload);
+                        }
+                    }
+                } else {
+                    if let Err(e) = connect_vpn(Arc::clone(&sh_boot), Some(mode)).await {
+                        push_event_js(&px_boot, "notice", &json!({ "is_err": true, "text": e }));
+                    }
+                    push_snapshot_bg(Arc::clone(&sh_boot), px_boot.clone());
+                }
+            }
+
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if let Ok(Some(info)) = check_desktop_update_async(Arc::clone(&sh_boot)).await {
+                *lock_or_recover(&sh_boot.pending_update) = Some(info.clone());
+                if WINDOW_VISIBLE_FLAG.load(Ordering::Relaxed) {
+                    if let Ok(v) = serde_json::to_value(&info) {
+                        push_event_js(&px_boot, "update_available", &v);
+                    }
+                }
+            }
+        });
+    }
 
     // Background monitor loop (traffic ticks + auto-refresh subscriptions)
     {
@@ -1236,11 +1322,13 @@ fn main() {
                         if mode == AppMode::Tun {
                             let report = check_tun_conflicts_async(Arc::clone(&sh)).await;
                             if !report.is_empty() {
-                                push_event_js(
-                                    &px,
-                                    "tun_conflicts",
-                                    &json!({ "mode": mode, "report": report }),
-                                );
+                                let payload = json!({ "mode": mode, "report": report });
+                                if WINDOW_VISIBLE_FLAG.load(Ordering::Relaxed) {
+                                    push_event_js(&px, "tun_conflicts", &payload);
+                                } else {
+                                    *lock_or_recover(&sh.pending_tun_conflicts) = Some(payload);
+                                    let _ = px.send_event(UserEvent::Tray(TrayCommand::ShowWindow));
+                                }
                                 return;
                             }
                         }

@@ -19,34 +19,82 @@ object NativeSingbox {
     }
 
     @JvmStatic
-    external fun nativeInit(workingDir: String, tempDir: String): String
+    private external fun nativeInitBytes(workingDirUtf8: ByteArray, tempDirUtf8: ByteArray): ByteArray?
 
     @JvmStatic
-    external fun nativeUpdateDefaultInterface(
+    private external fun nativeUpdateDefaultInterfaceBytes(
+        ifNameUtf8: ByteArray,
+        ifIndex: Int,
+        cidrsCsvUtf8: ByteArray,
+        dnsCsvUtf8: ByteArray,
+        isMetered: Boolean,
+        netHandle: Long,
+    )
+
+    @JvmStatic
+    private external fun nativeStartBytes(
+        configJsonUtf8: ByteArray,
+        tunFd: Int,
+        logPathUtf8: ByteArray,
+    ): ByteArray?
+
+    @JvmStatic
+    private external fun nativeStopBytes(): ByteArray?
+
+    @JvmStatic
+    external fun nativeIsRunning(): Boolean
+
+    @JvmStatic
+    private external fun nativeVersionBytes(): ByteArray?
+
+    fun nativeInit(workingDir: String, tempDir: String): String {
+        val out = nativeInitBytes(
+            workingDir.toByteArray(Charsets.UTF_8),
+            tempDir.toByteArray(Charsets.UTF_8),
+        )
+        return out?.toString(Charsets.UTF_8) ?: "ERR:JNI allocation failed"
+    }
+
+    fun nativeUpdateDefaultInterface(
         ifName: String,
         ifIndex: Int,
         cidrsCsv: String,
         dnsCsv: String,
         isMetered: Boolean,
         netHandle: Long,
-    )
+    ) {
+        nativeUpdateDefaultInterfaceBytes(
+            ifName.toByteArray(Charsets.UTF_8),
+            ifIndex,
+            cidrsCsv.toByteArray(Charsets.UTF_8),
+            dnsCsv.toByteArray(Charsets.UTF_8),
+            isMetered,
+            netHandle,
+        )
+    }
 
-    @JvmStatic
-    external fun nativeStart(configJson: String, tunFd: Int, logPath: String): String
+    fun nativeStart(configJson: String, tunFd: Int, logPath: String): String {
+        val out = nativeStartBytes(
+            configJson.toByteArray(Charsets.UTF_8),
+            tunFd,
+            logPath.toByteArray(Charsets.UTF_8),
+        )
+        return out?.toString(Charsets.UTF_8) ?: "JNI allocation failed"
+    }
 
-    @JvmStatic
-    external fun nativeStop(): String
+    fun nativeStop(): String {
+        return nativeStopBytes()?.toString(Charsets.UTF_8).orEmpty()
+    }
 
-    @JvmStatic
-    external fun nativeIsRunning(): Boolean
-
-    @JvmStatic
-    external fun nativeVersion(): String
+    fun nativeVersion(): String {
+        return nativeVersionBytes()?.toString(Charsets.UTF_8).orEmpty()
+    }
 
     @JvmStatic
     fun onProtectSocket(fd: Int): Boolean {
         return try {
-            hostCallbacks?.protectSocket(fd) ?: true
+            // Fail-closed: if hostCallbacks is detached, refuse unprotected sockets.
+            hostCallbacks?.protectSocket(fd) ?: false
         } catch (_: Throwable) {
             false
         }

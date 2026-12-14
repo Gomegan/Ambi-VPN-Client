@@ -293,7 +293,7 @@ pub fn spawn_reset_network_ps1(paths: &Paths) -> Result<(), String> {
             script.display()
         ));
     }
-    let mut cmd = Command::new("powershell.exe");
+    let mut cmd = Command::new(rf_vpn_core::win_util::powershell_exe_path());
     cmd.args([
         "-NoProfile",
         "-WindowStyle",
@@ -302,7 +302,9 @@ pub fn spawn_reset_network_ps1(paths: &Paths) -> Result<(), String> {
         "Bypass",
         "-File",
     ])
-    .arg(&script);
+    .arg(&script)
+    .arg("-UserRuntimeDir")
+    .arg(&paths.runtime_dir);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -314,7 +316,7 @@ pub fn spawn_reset_network_ps1(paths: &Paths) -> Result<(), String> {
 }
 
 pub fn open_folder_in_explorer(dir: &Path) {
-    let mut cmd = Command::new("explorer.exe");
+    let mut cmd = Command::new(rf_vpn_core::win_util::windows_binary_path("explorer.exe"));
     cmd.arg(dir);
     #[cfg(windows)]
     {

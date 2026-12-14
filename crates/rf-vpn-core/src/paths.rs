@@ -8,6 +8,7 @@ pub struct Paths {
     pub root: PathBuf,
     pub runtime_dir: PathBuf,
     pub data_dir: PathBuf,
+    pub rules_dir: PathBuf,
     pub ui_dir: PathBuf,
     pub state_file: PathBuf,
     pub bin_singbox: PathBuf,
@@ -29,22 +30,24 @@ impl Paths {
     }
 
     pub fn from_data_root(data_root: &Path) -> Result<Self, String> {
-        let root =
-            std::path::absolute(data_root).unwrap_or_else(|_| data_root.to_path_buf());
+        let root = std::path::absolute(data_root)
+            .map_err(|e| format!("Некорректный каталог данных: {e}"))?;
         let runtime_dir = root.join("runtime");
         let data_dir = root.join("data");
         let rules_dir = root.join("rules");
         fs::create_dir_all(&runtime_dir)
-            .map_err(|e| format!("Не удалось создать runtime: {e}"))?;
+            .map_err(|e| format!("Не удалось создать папку служебных данных: {e}"))?;
         fs::create_dir_all(&data_dir)
-            .map_err(|e| format!("Не удалось создать data: {e}"))?;
+            .map_err(|e| format!("Не удалось создать папку настроек: {e}"))?;
         fs::create_dir_all(&rules_dir)
-            .map_err(|e| format!("Не удалось создать rules: {e}"))?;
+            .map_err(|e| format!("Не удалось создать папку правил: {e}"))?;
+
+        let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
 
         Ok(Self {
             ui_dir: root.join("ui"),
-            bin_singbox: root.join("bin").join("sing-box"),
-            bin_xray: root.join("bin").join("xray"),
+            bin_singbox: root.join("bin").join(format!("sing-box{exe_suffix}")),
+            bin_xray: root.join("bin").join(format!("xray{exe_suffix}")),
             singbox_cfg: runtime_dir.join("sing-box.json"),
             xray_cfg: runtime_dir.join("xray.json"),
             pending_meta: runtime_dir.join("pending-meta.json"),
@@ -58,6 +61,7 @@ impl Paths {
             bin_root: root.clone(),
             runtime_dir,
             data_dir,
+            rules_dir,
             root,
         })
     }

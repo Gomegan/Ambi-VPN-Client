@@ -1,9 +1,11 @@
 use crate::models::{
-    AppMode, AppRuleEntry, AppState, RoleOverride, RoutePolicy, SubscriptionEntry, TrafficScenario,
-    TunStack,
+    AppMatchKind, AppMode, AppRuleEntry, AppState, RoleOverride, RoutePolicy, SubscriptionEntry,
+    TrafficScenario, TunStack,
 };
 use crate::paths::Paths;
-use crate::store::{atomic_write_with_retry, normalize_domain, read_user_rule_domains, save_state};
+use crate::store::{
+    atomic_write_with_retry, normalize_domain, read_user_rule_domains_split, save_state,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -44,11 +46,19 @@ pub struct BackupDomainRules {
     #[serde(default)]
     pub direct: Vec<String>,
     #[serde(default)]
+    pub direct_exact: Vec<String>,
+    #[serde(default)]
     pub eu: Vec<String>,
+    #[serde(default)]
+    pub eu_exact: Vec<String>,
     #[serde(default)]
     pub us: Vec<String>,
     #[serde(default)]
+    pub us_exact: Vec<String>,
+    #[serde(default)]
     pub block: Vec<String>,
+    #[serde(default)]
+    pub block_exact: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,11 +100,19 @@ pub fn build_backup(
     state: &AppState,
     include_subscriptions: bool,
 ) -> Result<AmbiBackupV1, String> {
+    let (direct, direct_exact) = read_user_rule_domains_split(paths, "direct")?;
+    let (eu, eu_exact) = read_user_rule_domains_split(paths, "eu")?;
+    let (us, us_exact) = read_user_rule_domains_split(paths, "us")?;
+    let (block, block_exact) = read_user_rule_domains_split(paths, "block")?;
     let domain_rules = BackupDomainRules {
-        direct: read_user_rule_domains(paths, "direct")?,
-        eu: read_user_rule_domains(paths, "eu")?,
-        us: read_user_rule_domains(paths, "us")?,
-        block: read_user_rule_domains(paths, "block")?,
+        direct,
+        direct_exact,
+        eu,
+        eu_exact,
+        us,
+        us_exact,
+        block,
+        block_exact,
     };
     let exported_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -161,10 +179,49 @@ fn clean_domain_list(raw: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn validate_process_path_regex(pattern: &str) -> Result<(), String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err("Некорректная длина регулярного выражения пути процесса".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Регулярное выражение содержит управляющие символы".to_string());
+    }
+    let mut paren_depth: i32 = 0;
+    let mut in_class = false;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            '(' if !in_class => paren_depth += 1,
+            ')' if !in_class => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err("Несбалансированные скобки в регулярном выражении".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if escaped || in_class || paren_depth != 0 {
+        return Err("Некорректный синтаксис регулярного выражения в резервной копии".to_string());
+    }
+    Ok(())
+}
+
 pub fn parse_and_validate_backup(raw: &str) -> Result<AmbiBackupV1, String> {
+    if raw.len() > 8 * 1024 * 1024 {
+        return Err("Файл резервной копии превышает допустимый размер (8 МБ)".to_string());
+    }
     let trimmed = raw.trim_start_matches('\u{feff}');
     let mut backup: AmbiBackupV1 = serde_json::from_str(trimmed)
-        .map_err(|e| format!("Не удалось разобрать JSON резервной копии: {e}"))?;
+        .map_err(|_| "Не удалось разобрать JSON резервной копии".to_string())?;
 
     if backup.format != BACKUP_FORMAT || backup.version != BACKUP_VERSION {
         return Err("Неподдерживаемый формат резервной копии (ожидался ambi-backup-v1)".to_string());
@@ -182,12 +239,19 @@ pub fn parse_and_validate_backup(raw: &str) -> Result<AmbiBackupV1, String> {
         if entry.id.trim().is_empty() || entry.pattern.trim().is_empty() {
             return Err("Некорректное правило приложения в резервной копии".to_string());
         }
+        if entry.kind == AppMatchKind::ProcessPathRegex {
+            validate_process_path_regex(&entry.pattern)?;
+        }
     }
 
     backup.domain_rules.direct = clean_domain_list(&backup.domain_rules.direct)?;
+    backup.domain_rules.direct_exact = clean_domain_list(&backup.domain_rules.direct_exact)?;
     backup.domain_rules.eu = clean_domain_list(&backup.domain_rules.eu)?;
+    backup.domain_rules.eu_exact = clean_domain_list(&backup.domain_rules.eu_exact)?;
     backup.domain_rules.us = clean_domain_list(&backup.domain_rules.us)?;
+    backup.domain_rules.us_exact = clean_domain_list(&backup.domain_rules.us_exact)?;
     backup.domain_rules.block = clean_domain_list(&backup.domain_rules.block)?;
+    backup.domain_rules.block_exact = clean_domain_list(&backup.domain_rules.block_exact)?;
 
     if backup.includes_subscriptions {
         for sub in &mut backup.subscriptions {
@@ -211,12 +275,7 @@ pub fn parse_and_validate_backup(raw: &str) -> Result<AmbiBackupV1, String> {
                     .ok_or_else(|| "URL-подписка в резервной копии не содержит ссылки".to_string())?;
                 let parsed = url::Url::parse(raw_url)
                     .map_err(|_| "Некорректный URL подписки в резервной копии".to_string())?;
-                if parsed.scheme() != "http" && parsed.scheme() != "https" {
-                    return Err(
-                        "В резервной копии допускаются только http:// и https:// подписки"
-                            .to_string(),
-                    );
-                }
+                crate::http_safe::validate_outbound_http_url(&parsed, true, None)?;
                 sub.url = Some(raw_url.to_string());
             } else {
                 sub.url = None;
@@ -242,9 +301,13 @@ pub fn summarize_backup(backup: &AmbiBackupV1) -> BackupImportSummary {
     #[cfg(not(target_os = "android"))]
     let apps_count = backup.variant_a_apps.len() + backup.variant_b_excluded_apps.len();
     let domains_count = backup.domain_rules.direct.len()
+        + backup.domain_rules.direct_exact.len()
         + backup.domain_rules.eu.len()
+        + backup.domain_rules.eu_exact.len()
         + backup.domain_rules.us.len()
-        + backup.domain_rules.block.len();
+        + backup.domain_rules.us_exact.len()
+        + backup.domain_rules.block.len()
+        + backup.domain_rules.block_exact.len();
     let subscriptions_imported = if backup.includes_subscriptions {
         backup.subscriptions.len()
     } else {
@@ -258,55 +321,104 @@ pub fn summarize_backup(backup: &AmbiBackupV1) -> BackupImportSummary {
     }
 }
 
-fn write_domain_rule_file(paths: &Paths, file_name: &str, domains: &[String]) -> Result<(), String> {
-    let rules_dir = paths.root.join("rules");
-    fs::create_dir_all(&rules_dir)
-        .map_err(|e| format!("Не удалось создать папку rules: {e}"))?;
-    let target = rules_dir.join(file_name);
+fn serialize_domain_rule_file(suffixes: &[String], exact: &[String]) -> Result<Vec<u8>, String> {
+    let mut rule_obj = serde_json::Map::new();
+    if !exact.is_empty() {
+        rule_obj.insert("domain".to_string(), json!(exact));
+    }
+    rule_obj.insert("domain_suffix".to_string(), json!(suffixes));
     let payload = json!({
         "version": 3,
-        "rules": [{
-            "domain_suffix": domains
-        }]
+        "rules": [serde_json::Value::Object(rule_obj)]
     });
-    let text = serde_json::to_string_pretty(&payload).map_err(|e| format!("{e}"))?;
-    atomic_write_with_retry(&target, text.as_bytes())
+    serde_json::to_vec_pretty(&payload).map_err(|e| format!("{e}"))
 }
 
-/// Applies validated backup onto `state` and `rules/user-*.json`, keeping existing
-/// `device_hwid`, migration flags, and current subscriptions when the backup omits them.
+/// Applies validated backup transactionally onto `state` and `rules/user-*.json`, keeping existing
+/// `device_hwid`, `allow_insecure_tls`, migration flags, and current subscriptions when omitted.
 pub fn apply_backup(
     paths: &Paths,
     state: &mut AppState,
     backup: &AmbiBackupV1,
 ) -> Result<BackupImportSummary, String> {
-    write_domain_rule_file(paths, "user-direct.json", &backup.domain_rules.direct)?;
-    write_domain_rule_file(paths, "user-eu.json", &backup.domain_rules.eu)?;
-    write_domain_rule_file(paths, "user-us.json", &backup.domain_rules.us)?;
-    write_domain_rule_file(paths, "user-block.json", &backup.domain_rules.block)?;
+    let rules_dir = paths.root.join("rules");
+    fs::create_dir_all(&rules_dir)
+        .map_err(|e| format!("Не удалось создать папку rules: {e}"))?;
 
-    state.mode = backup.settings.mode;
-    state.stack = backup.settings.stack;
-    state.route_policy = backup.settings.route_policy;
-    state.direct_dns = backup.settings.direct_dns.clone();
-    state.minimize_to_tray = backup.settings.minimize_to_tray;
-    state.auto_connect_on_launch = backup.settings.auto_connect_on_launch;
-    state.auto_update_subscriptions = backup.settings.auto_update_subscriptions;
-    state.sub_update_interval_hours = backup.settings.sub_update_interval_hours.clamp(1, 168);
-    state.active_scenario = backup.settings.active_scenario;
-    state.role_overrides = backup.role_overrides.clone();
-    state.variant_a_apps = backup.variant_a_apps.clone();
-    state.variant_b_excluded_apps = backup.variant_b_excluded_apps.clone();
+    let rule_files: [(&str, Vec<u8>); 4] = [
+        (
+            "user-direct.json",
+            serialize_domain_rule_file(&backup.domain_rules.direct, &backup.domain_rules.direct_exact)?,
+        ),
+        (
+            "user-eu.json",
+            serialize_domain_rule_file(&backup.domain_rules.eu, &backup.domain_rules.eu_exact)?,
+        ),
+        (
+            "user-us.json",
+            serialize_domain_rule_file(&backup.domain_rules.us, &backup.domain_rules.us_exact)?,
+        ),
+        (
+            "user-block.json",
+            serialize_domain_rule_file(&backup.domain_rules.block, &backup.domain_rules.block_exact)?,
+        ),
+    ];
+
+    // Snapshot previous rule files so we can roll back cleanly if any write or save_state fails.
+    let prev_snapshots: Vec<(std::path::PathBuf, Option<Vec<u8>>)> = rule_files
+        .iter()
+        .map(|(name, _)| {
+            let p = rules_dir.join(name);
+            let prev = fs::read(&p).ok();
+            (p, prev)
+        })
+        .collect();
+
+    let rollback = |snaps: &[(std::path::PathBuf, Option<Vec<u8>>)]| {
+        for (p, prev) in snaps {
+            if let Some(bytes) = prev {
+                let _ = atomic_write_with_retry(p, bytes);
+            } else {
+                let _ = fs::remove_file(p);
+            }
+        }
+    };
+
+    for (name, bytes) in &rule_files {
+        let target = rules_dir.join(name);
+        if let Err(e) = atomic_write_with_retry(&target, bytes) {
+            rollback(&prev_snapshots);
+            return Err(e);
+        }
+    }
+
+    let mut next_state = state.clone();
+    next_state.mode = backup.settings.mode;
+    next_state.stack = backup.settings.stack;
+    next_state.route_policy = backup.settings.route_policy;
+    next_state.direct_dns = backup.settings.direct_dns.clone();
+    next_state.minimize_to_tray = backup.settings.minimize_to_tray;
+    next_state.auto_connect_on_launch = backup.settings.auto_connect_on_launch;
+    next_state.auto_update_subscriptions = backup.settings.auto_update_subscriptions;
+    next_state.sub_update_interval_hours = backup.settings.sub_update_interval_hours.clamp(1, 168);
+    next_state.active_scenario = backup.settings.active_scenario;
+    next_state.role_overrides = backup.role_overrides.clone();
+    next_state.variant_a_apps = backup.variant_a_apps.clone();
+    next_state.variant_b_excluded_apps = backup.variant_b_excluded_apps.clone();
     if backup.has_android_packages {
-        state.android_selected_packages = backup.android_selected_packages.clone();
-        state.android_excluded_packages = backup.android_excluded_packages.clone();
+        next_state.android_selected_packages = backup.android_selected_packages.clone();
+        next_state.android_excluded_packages = backup.android_excluded_packages.clone();
     }
 
     if backup.includes_subscriptions && !backup.subscriptions.is_empty() {
-        state.subscriptions = backup.subscriptions.clone();
+        next_state.subscriptions = backup.subscriptions.clone();
     }
 
-    save_state(paths, state)?;
+    if let Err(e) = save_state(paths, &next_state) {
+        rollback(&prev_snapshots);
+        return Err(e);
+    }
+    *state = next_state;
     Ok(summarize_backup(backup))
 }
 
@@ -315,7 +427,7 @@ mod tests {
     use super::*;
     use crate::models::SubscriptionPriority;
     use crate::singbox_gen::random_hex;
-    use crate::store::{add_user_rule_domain, load_state};
+    use crate::store::{add_user_rule_domain, load_state, read_user_rule_domains};
 
     fn sample_sub(id: &str, url: &str) -> SubscriptionEntry {
         SubscriptionEntry {

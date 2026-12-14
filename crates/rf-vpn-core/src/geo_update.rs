@@ -108,29 +108,27 @@ pub fn write_validated_srs_atomic(target: &Path, bytes: &[u8]) -> Result<(), Str
         return Err(format!("Проверка временного файла {} не пройдена", tmp.display()));
     }
 
-    let mut last_err = None;
+    let mut last_err: Option<String> = None;
     for attempt in 0..5 {
-        match fs::rename(&tmp, target) {
+        #[cfg(windows)]
+        let replace_res = crate::win_util::atomic_replace_file(&tmp, target);
+        #[cfg(not(windows))]
+        let replace_res = fs::rename(&tmp, target).map_err(|e| format!("{e}"));
+
+        match replace_res {
             Ok(()) => return Ok(()),
             Err(e) => {
-                if attempt < 4 {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                if fs::write(target, bytes).is_ok() {
-                    let _ = fs::remove_file(&tmp);
-                    return Ok(());
-                }
                 last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
             }
         }
     }
 
     let _ = fs::remove_file(&tmp);
-    Err(format!(
-        "Не удалось атомарно обновить {}: {:?}",
-        target.display(),
-        last_err
-    ))
+    let _ = last_err;
+    Err("Не удалось безопасно обновить базу правил РФ (файл занят)".to_string())
 }
 
 /// Returns latest modification timestamp (Unix seconds) among RF `.srs` files in `rules/`.
@@ -158,15 +156,22 @@ pub fn read_geo_rules_updated_at(paths: &Paths) -> Option<u64> {
     best
 }
 
+const ALLOWED_GEO_HOSTS: &[&str] = &["raw.githubusercontent.com", "cdn.jsdelivr.net"];
+
 async fn download_srs_once(url: &str, socks_port: Option<u16>) -> Result<Vec<u8>, String> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(6))
+        .redirect(crate::http_safe::safe_redirect_policy(
+            5,
+            false,
+            Some(ALLOWED_GEO_HOSTS),
+        ))
         .user_agent("Ambi/1.0");
 
     if let Some(port) = socks_port {
         let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))
-            .map_err(|e| format!("Ошибка прокси: {e}"))?;
+            .map_err(|_| "Ошибка настройки локального прокси".to_string())?;
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();
@@ -174,21 +179,17 @@ async fn download_srs_once(url: &str, socks_port: Option<u16>) -> Result<Vec<u8>
 
     let client = builder
         .build()
-        .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))?;
+        .map_err(|_| "Не удалось создать HTTP-клиент".to_string())?;
 
     let resp = client
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("ошибка сети: {e}"))?;
+        .map_err(|e| crate::http_safe::sanitize_reqwest_error(&e))?;
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
+        return Err(format!("Сервер вернул HTTP {}", resp.status().as_u16()));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("ошибка чтения тела ответа: {e}"))?
-        .to_vec();
+    let bytes = crate::http_safe::read_response_bytes_bounded(resp, SRS_MAX_BYTES).await?;
     validate_srs_bytes(&bytes)?;
     Ok(bytes)
 }

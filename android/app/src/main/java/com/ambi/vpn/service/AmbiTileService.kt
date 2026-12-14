@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 class AmbiTileService : TileService() {
     private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -62,11 +63,11 @@ class AmbiTileService : TileService() {
     }
 
     private fun openMainActivity(autoConnect: Boolean) {
+        if (autoConnect) {
+            pendingTileAutoConnect.set(true)
+        }
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            if (autoConnect) {
-                putExtra(EXTRA_AUTO_CONNECT, true)
-            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val pi = PendingIntent.getActivity(
@@ -118,7 +119,9 @@ class AmbiTileService : TileService() {
     }
 
     companion object {
-        const val EXTRA_AUTO_CONNECT = "extra_auto_connect"
+        private val pendingTileAutoConnect = AtomicBoolean(false)
+
+        fun consumePendingTileAutoConnect(): Boolean = pendingTileAutoConnect.getAndSet(false)
 
         fun requestTileSync(context: Context) {
             runCatching {

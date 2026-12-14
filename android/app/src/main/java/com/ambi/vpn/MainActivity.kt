@@ -85,6 +85,7 @@ import com.ambi.vpn.service.AmbiTileService
 import com.ambi.vpn.ui.modals.ConfirmActionDialog
 import com.ambi.vpn.ui.modals.ExportBackupDialog
 import com.ambi.vpn.ui.modals.InstalledAppsPickerDialog
+import com.ambi.vpn.ui.modals.LicensesDialog
 import com.ambi.vpn.ui.modals.NodeRoleDialog
 import com.ambi.vpn.ui.modals.PickerTarget
 import com.ambi.vpn.ui.modals.ServerPickerDialog
@@ -115,13 +116,25 @@ private enum class MainTab(val title: String, @DrawableRes val iconRes: Int) {
 
 private sealed interface ActiveModal {
     data class ServerPicker(val target: PickerTarget) : ActiveModal
-    data class SubscriptionForm(val editSub: SubscriptionPublicView?) : ActiveModal
+    data class SubscriptionForm(
+        val editSub: SubscriptionPublicView?,
+        val prefillSourceType: String = "url",
+        val prefillUrlOrRaw: String = "",
+        val prefillUaProfile: String? = null,
+    ) : ActiveModal
     data class NodeRole(val node: NodePublicView) : ActiveModal
     data object AppsPicker : ActiveModal
     data object ExportBackup : ActiveModal
     data class DeleteSubscription(val sub: SubscriptionPublicView) : ActiveModal
     data object ResetDomains : ActiveModal
     data object ResetSettings : ActiveModal
+    data object ConfirmAllowInsecureTls : ActiveModal
+    data class ConfirmDeeplinkImport(val rawUri: String) : ActiveModal
+    data class ConfirmInsecureHttpSub(
+        val warningText: String,
+        val onConfirmAllowHttp: () -> Unit,
+    ) : ActiveModal
+    data object Licenses : ActiveModal
 }
 
 class MainActivity : ComponentActivity() {
@@ -144,6 +157,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (AmbiTileService.consumePendingTileAutoConnect()) {
+            pendingAutoConnect.value = true
+        }
+        // Resume pending verified APK installation after returning from Unknown App Sources settings
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
+            AppUpdater.consumePendingApk(this)?.let { apk ->
+                runCatching { AppUpdater.launchApkInstaller(this, apk) }
+            }
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -151,13 +177,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent == null) return
-        if (intent.getBooleanExtra(AmbiTileService.EXTRA_AUTO_CONNECT, false)) {
+        if (AmbiTileService.consumePendingTileAutoConnect()) {
             pendingAutoConnect.value = true
         }
+        if (intent == null) return
         if (intent.action == Intent.ACTION_VIEW) {
             intent.dataString?.trim()?.takeIf { it.isNotEmpty() }?.let {
                 pendingDeeplink.value = it
+                intent.data = null
             }
         }
     }
@@ -191,12 +218,10 @@ private fun AmbiAppShell(
 
     var geoUpdating by remember { mutableStateOf(false) }
     var diagnostics by remember { mutableStateOf<DiagnosticsReport?>(null) }
-    var pendingBackupJson by remember { mutableStateOf<String?>(null) }
     var coldAutoConnectChecked by remember { mutableStateOf(false) }
     var availableUpdate by remember { mutableStateOf<AndroidUpdateInfo?>(null) }
     var updateChecking by remember { mutableStateOf(false) }
     var updateInstalling by remember { mutableStateOf(false) }
-    var updateBannerDismissed by remember { mutableStateOf(false) }
     var toastMessage by remember { mutableStateOf<String?>(null) }
     var toastIsError by remember { mutableStateOf(false) }
     var toastTimerJob by remember { mutableStateOf<Job?>(null) }
@@ -229,7 +254,6 @@ private fun AmbiAppShell(
                     updateChecking = false
                     availableUpdate = info
                     if (info != null) {
-                        updateBannerDismissed = false
                         if (manual) showToast("Доступно обновление Ambi v${info.latestVersion}")
                     } else if (manual) {
                         showToast("Установлена последняя версия Ambi v${BuildConfig.VERSION_NAME}")
@@ -288,32 +312,28 @@ private fun AmbiAppShell(
             low.startsWith("flclash://") ||
             low.startsWith("clash://")
 
+        subError = null
         if (rawClip.isNotEmpty() && looksLikeLink) {
             val isUrl = low.startsWith("http://") ||
                 low.startsWith("https://") ||
                 low.startsWith("incy://") ||
                 low.startsWith("ambi://") ||
-                low.startsWith("happ://")
+                low.startsWith("happ://") ||
+                low.startsWith("sing-box://") ||
+                low.startsWith("hiddify://") ||
+                low.startsWith("v2rayng://") ||
+                low.startsWith("v2raytun://") ||
+                low.startsWith("flclash://") ||
+                low.startsWith("clash://")
             val ua = if (low.startsWith("incy://")) "incy" else "happ"
-            showToast("Добавление подписки из буфера…")
-            scope.launch {
-                runCatching {
-                    repository.addSubscription(
-                        name = "",
-                        sourceType = if (isUrl) "url" else "raw",
-                        urlOrRaw = rawClip,
-                        uaProfile = ua,
-                        customUa = "",
-                        forceReserve = null,
-                    )
-                }.onSuccess {
-                    showToast("Подписка добавлена из буфера")
-                }.onFailure { err ->
-                    showToast(err.message ?: "Не удалось добавить подписку из буфера")
-                }
-            }
+            // Never send outbound network requests silently from clipboard; prefill modal for explicit user review.
+            activeModal = ActiveModal.SubscriptionForm(
+                editSub = null,
+                prefillSourceType = if (isUrl) "url" else "raw",
+                prefillUrlOrRaw = rawClip,
+                prefillUaProfile = ua,
+            )
         } else {
-            subError = null
             activeModal = ActiveModal.SubscriptionForm(editSub = null)
         }
     }
@@ -365,8 +385,8 @@ private fun AmbiAppShell(
     val exportDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
-        val json = pendingBackupJson
-        pendingBackupJson = null
+        val json = repository.pendingBackupExportJson
+        repository.pendingBackupExportJson = null
         if (uri == null || json == null) return@rememberLauncherForActivityResult
         scope.launch {
             runCatching {
@@ -390,9 +410,22 @@ private fun AmbiAppShell(
         scope.launch {
             runCatching {
                 val raw = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)
-                        ?.use { it.readText() }
-                        ?: error("Не удалось прочитать выбранный файл")
+                    val maxBytes = 2 * 1024 * 1024
+                    context.contentResolver.openInputStream(uri)?.use { inp ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        while (true) {
+                            val n = inp.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > maxBytes) {
+                                error("Файл резервной копии слишком большой (максимум 2 МБ)")
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        out.toString(Charsets.UTF_8.name())
+                    } ?: error("Не удалось прочитать выбранный файл")
                 }
                 repository.importBackup(raw)
             }.onSuccess { res ->
@@ -439,14 +472,8 @@ private fun AmbiAppShell(
     LaunchedEffect(incomingDeeplink) {
         val uri = incomingDeeplink ?: return@LaunchedEffect
         onDeeplinkConsumed()
-        runCatching { repository.importDeeplink(uri) }
-            .onSuccess {
-                activeTab = MainTab.SERVERS
-                showToast("Подписка импортирована")
-            }
-            .onFailure { err ->
-                showToast(err.message ?: "Не удалось импортировать ссылку")
-            }
+        // Security: always require explicit user confirmation before importing an external BROWSABLE deep link.
+        activeModal = ActiveModal.ConfirmDeeplinkImport(uri)
     }
 
     LaunchedEffect(tileAutoConnect) {
@@ -553,7 +580,7 @@ private fun AmbiAppShell(
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 val upd = availableUpdate
-                if (upd != null && !updateBannerDismissed) {
+                if (upd != null) {
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -628,6 +655,9 @@ private fun AmbiAppShell(
                     onOpenAppsTab = { activeTab = MainTab.APPS },
                     onOpenAddSubscription = {
                         openAddSubscriptionFromClipboard()
+                    },
+                    onRequestAllowInsecureTls = {
+                        activeModal = ActiveModal.ConfirmAllowInsecureTls
                     },
                 )
 
@@ -778,6 +808,20 @@ private fun AmbiAppShell(
                             }
                         }
                     },
+                    onRequestAllowInsecureTls = { wantEnable ->
+                        if (wantEnable) {
+                            activeModal = ActiveModal.ConfirmAllowInsecureTls
+                        } else {
+                            val dns = snapshot?.directDns ?: "77.88.8.8"
+                            scope.launch {
+                                runCatching {
+                                    repository.updateSettings(directDns = dns, allowInsecureTls = false)
+                                }.onSuccess {
+                                    showToast("Проверка TLS-сертификатов включена")
+                                }.onFailure { showToast(it.message ?: "Ошибка сохранения") }
+                            }
+                        }
+                    },
                     onUpdateGeoRules = {
                         if (!geoUpdating) {
                             geoUpdating = true
@@ -801,6 +845,7 @@ private fun AmbiAppShell(
                             diagnostics = runCatching { repository.readDiagnostics(140) }.getOrNull()
                         }
                     },
+                    onOpenLicenses = { activeModal = ActiveModal.Licenses },
                     onCheckForUpdate = { checkForUpdates(manual = true) },
                     onInstallUpdate = { installAvailableUpdate() },
                     onToastMessage = { msg -> showToast(msg) },
@@ -881,6 +926,9 @@ private fun AmbiAppShell(
         is ActiveModal.SubscriptionForm -> {
             SubscriptionFormDialog(
                 editSub = modal.editSub,
+                prefillSourceType = modal.prefillSourceType,
+                prefillUrlOrRaw = modal.prefillUrlOrRaw,
+                prefillUaProfile = modal.prefillUaProfile,
                 isSaving = subSaving,
                 errorMessage = subError,
                 onSaveNew = { name, sourceType, urlOrRaw, uaProfile, customUa, forceReserve ->
@@ -895,6 +943,7 @@ private fun AmbiAppShell(
                                 uaProfile = uaProfile,
                                 customUa = customUa,
                                 forceReserve = forceReserve,
+                                allowHttp = false,
                             )
                         }.onSuccess {
                             subSaving = false
@@ -902,7 +951,34 @@ private fun AmbiAppShell(
                             showToast("Подписка добавлена")
                         }.onFailure { err ->
                             subSaving = false
-                            subError = err.message ?: "Ошибка добавления подписки"
+                            val msg = err.message.orEmpty()
+                            if (msg.startsWith("HTTP_CONFIRM_REQUIRED:")) {
+                                val warn = msg.removePrefix("HTTP_CONFIRM_REQUIRED:").trim()
+                                activeModal = ActiveModal.ConfirmInsecureHttpSub(
+                                    warningText = warn,
+                                    onConfirmAllowHttp = {
+                                        scope.launch {
+                                            runCatching {
+                                                repository.addSubscription(
+                                                    name = name,
+                                                    sourceType = sourceType,
+                                                    urlOrRaw = urlOrRaw,
+                                                    uaProfile = uaProfile,
+                                                    customUa = customUa,
+                                                    forceReserve = forceReserve,
+                                                    allowHttp = true,
+                                                )
+                                            }.onSuccess {
+                                                showToast("Подписка добавлена")
+                                            }.onFailure { err2 ->
+                                                showToast(err2.message ?: "Ошибка добавления подписки")
+                                            }
+                                        }
+                                    },
+                                )
+                            } else {
+                                subError = msg.ifBlank { "Ошибка добавления подписки" }
+                            }
                         }
                     }
                 },
@@ -978,7 +1054,7 @@ private fun AmbiAppShell(
                     scope.launch {
                         runCatching { repository.exportBackup(includeSubs) }
                             .onSuccess { res ->
-                                pendingBackupJson = res.backupJson
+                                repository.pendingBackupExportJson = res.backupJson
                                 val stamp = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
                                 exportDocumentLauncher.launch("ambi-backup-$stamp.json")
                             }
@@ -1041,6 +1117,91 @@ private fun AmbiAppShell(
                 },
                 onDismiss = { activeModal = null },
             )
+        }
+
+        is ActiveModal.ConfirmAllowInsecureTls -> {
+            ConfirmActionDialog(
+                title = "Отключить проверку TLS-сертификата?",
+                message = "Некоторые серверы в подписке требуют allowInsecure=1. Включение этой опции позволяет подключаться к серверам с самоподписанным или несовпадающим сертификатом, что снижает защиту от подмены трафика (MITM). Применяется после переподключения.",
+                confirmLabel = "Разрешить allowInsecure",
+                isDanger = true,
+                onConfirm = {
+                    activeModal = null
+                    val dns = snapshot?.directDns ?: "77.88.8.8"
+                    scope.launch {
+                        runCatching {
+                            repository.updateSettings(directDns = dns, allowInsecureTls = true)
+                        }.onSuccess {
+                            showToast("Небезопасный TLS разрешён (переподключите VPN)")
+                        }.onFailure { showToast(it.message ?: "Ошибка сохранения") }
+                    }
+                },
+                onDismiss = { activeModal = null },
+            )
+        }
+
+        is ActiveModal.ConfirmDeeplinkImport -> {
+            val preview = modal.rawUri.take(120) + if (modal.rawUri.length > 120) "…" else ""
+            ConfirmActionDialog(
+                title = "Импортировать подписку по ссылке?",
+                message = "Внешнее приложение передало ссылку для добавления в Ambi:\n$preview",
+                confirmLabel = "Импортировать",
+                isDanger = false,
+                onConfirm = {
+                    val uri = modal.rawUri
+                    activeModal = null
+                    scope.launch {
+                        runCatching { repository.importDeeplink(uri, allowHttp = false) }
+                            .onSuccess {
+                                activeTab = MainTab.SERVERS
+                                showToast("Подписка импортирована")
+                            }
+                            .onFailure { err ->
+                                val msg = err.message.orEmpty()
+                                if (msg.startsWith("HTTP_CONFIRM_REQUIRED:")) {
+                                    val warn = msg.removePrefix("HTTP_CONFIRM_REQUIRED:").trim()
+                                    activeModal = ActiveModal.ConfirmInsecureHttpSub(
+                                        warningText = warn,
+                                        onConfirmAllowHttp = {
+                                            scope.launch {
+                                                runCatching { repository.importDeeplink(uri, allowHttp = true) }
+                                                    .onSuccess {
+                                                        activeTab = MainTab.SERVERS
+                                                        showToast("Подписка импортирована")
+                                                    }
+                                                    .onFailure { err2 ->
+                                                        showToast(err2.message ?: "Не удалось импортировать ссылку")
+                                                    }
+                                            }
+                                        },
+                                    )
+                                } else {
+                                    showToast(msg.ifBlank { "Не удалось импортировать ссылку" })
+                                }
+                            }
+                    }
+                },
+                onDismiss = { activeModal = null },
+            )
+        }
+
+        is ActiveModal.ConfirmInsecureHttpSub -> {
+            ConfirmActionDialog(
+                title = "Незашифрованное HTTP-соединение",
+                message = modal.warningText,
+                confirmLabel = "Всё равно добавить",
+                isDanger = true,
+                onConfirm = {
+                    val cb = modal.onConfirmAllowHttp
+                    activeModal = null
+                    cb()
+                },
+                onDismiss = { activeModal = null },
+            )
+        }
+
+        is ActiveModal.Licenses -> {
+            LicensesDialog(onDismiss = { activeModal = null })
         }
 
         null -> Unit

@@ -18,9 +18,94 @@ pub struct ParsedSubscriptionReport {
     pub unsupported_reasons: Vec<String>,
 }
 
+pub const MAX_SUBSCRIPTION_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_PARSED_NODES: usize = 1000;
+
 pub fn is_placeholder_endpoint(server: &str, port: u16) -> bool {
     let cleaned = server.trim().trim_matches(|c| c == '[' || c == ']');
-    cleaned.is_empty() || cleaned == "0.0.0.0" || cleaned == "::" || port <= 1
+    cleaned.is_empty()
+        || cleaned == "0.0.0.0"
+        || cleaned == "::"
+        || port <= 1
+        || crate::http_safe::is_forbidden_local_host(cleaned)
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn sanitize_header_str(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn clean_host_str(s: &str) -> String {
+    sanitize_header_str(s)
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_string()
+}
+
+fn normalize_utls_fp(raw: &str) -> String {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "chrome" | "firefox" | "safari" | "ios" | "android" | "edge" | "360" | "qq" | "random"
+        | "randomized" => norm,
+        _ => "chrome".to_string(),
+    }
+}
+
+fn is_supported_ss_cipher(method: &str) -> bool {
+    matches!(
+        method.trim().to_ascii_lowercase().as_str(),
+        "2022-blake3-aes-128-gcm"
+            | "2022-blake3-aes-256-gcm"
+            | "2022-blake3-chacha20-poly1305"
+            | "aes-128-gcm"
+            | "aes-192-gcm"
+            | "aes-256-gcm"
+            | "chacha20-ietf-poly1305"
+            | "xchacha20-ietf-poly1305"
+    )
+}
+
+fn node_backend_is_insecure_tls(backend: &NodeBackend) -> bool {
+    match backend {
+        NodeBackend::SingBox(sb) => sb
+            .get("tls")
+            .and_then(|t| t.get("insecure"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        NodeBackend::XrayJson { outbound } => {
+            let main_insecure = outbound
+                .get("streamSettings")
+                .and_then(|s| s.get("tlsSettings"))
+                .and_then(|t| t.get("allowInsecure"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if main_insecure {
+                return true;
+            }
+            for key in ["xhttpSettings", "splithttpSettings"] {
+                let dl_insecure = outbound
+                    .get("streamSettings")
+                    .and_then(|s| s.get(key))
+                    .and_then(|x| x.get("downloadSettings"))
+                    .and_then(|d| d.get("tlsSettings"))
+                    .and_then(|t| t.get("allowInsecure"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if dl_insecure {
+                    return true;
+                }
+            }
+            false
+        }
+    }
 }
 
 fn is_emoji_or_pictograph(c: char) -> bool {
@@ -71,21 +156,24 @@ pub fn parse_subscription_text(raw: &str) -> Result<Vec<Node>, String> {
 }
 
 pub fn parse_subscription_text_with_report(raw: &str) -> Result<ParsedSubscriptionReport, String> {
+    if raw.len() > MAX_SUBSCRIPTION_BYTES {
+        return Err("Размер подписки превышает допустимый лимит (4 МБ)".to_string());
+    }
     let trimmed = raw.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
         return Err("Входной файл/текст пуст".to_string());
     }
 
-    // Strip leading metadata comments (e.g. `#profile-title: ...`) before base64 auto-decode
-    // so both `#profile-title: ...\n<base64 URIs>` and `<base64 JSON>` decode cleanly.
+    // Strip leading metadata comments (e.g. `#profile-title: {VIP}`) before checking for base64
+    // so both `#profile-title: {VIP}\n<base64 URIs>` and `<base64 JSON>` decode cleanly.
     let mut working = trimmed.to_string();
-    if !working.contains("://") && !working.contains('{') {
-        let non_comments: String = working
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("");
+    let non_comments: String = working
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("");
+    if !non_comments.is_empty() && !non_comments.contains("://") && !non_comments.contains('{') {
         if let Some(decoded) = try_decode_base64_str(&non_comments) {
             working = decoded;
         }
@@ -100,6 +188,9 @@ pub fn parse_subscription_text_with_report(raw: &str) -> Result<ParsedSubscripti
     if w_trimmed.starts_with('[') {
         if let Ok(val) = serde_json::from_str::<Value>(w_trimmed) {
             for item in parse_json_config_value(val, nodes.len()) {
+                if nodes.len() >= MAX_PARSED_NODES {
+                    break;
+                }
                 match item {
                     ParsedItem::Node(node) => nodes.push(*node),
                     ParsedItem::Placeholder(label) => placeholders.push(label),
@@ -112,8 +203,14 @@ pub fn parse_subscription_text_with_report(raw: &str) -> Result<ParsedSubscripti
     } else if working.contains('{') {
         let (json_objs, rest) = split_json_objects_and_text(&working);
         for obj_str in json_objs {
+            if nodes.len() >= MAX_PARSED_NODES {
+                break;
+            }
             if let Ok(val) = serde_json::from_str::<Value>(&obj_str) {
                 for item in parse_json_config_value(val, nodes.len()) {
+                    if nodes.len() >= MAX_PARSED_NODES {
+                        break;
+                    }
                     match item {
                         ParsedItem::Node(node) => nodes.push(*node),
                         ParsedItem::Placeholder(label) => placeholders.push(label),
@@ -135,6 +232,9 @@ pub fn parse_subscription_text_with_report(raw: &str) -> Result<ParsedSubscripti
     }
 
     for line in remaining_lines.lines() {
+        if nodes.len() >= MAX_PARSED_NODES {
+            break;
+        }
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
@@ -185,7 +285,8 @@ pub fn parse_subscription_text_with_report(raw: &str) -> Result<ParsedSubscripti
 }
 
 pub fn assign_unique_readable_tags(nodes: &mut [Node]) {
-    let mut used: HashSet<String> = HashSet::new();
+    let mut used: HashSet<String> = HashSet::with_capacity(nodes.len());
+    let mut next_suffix: HashMap<String, usize> = HashMap::new();
     for (idx, node) in nodes.iter_mut().enumerate() {
         let prefix = role_prefix(&node.name, node.role);
         let slug = translit_slug(&node.name);
@@ -203,12 +304,18 @@ pub fn assign_unique_readable_tags(nodes: &mut [Node]) {
             candidate = format!("{prefix}-node-{idx}");
         }
 
-        let mut unique = candidate.clone();
-        let mut n = 2usize;
-        while used.contains(&unique) {
-            unique = format!("{candidate}-{n}");
-            n += 1;
-        }
+        let unique = if !used.contains(&candidate) {
+            candidate.clone()
+        } else {
+            let counter = next_suffix.entry(candidate.clone()).or_insert(2);
+            loop {
+                let try_tag = format!("{candidate}-{}", *counter);
+                *counter += 1;
+                if !used.contains(&try_tag) {
+                    break try_tag;
+                }
+            }
+        };
         used.insert(unique.clone());
         node.tag = unique;
     }
@@ -255,8 +362,21 @@ fn has_word_token(low_name: &str, token: &str) -> bool {
         })
 }
 
+fn has_uppercase_word_token(raw_name: &str, token_upper: &str) -> bool {
+    raw_name
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|part| {
+            part == token_upper
+                || (part.len() > token_upper.len()
+                    && part.starts_with(token_upper)
+                    && part[token_upper.len()..].chars().all(|c| c.is_ascii_digit()))
+        })
+}
+
 pub fn is_bypass_node_name(name: &str) -> bool {
     let low = name.to_lowercase();
+    // Avoid classifying carrier ISP names like "T-Mobile DE" as whitelist bypass nodes.
+    let low_no_isp = low.replace("t-mobile", "").replace("tmobile", "");
     [
         "whitelist",
         "белый",
@@ -268,10 +388,28 @@ pub fn is_bypass_node_name(name: &str) -> bool {
         "мобил",
     ]
     .iter()
-    .any(|kw| low.contains(kw))
+    .any(|kw| low_no_isp.contains(kw))
         || ["wl", "lte", "моб", "bypass"]
             .iter()
-            .any(|t| has_word_token(&low, t))
+            .any(|t| has_word_token(&low_no_isp, t))
+}
+
+fn has_non_ru_country_signal(name: &str) -> bool {
+    let low = name.to_lowercase();
+    for rule in COUNTRY_RULES {
+        if rule.code == "RU" {
+            continue;
+        }
+        if let Some(fl) = rule.flag {
+            if name.contains(fl) {
+                return true;
+            }
+        }
+        if rule.substrings.iter().any(|sub| low.contains(sub)) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn is_russian_node_name(name: &str) -> bool {
@@ -285,6 +423,17 @@ pub fn is_russian_node_name(name: &str) -> bool {
         || name.contains('→')
         || name.contains("🇪🇺")
         || has_word_token(&low, "eu")
+    {
+        return false;
+    }
+    // Foreign servers annotated as "Finland [for RU]" / "DE для РФ" exit outside Russia.
+    if (low.contains("for ru")
+        || low.contains("для рф")
+        || low.contains("для росси")
+        || low.contains("из рф")
+        || low.contains("из росси")
+        || has_non_ru_country_signal(name))
+        && !name.contains("🇷🇺")
     {
         return false;
     }
@@ -381,8 +530,15 @@ const COUNTRY_RULES: &[CountryRule] = &[
         code: "AT",
         name_ru: "Австрия",
         flag: Some("🇦🇹"),
-        substrings: &["австр", "austria", "vienna"],
+        substrings: &["австри", "austria", "vienna"],
         tokens: &["at", "aut"],
+    },
+    CountryRule {
+        code: "AU",
+        name_ru: "Австралия",
+        flag: Some("🇦🇺"),
+        substrings: &["австрал", "australia", "sydney", "melbourne"],
+        tokens: &["au", "aus"],
     },
     CountryRule {
         code: "CZ",
@@ -540,21 +696,47 @@ const COUNTRY_RULES: &[CountryRule] = &[
     },
 ];
 
+const EU_COUNTRY_CODES: &[&str] = &[
+    "EU", "DE", "SE", "FI", "NL", "PL", "FR", "GB", "CH", "AT", "CZ", "LT", "LV", "EE", "IT",
+    "ES", "NO", "PT", "RO", "BG", "HU", "RS", "MD", "AL",
+];
+
 fn match_country_segment(seg: &str) -> Option<(&'static str, &'static str)> {
     let low = seg.to_lowercase();
+    // Pass 1: unambiguous emoji flags win over everything.
     for rule in COUNTRY_RULES {
         if let Some(fl) = rule.flag {
             if seg.contains(fl) {
                 return Some((rule.code, rule.name_ru));
             }
         }
-        if rule.substrings.iter().any(|sub| low.contains(sub))
-            || rule.tokens.iter().any(|tok| has_word_token(&low, tok))
-        {
+    }
+    if seg.contains("🇪🇺") {
+        return Some(("EU", "Европа"));
+    }
+    // Pass 2: full country/city name substrings beat 2-letter tokens ("Tokyo No Logs" -> JP, "at Milan" -> IT).
+    for rule in COUNTRY_RULES {
+        if rule.substrings.iter().any(|sub| low.contains(sub)) {
             return Some((rule.code, rule.name_ru));
         }
     }
-    if seg.contains("🇪🇺") || low.contains("европ") || has_word_token(&low, "eu") {
+    if low.contains("европ") {
+        return Some(("EU", "Европа"));
+    }
+    // Pass 3: ISO word tokens (ambiguous English stopwords like "no"/"at"/"it" require uppercase in raw text).
+    for rule in COUNTRY_RULES {
+        for &tok in rule.tokens {
+            let matched = if matches!(tok, "no" | "at" | "it") {
+                has_uppercase_word_token(seg, &tok.to_ascii_uppercase())
+            } else {
+                has_word_token(&low, tok)
+            };
+            if matched {
+                return Some((rule.code, rule.name_ru));
+            }
+        }
+    }
+    if has_word_token(&low, "eu") {
         return Some(("EU", "Европа"));
     }
     None
@@ -597,7 +779,7 @@ pub fn extract_country(name: &str, role: NodeRole) -> (&'static str, &'static st
 fn extract_lte_label(raw_name: &str) -> Option<String> {
     let low = raw_name.to_lowercase();
     if let Some(pos) = low.find("lte") {
-        let rest = raw_name[pos + 3..]
+        let rest = low[pos + 3..]
             .trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
         let digits: String = rest
             .chars()
@@ -819,16 +1001,42 @@ fn split_json_objects_and_text(input: &str) -> (Vec<String>, String) {
     let mut escaped = false;
     let mut obj_start: Option<usize> = None;
 
-    for (idx, ch) in input.char_indices() {
+    let mut pos = 0usize;
+    let bytes = input.as_bytes();
+    while pos < input.len() {
+        if obj_start.is_none() {
+            // Find end of current line so comments (`#...`, `//...`) and proxy URIs (`vless://...#{VIP}`)
+            // never accidentally start JSON object extraction.
+            let line_end = input[pos..]
+                .find('\n')
+                .map(|rel| pos + rel + 1)
+                .unwrap_or(input.len());
+            let line = &input[pos..line_end];
+            let trimmed_line = line.trim_start();
+            let is_comment = trimmed_line.starts_with('#') || trimmed_line.starts_with("//");
+            let is_uri_before_brace = match (trimmed_line.find("://"), trimmed_line.find('{')) {
+                (Some(scheme_idx), Some(brace_idx)) => scheme_idx < brace_idx,
+                _ => false,
+            };
+            if is_comment || is_uri_before_brace || !line.contains('{') {
+                rest.push_str(line);
+                pos = line_end;
+                continue;
+            }
+        }
+
+        let ch = input[pos..].chars().next().unwrap();
+        let next_pos = pos + ch.len_utf8();
         if obj_start.is_none() {
             if ch == '{' {
-                obj_start = Some(idx);
+                obj_start = Some(pos);
                 depth = 1;
                 in_string = false;
                 escaped = false;
             } else {
                 rest.push(ch);
             }
+            pos = next_pos;
             continue;
         }
 
@@ -848,8 +1056,7 @@ fn split_json_objects_and_text(input: &str) -> (Vec<String>, String) {
                     depth -= 1;
                     if depth == 0 {
                         if let Some(start) = obj_start.take() {
-                            let end = idx + ch.len_utf8();
-                            objects.push(input[start..end].to_string());
+                            objects.push(input[start..next_pos].to_string());
                             rest.push('\n');
                         }
                     }
@@ -857,6 +1064,8 @@ fn split_json_objects_and_text(input: &str) -> (Vec<String>, String) {
                 _ => {}
             }
         }
+        let _ = bytes;
+        pos = next_pos;
     }
 
     if let Some(start) = obj_start {
@@ -865,9 +1074,23 @@ fn split_json_objects_and_text(input: &str) -> (Vec<String>, String) {
     (objects, rest)
 }
 
+fn has_negated_ai_marker(low: &str) -> bool {
+    [
+        "no gemini",
+        "no openai",
+        "no ai",
+        "no chatgpt",
+        "без ии",
+        "без gemini",
+        "без openai",
+    ]
+    .iter()
+    .any(|neg| low.contains(neg))
+}
+
 fn classify_role(name: &str, protocol: &str) -> NodeRole {
     // Bypass / Whitelist markers MUST win BEFORE country/Direct matching so e.g. "WL Poland"
-    // or "EU Мост RU -> EU" routes into auto-bypass cleanly.
+    // or "LTE-1.0" routes into auto-bypass cleanly.
     if is_bypass_node_name(name) {
         return NodeRole::Bypass;
     }
@@ -879,70 +1102,23 @@ fn classify_role(name: &str, protocol: &str) -> NodeRole {
     }
 
     let low = name.to_lowercase();
-    if name.contains("🇺🇸")
+    let is_us_geo = name.contains("🇺🇸")
         || low.contains("сша")
-        || low.contains("gemini")
-        || low.contains("openai")
         || low.contains("америк")
-        || ["us", "usa", "ai", "ии"].iter().any(|t| has_word_token(&low, t))
-    {
+        || low.contains("united states")
+        || ["us", "usa"].iter().any(|t| has_word_token(&low, t));
+    let is_ai_tagged = !has_negated_ai_marker(&low)
+        && (low.contains("gemini")
+            || low.contains("openai")
+            || ["ai", "ии"].iter().any(|t| has_word_token(&low, t)));
+    if is_us_geo || is_ai_tagged {
         return NodeRole::AiUs;
     }
     if low.contains("voice") || low.contains("голос") || protocol == "hysteria2" {
         return NodeRole::Voice;
     }
-    if low.contains("sweden")
-        || low.contains("швец")
-        || low.contains("germany")
-        || low.contains("герман")
-        || low.contains("finland")
-        || low.contains("финлянд")
-        || low.contains("netherland")
-        || low.contains("нидерланд")
-        || low.contains("голлан")
-        || low.contains("poland")
-        || low.contains("польш")
-        || low.contains("warsaw")
-        || low.contains("варшав")
-        || low.contains("lithuania")
-        || low.contains("литв")
-        || low.contains("latvia")
-        || low.contains("латв")
-        || low.contains("estonia")
-        || low.contains("эстон")
-        || low.contains("france")
-        || low.contains("франц")
-        || low.contains("европ")
-        || low.contains("britain")
-        || low.contains("austria")
-        || low.contains("австр")
-        || low.contains("swiss")
-        || low.contains("швейцар")
-        || low.contains("czech")
-        || low.contains("чехи")
-        || low.contains("frankfurt")
-        || low.contains("amsterdam")
-        || low.contains("stockholm")
-        || low.contains("helsinki")
-        || low.contains("vilnius")
-        || name.contains("🇸🇪")
-        || name.contains("🇩🇪")
-        || name.contains("🇫🇮")
-        || name.contains("🇳🇱")
-        || name.contains("🇵🇱")
-        || name.contains("🇱🇹")
-        || name.contains("🇱🇻")
-        || name.contains("🇪🇪")
-        || name.contains("🇫🇷")
-        || name.contains("🇬🇧")
-        || name.contains("🇨🇭")
-        || name.contains("🇦🇹")
-        || name.contains("🇨🇿")
-        || name.contains("🇪🇺")
-        || ["eu", "de", "se", "fi", "nl", "pl", "lt", "lv", "ee", "fr", "uk", "gb", "cz", "at", "ch"]
-            .iter()
-            .any(|t| has_word_token(&low, t))
-    {
+    let (code, _) = extract_country(name, NodeRole::Other);
+    if EU_COUNTRY_CODES.contains(&code) {
         return NodeRole::Eu;
     }
     NodeRole::Other
@@ -960,6 +1136,7 @@ fn make_parsed_node(
     let role = classify_role(&name, &protocol);
     let key = format!("{server}:{port}:{name}");
     let needs_xray_bridge = bridge_reason.is_some();
+    let insecure_tls = node_backend_is_insecure_tls(&backend);
     let mut node = Node {
         id: format!("node-{index}"),
         key,
@@ -978,6 +1155,7 @@ fn make_parsed_node(
         protocol,
         needs_xray_bridge,
         bridge_reason,
+        insecure_tls,
         backend,
     };
     populate_node_display_metadata(&mut node);
@@ -1073,12 +1251,196 @@ fn parse_xray_outbound_obj(
     )))
 }
 
+fn sanitize_singbox_tls(tls_val: &Value, default_sni: &str) -> Option<Value> {
+    let m = tls_val.as_object()?;
+    if m.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("enabled".to_string(), json!(true));
+    let sni = m
+        .get("server_name")
+        .and_then(|v| v.as_str())
+        .map(sanitize_header_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sanitize_header_str(default_sni));
+    if !sni.is_empty() {
+        out.insert("server_name".to_string(), json!(sni));
+    }
+    if m.get("insecure").and_then(|v| v.as_bool()) == Some(true) {
+        out.insert("insecure".to_string(), json!(true));
+    }
+    if let Some(alpn) = m.get("alpn").and_then(|v| v.as_array()) {
+        let cleaned: Vec<String> = alpn
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(sanitize_header_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            out.insert("alpn".to_string(), json!(cleaned));
+        }
+    }
+    if let Some(utls) = m.get("utls").and_then(|v| v.as_object()) {
+        if utls.get("enabled").and_then(|v| v.as_bool()) == Some(true) {
+            let fp = utls
+                .get("fingerprint")
+                .and_then(|v| v.as_str())
+                .map(normalize_utls_fp)
+                .unwrap_or_else(|| "chrome".to_string());
+            out.insert(
+                "utls".to_string(),
+                json!({ "enabled": true, "fingerprint": fp }),
+            );
+        }
+    }
+    if let Some(reality) = m.get("reality").and_then(|v| v.as_object()) {
+        if reality.get("enabled").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some(pbk) = reality
+                .get("public_key")
+                .and_then(|v| v.as_str())
+                .map(sanitize_header_str)
+                .filter(|s| !s.is_empty())
+            {
+                let sid = reality
+                    .get("short_id")
+                    .and_then(|v| v.as_str())
+                    .map(sanitize_header_str)
+                    .unwrap_or_default();
+                out.insert(
+                    "reality".to_string(),
+                    json!({
+                        "enabled": true,
+                        "public_key": pbk,
+                        "short_id": sid
+                    }),
+                );
+            }
+        }
+    }
+    if m.get("fragment").and_then(|v| v.as_bool()) == Some(true) {
+        out.insert("fragment".to_string(), json!(true));
+        out.insert("record_fragment".to_string(), json!(true));
+    } else if m.get("record_fragment").and_then(|v| v.as_bool()) == Some(true) {
+        out.insert("record_fragment".to_string(), json!(true));
+    }
+    Some(Value::Object(out))
+}
+
+fn sanitize_singbox_transport(tr_val: &Value) -> Option<Value> {
+    let m = tr_val.as_object()?;
+    let tr_type = m.get("type").and_then(|v| v.as_str())?.trim().to_ascii_lowercase();
+    match tr_type.as_str() {
+        "ws" => {
+            let path = m
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(sanitize_header_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/".to_string());
+            let mut out = json!({ "type": "ws", "path": path });
+            if let Some(hdrs) = m.get("headers").and_then(|v| v.as_object()) {
+                let mut clean_h = serde_json::Map::new();
+                for (k, v) in hdrs {
+                    let ck = sanitize_header_str(k);
+                    if ck.is_empty() {
+                        continue;
+                    }
+                    if let Some(vs) = v.as_str() {
+                        clean_h.insert(ck, json!(sanitize_header_str(vs)));
+                    }
+                }
+                if !clean_h.is_empty() {
+                    out["headers"] = Value::Object(clean_h);
+                }
+            }
+            Some(out)
+        }
+        "httpupgrade" => {
+            let path = m
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(sanitize_header_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/".to_string());
+            let mut out = json!({ "type": "httpupgrade", "path": path });
+            if let Some(h) = m
+                .get("host")
+                .and_then(|v| v.as_str())
+                .map(sanitize_header_str)
+                .filter(|s| !s.is_empty())
+            {
+                out["host"] = json!(h);
+            }
+            if let Some(hdrs) = m.get("headers").and_then(|v| v.as_object()) {
+                let mut clean_h = serde_json::Map::new();
+                for (k, v) in hdrs {
+                    let ck = sanitize_header_str(k);
+                    if ck.is_empty() {
+                        continue;
+                    }
+                    if let Some(vs) = v.as_str() {
+                        clean_h.insert(ck, json!(sanitize_header_str(vs)));
+                    }
+                }
+                if !clean_h.is_empty() {
+                    out["headers"] = Value::Object(clean_h);
+                }
+            }
+            Some(out)
+        }
+        "grpc" => {
+            let service_name = m
+                .get("service_name")
+                .and_then(|v| v.as_str())
+                .map(sanitize_header_str)
+                .unwrap_or_default();
+            let mut out = json!({ "type": "grpc", "service_name": service_name });
+            if let Some(idle) = m
+                .get("idle_timeout")
+                .and_then(|v| v.as_str())
+                .map(sanitize_header_str)
+                .filter(|s| !s.is_empty())
+            {
+                out["idle_timeout"] = json!(idle);
+            }
+            if m.get("permit_without_stream").and_then(|v| v.as_bool()) == Some(true) {
+                out["permit_without_stream"] = json!(true);
+            }
+            Some(out)
+        }
+        "http" => {
+            let path = m
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(sanitize_header_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/".to_string());
+            let mut out = json!({ "type": "http", "path": path });
+            if let Some(hosts) = m.get("host").and_then(|v| v.as_array()) {
+                let clean: Vec<String> = hosts
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(sanitize_header_str)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !clean.is_empty() {
+                    out["host"] = json!(clean);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 fn parse_singbox_outbound_obj(
     outbound: &Value,
     index: usize,
     fallback_remarks: Option<&str>,
 ) -> Option<ParsedItem> {
-    let raw_type = outbound.get("type").and_then(|v| v.as_str())?;
+    let ob_map = outbound.as_object()?;
+    let raw_type = ob_map.get("type").and_then(|v| v.as_str())?;
     let proto_low = raw_type.trim().to_ascii_lowercase();
     if !matches!(
         proto_low.as_str(),
@@ -1087,13 +1449,13 @@ fn parse_singbox_outbound_obj(
         return None;
     }
 
-    let server = outbound
-        .get("server")
-        .and_then(|v| v.as_str())?
-        .trim()
-        .to_string();
-    let port = outbound.get("server_port").and_then(|v| v.as_u64())? as u16;
-    let ob_tag = outbound
+    let server = clean_host_str(ob_map.get("server").and_then(|v| v.as_str())?);
+    let port = ob_map
+        .get("server_port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)?;
+    let ob_tag = ob_map
         .get("tag")
         .and_then(|v| v.as_str())
         .map(|s| s.trim())
@@ -1107,9 +1469,137 @@ fn parse_singbox_outbound_obj(
         return Some(ParsedItem::Placeholder(name));
     }
 
-    let mut sb_obj = outbound.clone();
-    if let Some(map) = sb_obj.as_object_mut() {
-        map.remove("detour");
+    // Strict allowlist reconstruction: drop any untrusted `detour`, `bind_interface`,
+    // `inet4_bind_address`, `routing_mark`, `domain_resolver`, etc.
+    let mut clean = serde_json::Map::new();
+    clean.insert("type".to_string(), json!(proto_low));
+    clean.insert("tag".to_string(), json!(format!("node-{index}")));
+    clean.insert("server".to_string(), json!(server));
+    clean.insert("server_port".to_string(), json!(port));
+
+    match proto_low.as_str() {
+        "vless" => {
+            let uuid = ob_map.get("uuid").and_then(|v| v.as_str())?.trim();
+            if uuid.is_empty() {
+                return None;
+            }
+            clean.insert("uuid".to_string(), json!(uuid));
+            if let Some(flow) = ob_map
+                .get("flow")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if flow == "xtls-rprx-vision" {
+                    clean.insert("flow".to_string(), json!(flow));
+                }
+            }
+            if let Some(pe) = ob_map
+                .get("packet_encoding")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| matches!(*s, "packetaddr" | "xudp"))
+            {
+                clean.insert("packet_encoding".to_string(), json!(pe));
+            }
+        }
+        "vmess" => {
+            let uuid = ob_map.get("uuid").and_then(|v| v.as_str())?.trim();
+            if uuid.is_empty() {
+                return None;
+            }
+            clean.insert("uuid".to_string(), json!(uuid));
+            let scy = ob_map
+                .get("security")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| {
+                    matches!(
+                        s.as_str(),
+                        "auto" | "aes-128-gcm" | "chacha20-poly1305" | "none" | "zero"
+                    )
+                })
+                .unwrap_or_else(|| "auto".to_string());
+            clean.insert("security".to_string(), json!(scy));
+            let alter_id = ob_map.get("alter_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            clean.insert("alter_id".to_string(), json!(alter_id));
+        }
+        "trojan" => {
+            let password = ob_map.get("password").and_then(|v| v.as_str())?;
+            if password.is_empty() {
+                return None;
+            }
+            clean.insert("password".to_string(), json!(password));
+        }
+        "shadowsocks" => {
+            let method = ob_map
+                .get("method")
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_ascii_lowercase();
+            if !is_supported_ss_cipher(&method) {
+                return Some(ParsedItem::Unsupported(format!(
+                    "{name}: неподдерживаемый шифр Shadowsocks ({method})"
+                )));
+            }
+            let password = ob_map.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            clean.insert("method".to_string(), json!(method));
+            clean.insert("password".to_string(), json!(password));
+            if ob_map.get("udp_over_tcp").and_then(|v| v.as_bool()) == Some(true) {
+                clean.insert("udp_over_tcp".to_string(), json!(true));
+            }
+        }
+        "hysteria2" => {
+            let password = ob_map.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            clean.insert("password".to_string(), json!(password));
+            if let Some(obfs) = ob_map.get("obfs").and_then(|v| v.as_object()) {
+                let otype = obfs
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let opass = obfs
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if otype == "salamander" && !opass.is_empty() {
+                    clean.insert(
+                        "obfs".to_string(),
+                        json!({ "type": "salamander", "password": opass }),
+                    );
+                }
+            }
+        }
+        "socks" => {
+            if let Some(v) = ob_map
+                .get("version")
+                .and_then(|v| v.as_str())
+                .filter(|s| matches!(*s, "4" | "4a" | "5"))
+            {
+                clean.insert("version".to_string(), json!(v));
+            }
+            if let Some(u) = ob_map.get("username").and_then(|v| v.as_str()) {
+                clean.insert("username".to_string(), json!(u));
+            }
+            if let Some(p) = ob_map.get("password").and_then(|v| v.as_str()) {
+                clean.insert("password".to_string(), json!(p));
+            }
+        }
+        _ => return None,
+    }
+
+    if let Some(tls_val) = ob_map.get("tls") {
+        if let Some(clean_tls) = sanitize_singbox_tls(tls_val, &server) {
+            clean.insert("tls".to_string(), clean_tls);
+        }
+    }
+    if matches!(proto_low.as_str(), "vless" | "vmess" | "trojan") {
+        if let Some(tr_val) = ob_map.get("transport") {
+            if let Some(clean_tr) = sanitize_singbox_transport(tr_val) {
+                clean.insert("transport".to_string(), clean_tr);
+            }
+        }
     }
 
     Some(ParsedItem::Node(make_parsed_node(
@@ -1119,11 +1609,41 @@ fn parse_singbox_outbound_obj(
         port,
         proto_low,
         None,
-        NodeBackend::SingBox(sb_obj),
+        NodeBackend::SingBox(Value::Object(clean)),
     )))
 }
 
-fn attach_dialer_proxy_helper(ob: &mut Value, all_outbounds: &[Value]) {
+fn is_safe_freedom_helper(candidate: &Value) -> bool {
+    let Some(map) = candidate.as_object() else {
+        return false;
+    };
+    let proto = map
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if proto != "freedom" {
+        return false;
+    }
+    let has_redirect = map
+        .get("settings")
+        .and_then(|s| s.get("redirect"))
+        .and_then(|r| r.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    !has_redirect
+}
+
+fn strip_untrusted_xray_fields(ob: &mut Value) {
+    if let Some(map) = ob.as_object_mut() {
+        map.remove("_ambi_dialer_proxy_outbound");
+        map.remove("proxySettings");
+        map.remove("sendThrough");
+    }
+}
+
+fn attach_dialer_proxy_helper(ob: &mut Value, by_tag: &HashMap<&str, &Value>) {
+    strip_untrusted_xray_fields(ob);
     let dp_tag = ob
         .get("streamSettings")
         .and_then(|s| s.get("sockopt"))
@@ -1143,12 +1663,13 @@ fn attach_dialer_proxy_helper(ob: &mut Value, all_outbounds: &[Value]) {
     if dp_tag == self_tag {
         return;
     }
-    if let Some(helper) = all_outbounds
-        .iter()
-        .find(|cand| cand.get("tag").and_then(|t| t.as_str()).map(str::trim) == Some(dp_tag.as_str()))
-    {
-        if let Some(map) = ob.as_object_mut() {
-            map.insert("_ambi_dialer_proxy_outbound".to_string(), helper.clone());
+    if let Some(&helper) = by_tag.get(dp_tag.as_str()) {
+        if is_safe_freedom_helper(helper) {
+            let mut clean_helper = helper.clone();
+            strip_untrusted_xray_fields(&mut clean_helper);
+            if let Some(map) = ob.as_object_mut() {
+                map.insert("_ambi_dialer_proxy_outbound".to_string(), clean_helper);
+            }
         }
     }
 }
@@ -1158,6 +1679,9 @@ fn parse_json_config_value(val: Value, start_index: usize) -> Vec<ParsedItem> {
     match val {
         Value::Array(items) => {
             for item in items {
+                if out.len() >= MAX_PARSED_NODES {
+                    break;
+                }
                 out.extend(parse_json_config_value(item, start_index + out.len()));
             }
         }
@@ -1170,6 +1694,18 @@ fn parse_json_config_value(val: Value, start_index: usize) -> Vec<ParsedItem> {
                 .filter(|s| !s.is_empty());
 
             if let Some(outbounds) = map.get("outbounds").and_then(|v| v.as_array()) {
+                let by_tag: HashMap<&str, &Value> = outbounds
+                    .iter()
+                    .filter_map(|o| {
+                        let tag = o.get("tag").and_then(|t| t.as_str()).map(str::trim)?;
+                        if tag.is_empty() {
+                            None
+                        } else {
+                            Some((tag, o))
+                        }
+                    })
+                    .collect();
+
                 // Full Xray client config profile (`inbounds` / `routing` / `dns` / `remarks`
                 // with `protocol`-based outbounds) describes a single node whose internal
                 // `outbounds` array holds balancers / failover shards / loopback hops.
@@ -1203,7 +1739,7 @@ fn parse_json_config_value(val: Value, start_index: usize) -> Vec<ParsedItem> {
                         });
                     if let Some(ob) = primary {
                         let mut ob_cloned = ob.clone();
-                        attach_dialer_proxy_helper(&mut ob_cloned, outbounds);
+                        attach_dialer_proxy_helper(&mut ob_cloned, &by_tag);
                         if let Some(item) = parse_xray_outbound_obj(
                             &ob_cloned,
                             start_index,
@@ -1217,8 +1753,11 @@ fn parse_json_config_value(val: Value, start_index: usize) -> Vec<ParsedItem> {
 
                 let mut parsed_items = Vec::new();
                 for o in outbounds {
+                    if parsed_items.len() >= MAX_PARSED_NODES {
+                        break;
+                    }
                     let mut ob_cloned = o.clone();
-                    attach_dialer_proxy_helper(&mut ob_cloned, outbounds);
+                    attach_dialer_proxy_helper(&mut ob_cloned, &by_tag);
                     let item = parse_xray_outbound_obj(
                         &ob_cloned,
                         start_index + parsed_items.len(),
@@ -1232,12 +1771,21 @@ fn parse_json_config_value(val: Value, start_index: usize) -> Vec<ParsedItem> {
                     }
                 }
                 out.extend(parsed_items);
-            } else if let Some(item) =
-                parse_xray_outbound_obj(&val, start_index, config_remarks.as_deref()).or_else(|| {
-                    parse_singbox_outbound_obj(&val, start_index, config_remarks.as_deref())
-                })
-            {
-                out.push(item);
+            } else {
+                let mut cleaned_val = val.clone();
+                strip_untrusted_xray_fields(&mut cleaned_val);
+                if let Some(item) =
+                    parse_xray_outbound_obj(&cleaned_val, start_index, config_remarks.as_deref())
+                        .or_else(|| {
+                            parse_singbox_outbound_obj(
+                                &val,
+                                start_index,
+                                config_remarks.as_deref(),
+                            )
+                        })
+                {
+                    out.push(item);
+                }
             }
         }
         _ => {}
@@ -1250,10 +1798,10 @@ fn parse_vmess_uri(line: &str, index: usize) -> Option<ParsedItem> {
     let b64_part = body.split('#').next().unwrap_or(body).trim();
     let decoded = try_decode_base64_str(b64_part)?;
     let v: Value = serde_json::from_str(&decoded).ok()?;
-    let host = v.get("add").and_then(|x| x.as_str())?.trim().to_string();
+    let host = clean_host_str(v.get("add").and_then(|x| x.as_str())?);
     let port: u16 = match v.get("port")? {
-        Value::Number(n) => n.as_u64()? as u16,
-        Value::String(s) => s.trim().parse().ok()?,
+        Value::Number(n) => u16::try_from(n.as_u64()?).ok().filter(|&p| p > 0)?,
+        Value::String(s) => s.trim().parse::<u16>().ok().filter(|&p| p > 0)?,
         _ => return None,
     };
     let uuid = v.get("id").and_then(|x| x.as_str())?.trim().to_string();
@@ -1280,9 +1828,14 @@ fn parse_vmess_uri(line: &str, index: usize) -> Option<ParsedItem> {
         .get("scy")
         .or_else(|| v.get("security"))
         .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("auto");
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "auto" | "aes-128-gcm" | "chacha20-poly1305" | "none" | "zero"
+            )
+        })
+        .unwrap_or_else(|| "auto".to_string());
 
     let mut sb = json!({
         "type": "vmess",
@@ -1304,22 +1857,21 @@ fn parse_vmess_uri(line: &str, index: usize) -> Option<ParsedItem> {
         let sni = v
             .get("sni")
             .and_then(|x| x.as_str())
-            .map(str::trim)
+            .map(sanitize_header_str)
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 v.get("host")
                     .and_then(|x| x.as_str())
-                    .map(str::trim)
+                    .map(sanitize_header_str)
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or(&host);
+            .unwrap_or_else(|| host.clone());
         let fp = v
             .get("fp")
             .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("chrome");
-        sb["tls"] = json!({
+            .map(normalize_utls_fp)
+            .unwrap_or_else(|| "chrome".to_string());
+        let mut tls = json!({
             "enabled": true,
             "server_name": sni,
             "utls": {
@@ -1327,6 +1879,21 @@ fn parse_vmess_uri(line: &str, index: usize) -> Option<ParsedItem> {
                 "fingerprint": fp
             }
         });
+        let insecure = v
+            .get("allowInsecure")
+            .or_else(|| v.get("insecure"))
+            .map(|x| {
+                x.as_bool() == Some(true)
+                    || x.as_u64() == Some(1)
+                    || x.as_str()
+                        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if insecure {
+            tls["insecure"] = json!(true);
+        }
+        sb["tls"] = tls;
     }
 
     let net = v
@@ -1338,14 +1905,18 @@ fn parse_vmess_uri(line: &str, index: usize) -> Option<ParsedItem> {
     let req_host = v
         .get("host")
         .and_then(|x| x.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    let path = v
+        .map(sanitize_header_str)
+        .unwrap_or_default();
+    let path_raw = v
         .get("path")
         .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("/");
+        .map(sanitize_header_str)
+        .unwrap_or_default();
+    let path = if path_raw.is_empty() {
+        "/".to_string()
+    } else {
+        path_raw.clone()
+    };
     match net.as_str() {
         "ws" => {
             let mut headers = serde_json::Map::new();
@@ -1361,7 +1932,7 @@ fn parse_vmess_uri(line: &str, index: usize) -> Option<ParsedItem> {
         "grpc" => {
             sb["transport"] = json!({
                 "type": "grpc",
-                "service_name": v.get("path").and_then(|x| x.as_str()).unwrap_or("").trim()
+                "service_name": path_raw
             });
         }
         "h2" | "http" => {
@@ -1372,7 +1943,7 @@ fn parse_vmess_uri(line: &str, index: usize) -> Option<ParsedItem> {
             if !req_host.is_empty() {
                 tr["host"] = json!(req_host
                     .split(',')
-                    .map(str::trim)
+                    .map(sanitize_header_str)
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>());
             }
@@ -1446,11 +2017,14 @@ fn parse_ss_uri(line: &str, index: usize) -> Option<ParsedItem> {
     };
 
     let (method, password) = creds_part.split_once(':')?;
-    let method = method.trim();
-    if method.is_empty() {
-        return None;
+    let method = method.trim().to_ascii_lowercase();
+    if method.is_empty() || !is_supported_ss_cipher(&method) {
+        return Some(ParsedItem::Unsupported(format!(
+            "{name}: неподдерживаемый шифр Shadowsocks ({method})"
+        )));
     }
-    let (host, port) = split_host_port(&host_port_part)?;
+    let (raw_host, port) = split_host_port(&host_port_part)?;
+    let host = clean_host_str(&raw_host);
     if name.starts_with("ss-") && host.is_empty() {
         name = format!("ss-{index}");
     }
@@ -1478,12 +2052,48 @@ fn parse_ss_uri(line: &str, index: usize) -> Option<ParsedItem> {
     )))
 }
 
+fn query_is_truthy(query: &HashMap<String, String>, key: &str) -> bool {
+    query
+        .get(key)
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+        .unwrap_or(false)
+}
+
+fn extract_uri_auth(url: &Url) -> String {
+    let user = percent_decode(url.username());
+    match url.password() {
+        Some(pw) => format!("{user}:{}", percent_decode(pw)),
+        None => user,
+    }
+}
+
+fn parse_fragment_param(raw: &str) -> Value {
+    let parts: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let packets = parts.first().copied().unwrap_or("tlshello");
+    let length = parts.get(1).copied().unwrap_or("10-20");
+    let interval = parts.get(2).copied().unwrap_or("10-20");
+    json!({
+        "tcp": [{
+            "type": "fragment",
+            "settings": {
+                "packets": sanitize_header_str(packets),
+                "length": sanitize_header_str(length),
+                "interval": sanitize_header_str(interval)
+            }
+        }]
+    })
+}
+
 fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
-    if line.len() > 8 && line[..8].eq_ignore_ascii_case("vmess://") {
+    if starts_with_ignore_ascii_case(line, "vmess://") {
         return parse_vmess_uri(line, index);
     }
-    if (line.len() > 5 && line[..5].eq_ignore_ascii_case("ss://"))
-        || (line.len() > 14 && line[..14].eq_ignore_ascii_case("shadowsocks://"))
+    if starts_with_ignore_ascii_case(line, "ss://")
+        || starts_with_ignore_ascii_case(line, "shadowsocks://")
     {
         return parse_ss_uri(line, index);
     }
@@ -1504,7 +2114,7 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("{scheme}-{index}"));
 
-    let host = url.host_str()?.to_string();
+    let host = clean_host_str(url.host_str()?);
     let port = url.port().unwrap_or(443);
     if is_placeholder_endpoint(&host, port) {
         return Some(ParsedItem::Placeholder(name));
@@ -1513,15 +2123,35 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
 
     match scheme.as_str() {
         "vless" => {
-            let uuid = url.username().to_string();
+            let uuid = percent_decode(url.username()).trim().to_string();
             if uuid.is_empty() {
                 return None;
             }
-            let net_type = query.get("type").map(|s| s.as_str()).unwrap_or("tcp");
-            let security = query.get("security").map(|s| s.as_str()).unwrap_or("none");
-            let flow = query.get("flow").cloned().unwrap_or_default();
-            let sni = query.get("sni").cloned().unwrap_or_else(|| host.clone());
-            let fp = query.get("fp").cloned().unwrap_or_else(|| "chrome".to_string());
+            let net_type = query
+                .get("type")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "tcp".to_string());
+            let security = query
+                .get("security")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "none".to_string());
+            let flow = query
+                .get("flow")
+                .map(|s| sanitize_header_str(s))
+                .unwrap_or_default();
+            let sni = query
+                .get("sni")
+                .map(|s| sanitize_header_str(s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| host.clone());
+            let fp = query
+                .get("fp")
+                .map(|s| normalize_utls_fp(s))
+                .unwrap_or_else(|| "chrome".to_string());
+            let allow_insecure =
+                query_is_truthy(&query, "allowInsecure") || query_is_truthy(&query, "insecure");
 
             if net_type == "xhttp" || net_type == "splithttp" || query.contains_key("fragment") {
                 let mut stream = json!({
@@ -1532,26 +2162,33 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                     stream["realitySettings"] = json!({
                         "serverName": sni,
                         "fingerprint": fp,
-                        "publicKey": query.get("pbk").cloned().unwrap_or_default(),
-                        "shortId": query.get("sid").cloned().unwrap_or_default(),
-                        "spiderX": query.get("spx").cloned().unwrap_or_else(|| "/".to_string()),
+                        "publicKey": query.get("pbk").map(|s| sanitize_header_str(s)).unwrap_or_default(),
+                        "shortId": query.get("sid").map(|s| sanitize_header_str(s)).unwrap_or_default(),
+                        "spiderX": query.get("spx").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "/".to_string()),
                     });
                 } else if security == "tls" {
-                    stream["tlsSettings"] = json!({
+                    let mut tls_s = json!({
                         "serverName": sni,
                         "fingerprint": fp,
                     });
+                    if allow_insecure {
+                        tls_s["allowInsecure"] = json!(true);
+                    }
+                    stream["tlsSettings"] = tls_s;
                 }
                 if net_type == "xhttp" || net_type == "splithttp" {
                     stream["xhttpSettings"] = json!({
-                        "path": query.get("path").cloned().unwrap_or_else(|| "/".to_string()),
-                        "host": query.get("host").cloned().unwrap_or_default(),
-                        "mode": query.get("mode").cloned().unwrap_or_else(|| "auto".to_string()),
+                        "path": query.get("path").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "/".to_string()),
+                        "host": query.get("host").map(|s| sanitize_header_str(s)).unwrap_or_default(),
+                        "mode": query.get("mode").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "auto".to_string()),
                     });
+                }
+                if let Some(frag_raw) = query.get("fragment") {
+                    stream["finalmask"] = parse_fragment_param(frag_raw);
                 }
                 let mut user_obj = json!({
                     "id": uuid,
-                    "encryption": query.get("encryption").cloned().unwrap_or_else(|| "none".to_string()),
+                    "encryption": query.get("encryption").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "none".to_string()),
                 });
                 if !flow.is_empty() {
                     user_obj["flow"] = json!(flow);
@@ -1590,7 +2227,7 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                 "server_port": port,
                 "uuid": uuid,
             });
-            if !flow.is_empty() {
+            if !flow.is_empty() && flow == "xtls-rprx-vision" {
                 sb["flow"] = json!(flow);
             }
             if security == "reality" {
@@ -1603,8 +2240,8 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                     },
                     "reality": {
                         "enabled": true,
-                        "public_key": query.get("pbk").cloned().unwrap_or_default(),
-                        "short_id": query.get("sid").cloned().unwrap_or_default()
+                        "public_key": query.get("pbk").map(|s| sanitize_header_str(s)).unwrap_or_default(),
+                        "short_id": query.get("sid").map(|s| sanitize_header_str(s)).unwrap_or_default()
                     }
                 });
             } else if security == "tls" {
@@ -1616,29 +2253,47 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                         "fingerprint": fp
                     }
                 });
-                if query.get("allowInsecure").map(|s| s.as_str()) == Some("1") {
+                if allow_insecure {
                     tls["insecure"] = json!(true);
                 }
                 sb["tls"] = tls;
             }
-            match net_type {
+            match net_type.as_str() {
                 "ws" => {
                     let mut headers = serde_json::Map::new();
-                    if let Some(h) = query.get("host") {
-                        if !h.is_empty() {
-                            headers.insert("Host".to_string(), json!(h));
-                        }
+                    if let Some(h) = query.get("host").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()) {
+                        headers.insert("Host".to_string(), json!(h));
                     }
+                    let path = query
+                        .get("path")
+                        .map(|s| sanitize_header_str(s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "/".to_string());
                     sb["transport"] = json!({
                         "type": "ws",
-                        "path": query.get("path").cloned().unwrap_or_else(|| "/".to_string()),
+                        "path": path,
                         "headers": headers
                     });
+                }
+                "httpupgrade" => {
+                    let path = query
+                        .get("path")
+                        .map(|s| sanitize_header_str(s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "/".to_string());
+                    let mut tr = json!({
+                        "type": "httpupgrade",
+                        "path": path
+                    });
+                    if let Some(h) = query.get("host").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()) {
+                        tr["host"] = json!(h);
+                    }
+                    sb["transport"] = tr;
                 }
                 "grpc" => {
                     sb["transport"] = json!({
                         "type": "grpc",
-                        "service_name": query.get("serviceName").cloned().unwrap_or_default()
+                        "service_name": query.get("serviceName").map(|s| sanitize_header_str(s)).unwrap_or_default()
                     });
                 }
                 _ => {}
@@ -1655,24 +2310,69 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
             )))
         }
         "trojan" => {
-            let pass = url.username().to_string();
-            let sni = query.get("sni").cloned().unwrap_or_else(|| host.clone());
-            let fp = query.get("fp").cloned().unwrap_or_else(|| "chrome".to_string());
-            let sb = json!({
+            let pass = extract_uri_auth(&url);
+            if pass.is_empty() {
+                return None;
+            }
+            let sni = query
+                .get("sni")
+                .map(|s| sanitize_header_str(s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| host.clone());
+            let fp = query
+                .get("fp")
+                .map(|s| normalize_utls_fp(s))
+                .unwrap_or_else(|| "chrome".to_string());
+            let allow_insecure =
+                query_is_truthy(&query, "allowInsecure") || query_is_truthy(&query, "insecure");
+            let mut tls = json!({
+                "enabled": true,
+                "server_name": sni,
+                "utls": {
+                    "enabled": true,
+                    "fingerprint": fp
+                }
+            });
+            if allow_insecure {
+                tls["insecure"] = json!(true);
+            }
+            let mut sb = json!({
                 "type": "trojan",
                 "tag": format!("node-{index}"),
                 "server": host,
                 "server_port": port,
                 "password": pass,
-                "tls": {
-                    "enabled": true,
-                    "server_name": sni,
-                    "utls": {
-                        "enabled": true,
-                        "fingerprint": fp
-                    }
-                }
+                "tls": tls
             });
+            let net_type = query
+                .get("type")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            match net_type.as_str() {
+                "ws" => {
+                    let mut headers = serde_json::Map::new();
+                    if let Some(h) = query.get("host").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()) {
+                        headers.insert("Host".to_string(), json!(h));
+                    }
+                    let path = query
+                        .get("path")
+                        .map(|s| sanitize_header_str(s))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "/".to_string());
+                    sb["transport"] = json!({
+                        "type": "ws",
+                        "path": path,
+                        "headers": headers
+                    });
+                }
+                "grpc" => {
+                    sb["transport"] = json!({
+                        "type": "grpc",
+                        "service_name": query.get("serviceName").map(|s| sanitize_header_str(s)).unwrap_or_default()
+                    });
+                }
+                _ => {}
+            }
             Some(ParsedItem::Node(make_parsed_node(
                 index,
                 name,
@@ -1684,17 +2384,27 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
             )))
         }
         "hy2" | "hysteria2" => {
-            let pass = url.username().to_string();
-            let sni = query.get("sni").cloned().unwrap_or_else(|| host.clone());
+            let pass = extract_uri_auth(&url);
+            let sni = query
+                .get("sni")
+                .map(|s| sanitize_header_str(s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| host.clone());
             let mut tls = json!({
                 "enabled": true,
                 "server_name": sni,
             });
             if let Some(alpn) = query.get("alpn") {
-                let list: Vec<String> = alpn.split(',').map(|s| s.trim().to_string()).collect();
-                tls["alpn"] = json!(list);
+                let list: Vec<String> = alpn
+                    .split(',')
+                    .map(sanitize_header_str)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !list.is_empty() {
+                    tls["alpn"] = json!(list);
+                }
             }
-            if query.get("insecure").map(|s| s.as_str()) == Some("1") {
+            if query_is_truthy(&query, "insecure") || query_is_truthy(&query, "allowInsecure") {
                 tls["insecure"] = json!(true);
             }
             let mut sb = json!({
@@ -1706,10 +2416,17 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                 "tls": tls
             });
             if let Some(obfs) = query.get("obfs") {
-                sb["obfs"] = json!({
-                    "type": obfs,
-                    "password": query.get("obfs-password").cloned().unwrap_or_default()
-                });
+                let obfs_low = obfs.trim().to_ascii_lowercase();
+                let obfs_pwd = query
+                    .get("obfs-password")
+                    .map(|s| s.trim())
+                    .unwrap_or("");
+                if obfs_low == "salamander" && !obfs_pwd.is_empty() {
+                    sb["obfs"] = json!({
+                        "type": "salamander",
+                        "password": obfs_pwd
+                    });
+                }
             }
             Some(ParsedItem::Node(make_parsed_node(
                 index,
@@ -1725,17 +2442,32 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
     }
 }
 
+/// RFC 3986 percent-decoding that preserves `+` and `=` verbatim (unlike `form_urlencoded`).
 fn percent_decode(s: &str) -> String {
-    url::form_urlencoded::parse(s.as_bytes())
-        .map(|(k, v)| {
-            if v.is_empty() {
-                k.into_owned()
-            } else {
-                format!("{k}={v}")
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
             }
-        })
-        .collect::<Vec<_>>()
-        .join("&")
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -2053,5 +2785,69 @@ vless://66666666-6666-4666-8666-666666666666@al.example.invalid:443?security=tls
         assert_eq!(report.nodes[2].protocol, "hysteria2");
         assert_eq!(report.nodes[2].role, NodeRole::Voice);
         assert_eq!(report.nodes[2].port, 8443);
+    }
+
+    #[test]
+    fn parser_hardening_utf8_allowlist_rfc3986_classification_and_insecure_tls() {
+        // 1. UTF-8 multibyte safety (Cyrillic + 4-byte emoji + punctuation)
+        let utf8_sub = "vless://11111111-1111-4111-8111-111111111111@de.example.invalid:443?security=tls&allowInsecure=1&path=%2Fws%2B1#%F0%9F%87%A9%F0%9F%87%AA%20%D0%A1%D0%B5%D1%80%D0%B2%D0%B5%D1%80%20%F0%9F%9A%80%20No%20Gemini\n\
+vless://22222222-2222-4222-8222-222222222222@jp.example.invalid:443?security=tls#Tokyo%20No%20Logs\n\
+vless://33333333-3333-4333-8333-333333333333@it.example.invalid:443?security=tls#Server%20at%20Milan\n\
+vless://44444444-4444-4444-8444-444444444444@fi.example.invalid:443?security=tls#Finland%20%5Bfor%20RU%5D\n\
+vless://55555555-5555-4555-8555-555555555555@127.0.0.1:443?security=tls#EvilLoopback\n\
+vless://66666666-6666-4666-8666-666666666666@192.168.1.50:443?security=tls#EvilPrivate\n";
+        let nodes = parse_subscription_text(utf8_sub).expect("hardened sub parses");
+        assert_eq!(nodes.len(), 4, "loopback and private hosts must be dropped");
+
+        // allowInsecure=1 flagged and "No Gemini" must NOT become AiUs
+        assert!(nodes[0].insecure_tls);
+        assert_ne!(nodes[0].role, NodeRole::AiUs);
+        assert_eq!(nodes[0].country_code, "DE");
+
+        // False-positive country/city classification guards
+        assert_eq!(nodes[1].country_code, "JP", "Tokyo No Logs must not match NO (Norway)");
+        assert_eq!(nodes[2].country_code, "IT", "Server at Milan must not match AT (Austria)");
+        assert_eq!(nodes[3].country_code, "FI", "Finland [for RU] must not match RU");
+
+        // 2. RFC3986 `%2B` and literal `+` preserved in SS password (not converted to space)
+        let ss_uri = format!(
+            "ss://{}@ss.example.invalid:8388#DE-SS",
+            URL_SAFE_NO_PAD.encode("aes-256-gcm:pass+with%2Bplus")
+        );
+        let ss_nodes = parse_subscription_text(&ss_uri).expect("ss uri");
+        assert_eq!(ss_nodes.len(), 1);
+        if let NodeBackend::SingBox(v) = &ss_nodes[0].backend {
+            assert_eq!(v["password"], "pass+with%2Bplus");
+        } else {
+            panic!("expected sing-box backend");
+        }
+
+        // 3. Sing-box JSON outbound allowlist strips dangerous routing/interface override keys
+        let evil_sb = serde_json::json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "🇩🇪 CleanDE",
+                "server": "de.example.invalid",
+                "server_port": 443,
+                "uuid": "11111111-1111-4111-8111-111111111111",
+                "detour": "direct",
+                "bind_interface": "eth0",
+                "routing_mark": 999,
+                "inet4_bind_address": "127.0.0.1",
+                "tls": { "enabled": true, "server_name": "de.example.invalid", "insecure": true }
+            }]
+        })
+        .to_string();
+        let sb_nodes = parse_subscription_text(&evil_sb).expect("sb allowlist");
+        assert_eq!(sb_nodes.len(), 1);
+        assert!(sb_nodes[0].insecure_tls);
+        if let NodeBackend::SingBox(v) = &sb_nodes[0].backend {
+            assert!(v.get("detour").is_none());
+            assert!(v.get("bind_interface").is_none());
+            assert!(v.get("routing_mark").is_none());
+            assert!(v.get("inet4_bind_address").is_none());
+        } else {
+            panic!("expected sing-box backend");
+        }
     }
 }

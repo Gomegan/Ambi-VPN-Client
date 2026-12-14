@@ -1,19 +1,23 @@
 use rf_vpn_core::models::{AppMode, AppState, ControlInfo};
-use rf_vpn_core::runner::{spawn_tunnel_for_service, Paths};
+use rf_vpn_core::runner::{spawn_tunnel_for_service, stage_service_rules, Paths};
 use rf_vpn_core::service_ipc::{
     read_ipc_line_bounded, validate_service_data_dir, ServiceRequest, ServiceResponse,
     AMBI_SERVICE_NAME, AMBI_SERVICE_PIPE, MAX_IPC_LINE_BYTES,
 };
-use std::ffi::{c_void, OsString};
+use rf_vpn_core::win_util::{
+    check_ancestors_and_self_no_reparse, get_pipe_client_identity, to_wide_null,
+    verify_path_owner_for_client, OwnedHandle, PipeClientIdentity,
+};
+use std::ffi::c_void;
 use std::fs;
 use std::io::Cursor;
 use std::net::Ipv4Addr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, FALSE, HANDLE,
@@ -50,6 +54,8 @@ const PIPE_CLIENT_IO_TIMEOUT_MS: u32 = 5_000;
 
 struct ActiveTunnel {
     data_dir: PathBuf,
+    service_rules_dir: PathBuf,
+    client_sid: String,
     stop_flag: Arc<AtomicBool>,
     control: ControlInfo,
     monitor: Option<JoinHandle<()>>,
@@ -69,23 +75,7 @@ unsafe impl Sync for ServiceRuntime {}
 
 static SERVICE_RUNTIME: OnceLock<Arc<ServiceRuntime>> = OnceLock::new();
 
-fn to_wide_null(s: &str) -> Vec<u16> {
-    OsString::from(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-struct HandleGuard(HANDLE);
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
+type HandleGuard = OwnedHandle;
 
 struct SecurityDescriptorGuard(PSECURITY_DESCRIPTOR);
 impl Drop for SecurityDescriptorGuard {
@@ -119,7 +109,10 @@ fn resolve_service_bin_root() -> Result<PathBuf, String> {
         .parent()
         .ok_or_else(|| "Не найден каталог rf-vpn-runner.exe".to_string())?
         .to_path_buf();
-    if !dir.join("bin").join("sing-box.exe").is_file() {
+    check_ancestors_and_self_no_reparse(&dir)?;
+    let sb = dir.join("bin").join("sing-box.exe");
+    check_ancestors_and_self_no_reparse(&sb)?;
+    if !sb.is_file() {
         return Err(format!(
             "Рядом со службой отсутствует bin\\sing-box.exe ({})",
             dir.display()
@@ -128,7 +121,12 @@ fn resolve_service_bin_root() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn set_status(handle: SERVICE_STATUS_HANDLE, state: SERVICE_STATUS_CURRENT_STATE, wait_hint: u32) {
+fn set_status(
+    handle: SERVICE_STATUS_HANDLE,
+    state: SERVICE_STATUS_CURRENT_STATE,
+    wait_hint: u32,
+    win32_exit_code: u32,
+) {
     let controls = if state == SERVICE_RUNNING {
         SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN | SERVICE_ACCEPT_SHUTDOWN
     } else {
@@ -138,7 +136,7 @@ fn set_status(handle: SERVICE_STATUS_HANDLE, state: SERVICE_STATUS_CURRENT_STATE
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
         dwControlsAccepted: controls,
-        dwWin32ExitCode: 0,
+        dwWin32ExitCode: win32_exit_code,
         dwServiceSpecificExitCode: 0,
         dwCheckPoint: 0,
         dwWaitHint: wait_hint,
@@ -190,7 +188,11 @@ fn validate_dns_ipv4(raw: &str) -> Result<String, String> {
     Ok(ip.to_string())
 }
 
-fn handle_service_request(rt: &ServiceRuntime, req: ServiceRequest) -> ServiceResponse {
+fn handle_service_request(
+    rt: &ServiceRuntime,
+    client: &PipeClientIdentity,
+    req: ServiceRequest,
+) -> ServiceResponse {
     match req {
         ServiceRequest::Ping => {
             prune_finished_session(rt);
@@ -207,11 +209,19 @@ fn handle_service_request(rt: &ServiceRuntime, req: ServiceRequest) -> ServiceRe
         ServiceRequest::Status => {
             prune_finished_session(rt);
             let guard = rt.active.lock().unwrap_or_else(|p| p.into_inner());
-            let ctrl = guard.as_ref().map(|s| s.control.clone());
+            let running = guard.is_some();
+            // Never leak ControlInfo secrets (token/clash_secret/socks_passwords) to a different user SID.
+            let ctrl = guard.as_ref().and_then(|s| {
+                if client.is_privileged || s.client_sid.eq_ignore_ascii_case(&client.sid) {
+                    Some(s.control.clone())
+                } else {
+                    None
+                }
+            });
             ServiceResponse {
                 ok: true,
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                running: ctrl.is_some(),
+                running,
                 control: ctrl,
                 resolve_result: None,
                 error: None,
@@ -235,6 +245,25 @@ fn handle_service_request(rt: &ServiceRuntime, req: ServiceRequest) -> ServiceRe
                 Ok(d) => d,
                 Err(e) => return ServiceResponse::err(e),
             };
+            if let Err(e) = verify_path_owner_for_client(&validated_dir, client) {
+                return ServiceResponse::err(e);
+            }
+            if let Err(e) =
+                verify_path_owner_for_client(&validated_dir.join("data").join("state.json"), client)
+            {
+                return ServiceResponse::err(e);
+            }
+
+            {
+                let guard = rt.active.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(ref sess) = *guard {
+                    if !client.is_privileged && !sess.client_sid.eq_ignore_ascii_case(&client.sid) {
+                        return ServiceResponse::err(
+                            "Активный туннель запущен другим пользователем Windows",
+                        );
+                    }
+                }
+            }
 
             stop_active_session(rt);
 
@@ -260,11 +289,14 @@ fn handle_service_request(rt: &ServiceRuntime, req: ServiceRequest) -> ServiceRe
             state.stack = stack;
             state.direct_dns = validated_dns;
 
+            let effective_owner_pid = owner_pid.filter(|&p| p == client.pid || client.is_privileged);
             let stop_flag = Arc::new(AtomicBool::new(false));
-            match spawn_tunnel_for_service(&paths, &state, Arc::clone(&stop_flag), owner_pid) {
+            match spawn_tunnel_for_service(&paths, &state, Arc::clone(&stop_flag), effective_owner_pid) {
                 Ok((control, monitor)) => {
                     *rt.active.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveTunnel {
                         data_dir: paths.root.clone(),
+                        service_rules_dir: paths.rules_dir.clone(),
+                        client_sid: client.sid.clone(),
                         stop_flag,
                         control: control.clone(),
                         monitor: Some(monitor),
@@ -282,6 +314,16 @@ fn handle_service_request(rt: &ServiceRuntime, req: ServiceRequest) -> ServiceRe
             }
         }
         ServiceRequest::Stop { data_dir } => {
+            {
+                let guard = rt.active.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(ref sess) = *guard {
+                    if !client.is_privileged && !sess.client_sid.eq_ignore_ascii_case(&client.sid) {
+                        return ServiceResponse::err(
+                            "Недостаточно прав для остановки туннеля другого пользователя",
+                        );
+                    }
+                }
+            }
             if let Some(raw_dir) = data_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let req_dir = match validate_service_data_dir(raw_dir) {
                     Ok(d) => std::path::absolute(&d).unwrap_or(d),
@@ -320,11 +362,58 @@ fn handle_service_request(rt: &ServiceRuntime, req: ServiceRequest) -> ServiceRe
                 error: None,
             }
         }
+        ServiceRequest::SyncUserRules { data_dir } => {
+            let validated_dir = match validate_service_data_dir(&data_dir) {
+                Ok(d) => d,
+                Err(e) => return ServiceResponse::err(e),
+            };
+            if let Err(e) = verify_path_owner_for_client(&validated_dir, client) {
+                return ServiceResponse::err(e);
+            }
+            let target_rules = {
+                let guard = rt.active.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(ref sess) = *guard else {
+                    return ServiceResponse {
+                        ok: true,
+                        version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                        running: false,
+                        control: None,
+                        resolve_result: None,
+                        error: None,
+                    };
+                };
+                if !client.is_privileged && !sess.client_sid.eq_ignore_ascii_case(&client.sid) {
+                    return ServiceResponse::err(
+                        "Недостаточно прав для обновления правил другого пользователя",
+                    );
+                }
+                sess.service_rules_dir.clone()
+            };
+            match stage_service_rules(
+                &rt.service_bin_root.join("rules"),
+                &validated_dir.join("rules"),
+                &target_rules,
+                true,
+            ) {
+                Ok(()) => ServiceResponse {
+                    ok: true,
+                    version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    running: true,
+                    control: None,
+                    resolve_result: None,
+                    error: None,
+                },
+                Err(e) => ServiceResponse::err(e),
+            }
+        }
         ServiceRequest::ResolveConflicts {
             services,
             processes,
             stop_foreign_vpn_cores,
         } => {
+            if !client.is_privileged && client.session_id == 0 {
+                return ServiceResponse::err("Запрос ResolveConflicts разрешён только из интерактивной сессии");
+            }
             let plan = rf_vpn_core::conflicts::ConflictResolvePlan {
                 services,
                 processes,
@@ -441,15 +530,38 @@ fn overlapped_write_all(
 }
 
 fn serve_pipe_client(rt: &ServiceRuntime, hpipe: HANDLE, io_event: HANDLE) {
+    let client_id = match get_pipe_client_identity(hpipe) {
+        Ok(id) => id,
+        Err(e) => {
+            let resp = ServiceResponse::err(format!("Отклонено подключение к AmbiService: {e}"));
+            if let Ok(mut out) = serde_json::to_vec(&resp) {
+                out.push(b'\n');
+                let _ = overlapped_write_all(hpipe, io_event, rt.stop_event, &out, 1500);
+            }
+            unsafe {
+                let _ = DisconnectNamedPipe(hpipe);
+            }
+            return;
+        }
+    };
+
+    // Total wall-clock request deadline prevents single-byte Slowloris blocking pipe_server_loop.
+    let read_deadline = Instant::now() + Duration::from_millis(PIPE_CLIENT_IO_TIMEOUT_MS as u64);
     let mut raw_buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
     loop {
+        let rem_ms = read_deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        if rem_ms == 0 {
+            break;
+        }
         match overlapped_read_chunk(
             hpipe,
             io_event,
             rt.stop_event,
             &mut chunk,
-            PIPE_CLIENT_IO_TIMEOUT_MS,
+            rem_ms,
         ) {
             Ok(0) | Err(()) => break,
             Ok(read_bytes) => {
@@ -466,7 +578,7 @@ fn serve_pipe_client(rt: &ServiceRuntime, hpipe: HANDLE, io_event: HANDLE) {
     let mut cursor = Cursor::new(&raw_buf);
     let resp = match read_ipc_line_bounded(&mut cursor, MAX_IPC_LINE_BYTES) {
         Ok(line) => match serde_json::from_str::<ServiceRequest>(line.trim()) {
-            Ok(req) => handle_service_request(rt, req),
+            Ok(req) => handle_service_request(rt, &client_id, req),
             Err(e) => ServiceResponse::err(format!("Некорректный JSON-запрос: {e}")),
         },
         Err(e) => ServiceResponse::err(e),
@@ -515,7 +627,7 @@ fn create_service_pipe_instance(
         let err = unsafe { GetLastError() };
         return Err(format!("CreateNamedPipeW failed: {:?}", err));
     }
-    Ok(HandleGuard(pipe_handle))
+    Ok(OwnedHandle(pipe_handle))
 }
 
 fn pipe_server_loop(rt: &ServiceRuntime) -> Result<(), String> {
@@ -527,11 +639,11 @@ fn pipe_server_loop(rt: &ServiceRuntime) -> Result<(), String> {
     };
 
     let pipe_w = to_wide_null(AMBI_SERVICE_PIPE);
-    let connect_event = HandleGuard(unsafe {
+    let connect_event = OwnedHandle(unsafe {
         CreateEventW(None, true, false, None)
             .map_err(|e| format!("CreateEventW connect_event failed: {e}"))?
     });
-    let io_event = HandleGuard(unsafe {
+    let io_event = OwnedHandle(unsafe {
         CreateEventW(None, true, false, None)
             .map_err(|e| format!("CreateEventW io_event failed: {e}"))?
     });
@@ -579,7 +691,21 @@ fn pipe_server_loop(rt: &ServiceRuntime) -> Result<(), String> {
         unsafe {
             let _ = ResetEvent(connect_event.0);
         }
-        let next_pipe = create_service_pipe_instance(&pipe_w, &sa, false)?;
+        let mut next_pipe_opt = None;
+        for _ in 0..20 {
+            if rt.stop_requested.load(Ordering::SeqCst) {
+                break;
+            }
+            match create_service_pipe_instance(&pipe_w, &sa, false) {
+                Ok(p) => {
+                    next_pipe_opt = Some(p);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        let next_pipe = next_pipe_opt
+            .ok_or_else(|| "Не удалось пересоздать экземпляр именованного канала AmbiService".to_string())?;
         if connected {
             serve_pipe_client(rt, pipe_guard.0, io_event.0);
         }
@@ -601,7 +727,7 @@ unsafe extern "system" fn service_ctrl_handler_ex(
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_PRESHUTDOWN | SERVICE_CONTROL_SHUTDOWN => {
             if let Some(sh) = *rt.status_handle.lock().unwrap_or_else(|p| p.into_inner()) {
-                set_status(sh, SERVICE_STOP_PENDING, 10000);
+                set_status(sh, SERVICE_STOP_PENDING, 10000, 0);
             }
             rt.stop_requested.store(true, Ordering::SeqCst);
             let _ = SetEvent(rt.stop_event);
@@ -614,7 +740,7 @@ unsafe extern "system" fn service_ctrl_handler_ex(
                 } else {
                     SERVICE_RUNNING
                 };
-                set_status(sh, state, 0);
+                set_status(sh, state, 0, 0);
             }
             NO_ERROR.0
         }
@@ -636,13 +762,17 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     };
 
     *rt.status_handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(status_handle);
-    set_status(status_handle, SERVICE_RUNNING, 0);
+    set_status(status_handle, SERVICE_RUNNING, 0, 0);
 
-    let _ = pipe_server_loop(&rt);
+    let exit_code = match pipe_server_loop(&rt) {
+        Ok(()) => 0,
+        Err(_) if rt.stop_requested.load(Ordering::SeqCst) => 0,
+        Err(_) => 1,
+    };
 
-    set_status(status_handle, SERVICE_STOP_PENDING, 8000);
+    set_status(status_handle, SERVICE_STOP_PENDING, 8000, exit_code);
     stop_active_session(&rt);
-    set_status(status_handle, SERVICE_STOPPED, 0);
+    set_status(status_handle, SERVICE_STOPPED, 0, exit_code);
 }
 
 pub fn run_windows_service() -> Result<(), String> {

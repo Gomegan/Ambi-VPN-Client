@@ -2,6 +2,7 @@ package main
 
 /*
 #include <jni.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@ static int bind_fd_to_net(uint64_t net_handle, int fd) {
 	return android_setsocknetwork((net_handle_t)net_handle, fd);
 }
 
+static pthread_mutex_t g_jni_mu = PTHREAD_MUTEX_INITIALIZER;
 static JavaVM *g_jvm = NULL;
 static jclass g_cls = NULL;
 static jmethodID g_mid_protect = NULL;
@@ -26,39 +28,52 @@ static void log_android(int prio, const char *msg) {
 }
 
 static void init_jni_bridge(JNIEnv *env) {
+	pthread_mutex_lock(&g_jni_mu);
 	if (g_jvm == NULL) {
 		(*env)->GetJavaVM(env, &g_jvm);
+	}
+	if (g_cls != NULL && g_mid_protect != NULL && g_mid_find_owner != NULL && g_mid_pkg_by_uid != NULL) {
+		pthread_mutex_unlock(&g_jni_mu);
+		return;
 	}
 	jclass local_cls = (*env)->FindClass(env, "com/ambi/vpn/engine/NativeSingbox");
 	if ((*env)->ExceptionCheck(env) || local_cls == NULL) {
 		(*env)->ExceptionClear(env);
+		pthread_mutex_unlock(&g_jni_mu);
 		return;
 	}
-	if (g_cls != NULL) {
-		(*env)->DeleteGlobalRef(env, g_cls);
-		g_cls = NULL;
+	if (g_cls == NULL) {
+		g_cls = (jclass)(*env)->NewGlobalRef(env, local_cls);
 	}
-	g_cls = (jclass)(*env)->NewGlobalRef(env, local_cls);
 	(*env)->DeleteLocalRef(env, local_cls);
-	g_mid_protect = (*env)->GetStaticMethodID(env, g_cls, "onProtectSocket", "(I)Z");
-	g_mid_find_owner = (*env)->GetStaticMethodID(
-		env, g_cls, "onFindConnectionOwner", "(ILjava/lang/String;ILjava/lang/String;I)I");
-	g_mid_pkg_by_uid = (*env)->GetStaticMethodID(
-		env, g_cls, "onPackageNameByUid", "(I)Ljava/lang/String;");
+	if (g_cls != NULL) {
+		if (g_mid_protect == NULL) {
+			g_mid_protect = (*env)->GetStaticMethodID(env, g_cls, "onProtectSocket", "(I)Z");
+		}
+		if (g_mid_find_owner == NULL) {
+			g_mid_find_owner = (*env)->GetStaticMethodID(
+				env, g_cls, "onFindConnectionOwner", "(ILjava/lang/String;ILjava/lang/String;I)I");
+		}
+		if (g_mid_pkg_by_uid == NULL) {
+			g_mid_pkg_by_uid = (*env)->GetStaticMethodID(
+				env, g_cls, "onPackageNameByUid", "(I)Ljava/lang/String;");
+		}
+	}
 	if ((*env)->ExceptionCheck(env)) {
 		(*env)->ExceptionClear(env);
 	}
+	pthread_mutex_unlock(&g_jni_mu);
 }
 
-static JNIEnv* attach_jni_env(int *did_attach) {
+static JNIEnv* attach_jni_env(JavaVM *jvm, int *did_attach) {
 	*did_attach = 0;
-	if (g_jvm == NULL || g_cls == NULL) {
+	if (jvm == NULL) {
 		return NULL;
 	}
 	JNIEnv *env = NULL;
-	jint rc = (*g_jvm)->GetEnv(g_jvm, (void**)&env, JNI_VERSION_1_6);
+	jint rc = (*jvm)->GetEnv(jvm, (void**)&env, JNI_VERSION_1_6);
 	if (rc == JNI_EDETACHED) {
-		if ((*g_jvm)->AttachCurrentThread(g_jvm, &env, NULL) != JNI_OK) {
+		if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK) {
 			return NULL;
 		}
 		*did_attach = 1;
@@ -68,36 +83,47 @@ static JNIEnv* attach_jni_env(int *did_attach) {
 	return env;
 }
 
-static void detach_jni_env(int did_attach) {
-	if (did_attach && g_jvm != NULL) {
-		(*g_jvm)->DetachCurrentThread(g_jvm);
+static void detach_jni_env(JavaVM *jvm, int did_attach) {
+	if (did_attach && jvm != NULL) {
+		(*jvm)->DetachCurrentThread(jvm);
 	}
 }
 
 static int call_protect_socket(int fd) {
-	if (g_mid_protect == NULL) {
-		return 1;
+	pthread_mutex_lock(&g_jni_mu);
+	JavaVM *jvm = g_jvm;
+	jclass cls = g_cls;
+	jmethodID mid = g_mid_protect;
+	pthread_mutex_unlock(&g_jni_mu);
+	// Fail-closed: never allow unprotected sockets when JNI callback is unavailable.
+	if (jvm == NULL || cls == NULL || mid == NULL) {
+		return 0;
 	}
 	int did_attach = 0;
-	JNIEnv *env = attach_jni_env(&did_attach);
+	JNIEnv *env = attach_jni_env(jvm, &did_attach);
 	if (env == NULL) {
 		return 0;
 	}
-	jboolean ok = (*env)->CallStaticBooleanMethod(env, g_cls, g_mid_protect, (jint)fd);
+	jboolean ok = (*env)->CallStaticBooleanMethod(env, cls, mid, (jint)fd);
 	if ((*env)->ExceptionCheck(env)) {
 		(*env)->ExceptionClear(env);
 		ok = JNI_FALSE;
 	}
-	detach_jni_env(did_attach);
+	detach_jni_env(jvm, did_attach);
 	return ok == JNI_TRUE ? 1 : 0;
 }
 
 static int call_find_owner(int proto, const char *src_ip, int src_port, const char *dst_ip, int dst_port) {
-	if (g_mid_find_owner == NULL) {
+	pthread_mutex_lock(&g_jni_mu);
+	JavaVM *jvm = g_jvm;
+	jclass cls = g_cls;
+	jmethodID mid = g_mid_find_owner;
+	pthread_mutex_unlock(&g_jni_mu);
+	if (jvm == NULL || cls == NULL || mid == NULL) {
 		return -1;
 	}
 	int did_attach = 0;
-	JNIEnv *env = attach_jni_env(&did_attach);
+	JNIEnv *env = attach_jni_env(jvm, &did_attach);
 	if (env == NULL) {
 		return -1;
 	}
@@ -106,7 +132,7 @@ static int call_find_owner(int proto, const char *src_ip, int src_port, const ch
 	jint uid = -1;
 	if (jsrc != NULL && jdst != NULL) {
 		uid = (*env)->CallStaticIntMethod(
-			env, g_cls, g_mid_find_owner, (jint)proto, jsrc, (jint)src_port, jdst, (jint)dst_port);
+			env, cls, mid, (jint)proto, jsrc, (jint)src_port, jdst, (jint)dst_port);
 	}
 	if ((*env)->ExceptionCheck(env)) {
 		(*env)->ExceptionClear(env);
@@ -114,20 +140,25 @@ static int call_find_owner(int proto, const char *src_ip, int src_port, const ch
 	}
 	if (jsrc != NULL) (*env)->DeleteLocalRef(env, jsrc);
 	if (jdst != NULL) (*env)->DeleteLocalRef(env, jdst);
-	detach_jni_env(did_attach);
+	detach_jni_env(jvm, did_attach);
 	return (int)uid;
 }
 
 static char* call_pkg_by_uid(int uid) {
-	if (g_mid_pkg_by_uid == NULL) {
+	pthread_mutex_lock(&g_jni_mu);
+	JavaVM *jvm = g_jvm;
+	jclass cls = g_cls;
+	jmethodID mid = g_mid_pkg_by_uid;
+	pthread_mutex_unlock(&g_jni_mu);
+	if (jvm == NULL || cls == NULL || mid == NULL) {
 		return NULL;
 	}
 	int did_attach = 0;
-	JNIEnv *env = attach_jni_env(&did_attach);
+	JNIEnv *env = attach_jni_env(jvm, &did_attach);
 	if (env == NULL) {
 		return NULL;
 	}
-	jstring jpkg = (jstring)(*env)->CallStaticObjectMethod(env, g_cls, g_mid_pkg_by_uid, (jint)uid);
+	jstring jpkg = (jstring)(*env)->CallStaticObjectMethod(env, cls, mid, (jint)uid);
 	char *out = NULL;
 	if ((*env)->ExceptionCheck(env)) {
 		(*env)->ExceptionClear(env);
@@ -139,23 +170,44 @@ static char* call_pkg_by_uid(int uid) {
 		}
 		(*env)->DeleteLocalRef(env, jpkg);
 	}
-	detach_jni_env(did_attach);
+	detach_jni_env(jvm, did_attach);
 	return out;
 }
 
-static const char* jstr_to_cstr(JNIEnv *env, jstring s) {
-	if (s == NULL) return NULL;
-	return (*env)->GetStringUTFChars(env, s, NULL);
-}
-
-static void release_cstr(JNIEnv *env, jstring s, const char *c) {
-	if (s != NULL && c != NULL) {
-		(*env)->ReleaseStringUTFChars(env, s, c);
+static char* jbytes_to_buf(JNIEnv *env, jbyteArray arr, int *out_len) {
+	*out_len = 0;
+	if (arr == NULL) return NULL;
+	jsize n = (*env)->GetArrayLength(env, arr);
+	if (n <= 0) return NULL;
+	char *buf = (char*)malloc((size_t)n);
+	if (buf == NULL) return NULL;
+	(*env)->GetByteArrayRegion(env, arr, 0, n, (jbyte*)buf);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		free(buf);
+		return NULL;
 	}
+	*out_len = (int)n;
+	return buf;
 }
 
-static jstring cstr_to_jstr(JNIEnv *env, const char *s) {
-	return (*env)->NewStringUTF(env, s ? s : "");
+static jbyteArray bytes_to_jbytes(JNIEnv *env, const char *data, int len) {
+	if (len < 0) len = 0;
+	jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+	if (arr == NULL) {
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionClear(env);
+		}
+		return NULL;
+	}
+	if (len > 0 && data != NULL) {
+		(*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte*)data);
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionClear(env);
+			return NULL;
+		}
+	}
+	return arr;
 }
 */
 import "C"
@@ -232,12 +284,14 @@ type ifaceSnapshot struct {
 type ambiPlatform struct {
 	mu         sync.Mutex
 	tunFd      int32
+	tunTaken   bool
 	logFile    *os.File
 	ifListener libbox.InterfaceUpdateListener
 	iface      ifaceSnapshot
 }
 
 var (
+	opMu                  sync.Mutex
 	svcMu                 sync.Mutex
 	activeSvc             *libbox.BoxService
 	activePlat            *ambiPlatform
@@ -252,6 +306,27 @@ var (
 	}
 )
 
+func protectActiveSocketControl(_, _ string, c syscall.RawConn) error {
+	svcMu.Lock()
+	plat := activePlat
+	netHandle := cachedIface.netHandle
+	svcMu.Unlock()
+
+	var innerErr error
+	if err := c.Control(func(fd uintptr) {
+		if plat != nil {
+			innerErr = plat.AutoDetectInterfaceControl(int32(fd))
+			return
+		}
+		if netHandle != 0 {
+			_ = C.bind_fd_to_net(C.uint64_t(netHandle), C.int(fd))
+		}
+	}); err != nil {
+		return err
+	}
+	return innerErr
+}
+
 func init() {
 	if os.Getenv("SSL_CERT_DIR") == "" {
 		_ = os.Setenv("SSL_CERT_DIR", "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts")
@@ -260,25 +335,23 @@ func init() {
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			servers := getResolverDnsList()
+			dialProto := "udp"
+			if strings.HasPrefix(network, "tcp") {
+				dialProto = "tcp"
+			}
 			var lastErr error
 			for _, host := range servers {
 				dialCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-				d := &net.Dialer{Timeout: 1500 * time.Millisecond}
-				conn, err := d.DialContext(dialCtx, network, net.JoinHostPort(host, "53"))
+				d := &net.Dialer{
+					Timeout: 1500 * time.Millisecond,
+					Control: protectActiveSocketControl,
+				}
+				conn, err := d.DialContext(dialCtx, dialProto, net.JoinHostPort(host, "53"))
 				cancel()
 				if err == nil {
 					return conn, nil
 				}
 				lastErr = err
-				if strings.HasPrefix(network, "udp") {
-					tcpCtx, tcpCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-					connTcp, errTcp := d.DialContext(tcpCtx, "tcp", net.JoinHostPort(host, "53"))
-					tcpCancel()
-					if errTcp == nil {
-						return connTcp, nil
-					}
-					lastErr = errTcp
-				}
 			}
 			if lastErr != nil {
 				return nil, lastErr
@@ -329,19 +402,22 @@ func updateGoResolver(dns []string) {
 	resolverMu.Unlock()
 }
 
-func goString(env *C.JNIEnv, js C.jstring) string {
-	c := C.jstr_to_cstr(env, js)
-	if c == nil {
+func goBytesString(env *C.JNIEnv, arr C.jbyteArray) string {
+	var n C.int
+	p := C.jbytes_to_buf(env, arr, &n)
+	if p == nil || n <= 0 {
 		return ""
 	}
-	defer C.release_cstr(env, js, c)
-	return C.GoString(c)
+	defer C.free(unsafe.Pointer(p))
+	return C.GoStringN(p, n)
 }
 
-func jString(env *C.JNIEnv, s string) C.jstring {
-	c := C.CString(s)
-	defer C.free(unsafe.Pointer(c))
-	return C.cstr_to_jstr(env, c)
+func jBytesString(env *C.JNIEnv, s string) C.jbyteArray {
+	if len(s) == 0 {
+		return C.bytes_to_jbytes(env, nil, 0)
+	}
+	b := []byte(s)
+	return C.bytes_to_jbytes(env, (*C.char)(unsafe.Pointer(&b[0])), C.int(len(b)))
 }
 
 type ambiLocalDNS struct {
@@ -520,6 +596,11 @@ func (p *ambiPlatform) AutoDetectInterfaceControl(fd int32) error {
 func (p *ambiPlatform) OpenTun(_ libbox.TunOptions) (int32, error) {
 	p.mu.Lock()
 	fd := p.tunFd
+	if fd >= 0 && !p.tunTaken {
+		p.tunTaken = true
+	} else {
+		fd = -1
+	}
 	p.mu.Unlock()
 	if fd < 0 {
 		return -1, errors.New("tun file descriptor is not provided")
@@ -685,16 +766,16 @@ func parseCsvNonEmpty(csv string) []string {
 	return out
 }
 
-//export Java_com_ambi_vpn_engine_NativeSingbox_nativeInit
-func Java_com_ambi_vpn_engine_NativeSingbox_nativeInit(
+//export Java_com_ambi_vpn_engine_NativeSingbox_nativeInitBytes
+func Java_com_ambi_vpn_engine_NativeSingbox_nativeInitBytes(
 	env *C.JNIEnv,
 	clazz C.jclass,
-	jWorkingDir C.jstring,
-	jTempDir C.jstring,
-) C.jstring {
+	jWorkingDir C.jbyteArray,
+	jTempDir C.jbyteArray,
+) C.jbyteArray {
 	C.init_jni_bridge(env)
-	workDir := goString(env, jWorkingDir)
-	tempDir := goString(env, jTempDir)
+	workDir := goBytesString(env, jWorkingDir)
+	tempDir := goBytesString(env, jTempDir)
 
 	err := libbox.Setup(&libbox.SetupOptions{
 		BasePath:        workDir,
@@ -703,26 +784,26 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeInit(
 		FixAndroidStack: true,
 	})
 	if err != nil {
-		return jString(env, "ERR:"+err.Error())
+		return jBytesString(env, "ERR:"+err.Error())
 	}
-	return jString(env, Cconst.Version)
+	return jBytesString(env, Cconst.Version)
 }
 
-//export Java_com_ambi_vpn_engine_NativeSingbox_nativeUpdateDefaultInterface
-func Java_com_ambi_vpn_engine_NativeSingbox_nativeUpdateDefaultInterface(
+//export Java_com_ambi_vpn_engine_NativeSingbox_nativeUpdateDefaultInterfaceBytes
+func Java_com_ambi_vpn_engine_NativeSingbox_nativeUpdateDefaultInterfaceBytes(
 	env *C.JNIEnv,
 	clazz C.jclass,
-	jIfName C.jstring,
+	jIfName C.jbyteArray,
 	jIfIndex C.jint,
-	jCidrsCsv C.jstring,
-	jDnsCsv C.jstring,
+	jCidrsCsv C.jbyteArray,
+	jDnsCsv C.jbyteArray,
 	jMetered C.jboolean,
 	jNetHandle C.jlong,
 ) {
-	ifName := strings.TrimSpace(goString(env, jIfName))
+	ifName := strings.TrimSpace(goBytesString(env, jIfName))
 	ifIndex := int32(jIfIndex)
-	cidrs := parseValidCidrs(goString(env, jCidrsCsv))
-	dns := parseCsvNonEmpty(goString(env, jDnsCsv))
+	cidrs := parseValidCidrs(goBytesString(env, jCidrsCsv))
+	dns := parseCsvNonEmpty(goBytesString(env, jDnsCsv))
 	metered := jMetered == C.JNI_TRUE
 	var netHandle uint64
 	if jNetHandle > 0 {
@@ -731,8 +812,7 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeUpdateDefaultInterface(
 
 	updateGoResolver(dns)
 
-	svcMu.Lock()
-	cachedIface = ifaceSnapshot{
+	snap := ifaceSnapshot{
 		name:      ifName,
 		index:     ifIndex,
 		cidrs:     cidrs,
@@ -740,12 +820,15 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeUpdateDefaultInterface(
 		metered:   metered,
 		netHandle: netHandle,
 	}
+
+	svcMu.Lock()
+	cachedIface = snap
 	plat := activePlat
 	svcMu.Unlock()
 
 	if plat != nil {
 		plat.mu.Lock()
-		plat.iface = cachedIface
+		plat.iface = snap
 		listener := plat.ifListener
 		plat.mu.Unlock()
 		if listener != nil {
@@ -754,20 +837,34 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeUpdateDefaultInterface(
 	}
 }
 
-//export Java_com_ambi_vpn_engine_NativeSingbox_nativeStart
-func Java_com_ambi_vpn_engine_NativeSingbox_nativeStart(
+//export Java_com_ambi_vpn_engine_NativeSingbox_nativeStartBytes
+func Java_com_ambi_vpn_engine_NativeSingbox_nativeStartBytes(
 	env *C.JNIEnv,
 	clazz C.jclass,
-	jConfigJson C.jstring,
+	jConfigJson C.jbyteArray,
 	jTunFd C.jint,
-	jLogPath C.jstring,
-) C.jstring {
-	C.init_jni_bridge(env)
-	cfgJson := goString(env, jConfigJson)
-	tunFd := int32(jTunFd)
-	logPath := strings.TrimSpace(goString(env, jLogPath))
+	jLogPath C.jbyteArray,
+) C.jbyteArray {
+	opMu.Lock()
+	defer opMu.Unlock()
 
-	stopActiveSingbox()
+	C.init_jni_bridge(env)
+	cfgJson := goBytesString(env, jConfigJson)
+	rawTunFd := int(jTunFd)
+	logPath := strings.TrimSpace(goBytesString(env, jLogPath))
+
+	stopActiveSingboxLocked()
+
+	// Duplicate TUN fd so libbox owns its own fd independent of Android ParcelFileDescriptor.
+	tunFd := int32(-1)
+	if rawTunFd >= 0 {
+		dupFd, err := syscall.Dup(rawTunFd)
+		if err != nil {
+			return jBytesString(env, "dup tun fd failed: "+err.Error())
+		}
+		syscall.CloseOnExec(dupFd)
+		tunFd = int32(dupFd)
+	}
 
 	var logFile *os.File
 	if logPath != "" {
@@ -787,19 +884,33 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeStart(
 		iface:   snap,
 	}
 
+	cleanupUnused := func() {
+		plat.mu.Lock()
+		unusedFd := int32(-1)
+		if plat.tunFd >= 0 && !plat.tunTaken {
+			unusedFd = plat.tunFd
+			plat.tunFd = -1
+		}
+		f := plat.logFile
+		plat.logFile = nil
+		plat.mu.Unlock()
+		if unusedFd >= 0 {
+			_ = syscall.Close(int(unusedFd))
+		}
+		if f != nil {
+			_ = f.Close()
+		}
+	}
+
 	svc, err := libbox.NewService(cfgJson, plat)
 	if err != nil {
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		return jString(env, err.Error())
+		cleanupUnused()
+		return jBytesString(env, err.Error())
 	}
 	if err := svc.Start(); err != nil {
 		_ = svc.Close()
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		return jString(env, err.Error())
+		cleanupUnused()
+		return jBytesString(env, err.Error())
 	}
 
 	svcMu.Lock()
@@ -807,10 +918,10 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeStart(
 	activePlat = plat
 	svcMu.Unlock()
 
-	return jString(env, "")
+	return jBytesString(env, "")
 }
 
-func stopActiveSingbox() string {
+func stopActiveSingboxLocked() string {
 	svcMu.Lock()
 	svc := activeSvc
 	plat := activePlat
@@ -829,7 +940,15 @@ func stopActiveSingbox() string {
 		f := plat.logFile
 		plat.logFile = nil
 		plat.ifListener = nil
+		unusedFd := int32(-1)
+		if plat.tunFd >= 0 && !plat.tunTaken {
+			unusedFd = plat.tunFd
+			plat.tunFd = -1
+		}
 		plat.mu.Unlock()
+		if unusedFd >= 0 {
+			_ = syscall.Close(int(unusedFd))
+		}
 		if f != nil {
 			_ = f.Close()
 		}
@@ -838,9 +957,11 @@ func stopActiveSingbox() string {
 	return errStr
 }
 
-//export Java_com_ambi_vpn_engine_NativeSingbox_nativeStop
-func Java_com_ambi_vpn_engine_NativeSingbox_nativeStop(env *C.JNIEnv, clazz C.jclass) C.jstring {
-	return jString(env, stopActiveSingbox())
+//export Java_com_ambi_vpn_engine_NativeSingbox_nativeStopBytes
+func Java_com_ambi_vpn_engine_NativeSingbox_nativeStopBytes(env *C.JNIEnv, clazz C.jclass) C.jbyteArray {
+	opMu.Lock()
+	defer opMu.Unlock()
+	return jBytesString(env, stopActiveSingboxLocked())
 }
 
 //export Java_com_ambi_vpn_engine_NativeSingbox_nativeIsRunning
@@ -854,9 +975,9 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeIsRunning(env *C.JNIEnv, clazz
 	return C.JNI_FALSE
 }
 
-//export Java_com_ambi_vpn_engine_NativeSingbox_nativeVersion
-func Java_com_ambi_vpn_engine_NativeSingbox_nativeVersion(env *C.JNIEnv, clazz C.jclass) C.jstring {
-	return jString(env, Cconst.Version)
+//export Java_com_ambi_vpn_engine_NativeSingbox_nativeVersionBytes
+func Java_com_ambi_vpn_engine_NativeSingbox_nativeVersionBytes(env *C.JNIEnv, clazz C.jclass) C.jbyteArray {
+	return jBytesString(env, Cconst.Version)
 }
 
 func main() {}

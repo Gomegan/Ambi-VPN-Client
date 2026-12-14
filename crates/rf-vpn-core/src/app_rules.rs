@@ -1,29 +1,12 @@
 use crate::models::{AppMatchKind, AppRuleEntry, AppState, RoutePolicy};
 use crate::singbox_gen::random_hex;
+use crate::win_util::{query_process_image_path, OwnedHandle};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
-};
-
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,23 +96,6 @@ fn utf16_z_to_string(slice: &[u16]) -> String {
     String::from_utf16_lossy(&slice[..end]).trim().to_string()
 }
 
-fn query_process_image_path(pid: u32) -> Option<String> {
-    unsafe {
-        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let guard = OwnedHandle(raw);
-        let mut buf = vec![0u16; 1024];
-        let mut len = buf.len() as u32;
-        QueryFullProcessImageNameW(guard.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
-            .ok()?;
-        let s = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
-        if s.is_empty() {
-            None
-        } else {
-            Some(s)
-        }
-    }
-}
-
 pub fn friendly_exe_display_name(exe_name: &str) -> String {
     match exe_name.to_ascii_lowercase().as_str() {
         "chrome.exe" => "Google Chrome".to_string(),
@@ -215,15 +181,17 @@ pub fn list_running_processes() -> Result<Vec<RunningProcessInfo>, String> {
             let exe_name = utf16_z_to_string(&entry.szExeFile);
             if !exe_name.is_empty() {
                 let key = exe_name.to_ascii_lowercase();
-                let exe_path = query_process_image_path(pid);
                 if let Some(existing) = by_key.get_mut(&key) {
                     existing.instance_count += 1;
-                    if existing.exe_path.is_none() && exe_path.is_some() {
-                        existing.exe_path = exe_path;
-                        existing.is_system =
-                            is_system_process(&existing.exe_name, existing.exe_path.as_deref());
+                    if existing.exe_path.is_none() {
+                        if let Some(path) = query_process_image_path(pid) {
+                            existing.exe_path = Some(path);
+                            existing.is_system =
+                                is_system_process(&existing.exe_name, existing.exe_path.as_deref());
+                        }
                     }
                 } else {
+                    let exe_path = query_process_image_path(pid);
                     let is_sys = is_system_process(&exe_name, exe_path.as_deref());
                     by_key.insert(
                         key,
@@ -276,13 +244,13 @@ pub fn build_folder_regex_from_str(raw_dir: &str) -> Result<(String, String), St
         .trim_end_matches('\\')
         .to_string();
 
-    if cleaned.is_empty() {
-        return Err("Укажите папку программы".to_string());
+    if cleaned.is_empty() || cleaned.chars().any(|c| c.is_control()) {
+        return Err("Укажите корректную папку программы".to_string());
     }
 
     let is_drive_only =
         cleaned.len() == 2 && cleaned.as_bytes()[0].is_ascii_alphabetic() && cleaned.as_bytes()[1] == b':';
-    if is_drive_only || cleaned.starts_with(r"\\") && cleaned.matches('\\').count() < 3 {
+    if is_drive_only || (cleaned.starts_with(r"\\") && cleaned.matches('\\').count() < 3) {
         return Err(
             "Нельзя выбрать корневой диск целиком — выберите конкретную папку программы".to_string(),
         );
@@ -313,8 +281,15 @@ pub fn normalize_exe_input(raw_exe: &str, custom_label: Option<&str>) -> Result<
         .unwrap_or(&normalized)
         .trim()
         .to_string();
-    if exe_name.is_empty() || !exe_name.to_ascii_lowercase().ends_with(".exe") {
-        return Err("Нужен исполняемый файл с расширением .exe".to_string());
+    let stem_len = exe_name.len().saturating_sub(4);
+    let has_invalid_chars = exe_name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '*' | '?' | '<' | '>' | '|' | ':' | '"' | '/'));
+    if stem_len == 0
+        || has_invalid_chars
+        || !exe_name.to_ascii_lowercase().ends_with(".exe")
+    {
+        return Err("Нужен корректный исполняемый файл с расширением .exe".to_string());
     }
     let label = custom_label
         .map(|s| s.trim())

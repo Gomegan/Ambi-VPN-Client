@@ -19,18 +19,19 @@ use rf_vpn_core::paths::{read_control_file_checked, Paths};
 use rf_vpn_core::scanner::{probe_node_128kb, ScannerManager};
 use rf_vpn_core::singbox_gen::{
     allocate_runtime_ports, build_selector_plan_for_paths, generate_singbox_config_android,
-    load_or_create_clash_secret, SelectorPlan,
+    load_or_create_clash_secret, random_hex, SelectorPlan,
 };
 use rf_vpn_core::store::{
-    add_user_rule_domain, build_node_public_views, load_state, read_user_rule_domains,
-    remove_user_rule_domain, reset_user_rule_files_to_defaults, resolve_nodes_and_report_from_state,
-    resolve_nodes_from_state, save_state,
+    add_user_rule_domain, build_node_public_views, load_state, read_sanitized_log_tail,
+    read_user_rule_domains, remove_user_rule_domain, reset_user_rule_files_to_defaults,
+    resolve_nodes_and_report_from_state, resolve_nodes_from_state, sanitize_log_line, save_state,
 };
 use rf_vpn_core::subscriptions::{
-    apply_fetched_userinfo, fetch_subscription_with_fallback, normalize_ua_profile,
-    percent_decode_raw, resolve_subscription_input, sanitize_header_str, SubscriptionFetchOptions,
+    apply_fetched_userinfo, apply_refreshed_userinfo, fetch_subscription_with_fallback,
+    normalize_ua_profile, percent_decode_raw, resolve_subscription_input, sanitize_header_str,
+    SubscriptionFetchOptions,
 };
-use rf_vpn_core::xray_gen::generate_xray_config;
+use rf_vpn_core::xray_gen::generate_xray_config_with_options;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -143,6 +144,8 @@ enum ApiCommand {
         custom_ua: String,
         #[serde(default)]
         force_reserve: Option<bool>,
+        #[serde(default)]
+        allow_http: bool,
     },
     UpdateSubscriptionMeta {
         id: String,
@@ -161,6 +164,8 @@ enum ApiCommand {
     },
     ImportDeeplink {
         input: String,
+        #[serde(default)]
+        allow_http: bool,
     },
     SetRoutePolicy {
         policy: RoutePolicy,
@@ -190,6 +195,8 @@ enum ApiCommand {
         auto_update_subscriptions: Option<bool>,
         #[serde(default)]
         sub_update_interval_hours: Option<u32>,
+        #[serde(default)]
+        allow_insecure_tls: Option<bool>,
     },
     UpdateGeoRules,
     StartScan {
@@ -282,181 +289,8 @@ fn normalize_hwid(raw: &str) -> Result<String, String> {
     Ok(cleaned)
 }
 
-fn strip_ansi_csi(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for n in chars.by_ref() {
-                    if n.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn looks_like_uuid(slice: &str) -> bool {
-    if slice.len() < 36 {
-        return false;
-    }
-    let bytes = slice.as_bytes();
-    for (idx, &b) in bytes[..36].iter().enumerate() {
-        if matches!(idx, 8 | 13 | 18 | 23) {
-            if b != b'-' {
-                return false;
-            }
-        } else if !b.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    slice
-        .as_bytes()
-        .get(36)
-        .map(|b| !b.is_ascii_hexdigit())
-        .unwrap_or(true)
-}
-
-fn sanitize_log_line(line: &str) -> String {
-    let plain = strip_ansi_csi(line);
-    let mut out = String::with_capacity(plain.len());
-    let mut i = 0usize;
-    let bytes = plain.as_bytes();
-
-    while i < bytes.len() {
-        let rest = &plain[i..];
-        let rest_low = rest.to_ascii_lowercase();
-
-        if rest_low.starts_with("bearer ") {
-            out.push_str("Bearer [REDACTED]");
-            i += 7;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            continue;
-        }
-
-        let matched_proxy_scheme = [
-            "vless://",
-            "vmess://",
-            "trojan://",
-            "hysteria2://",
-            "hy2://",
-            "shadowsocks://",
-            "ss://",
-            "socks5://",
-            "socks://",
-            "tuic://",
-        ]
-        .iter()
-        .find(|&&sch| rest_low.starts_with(sch));
-
-        if let Some(&sch) = matched_proxy_scheme {
-            out.push_str(sch);
-            out.push_str("[REDACTED]");
-            i += sch.len();
-            while i < bytes.len()
-                && bytes[i].is_ascii()
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b'"' | b'\'' | b',' | b')' | b']' | b'}')
-            {
-                i += 1;
-            }
-            continue;
-        }
-
-        if rest_low.starts_with("https://") || rest_low.starts_with("http://") {
-            let is_local = rest_low.starts_with("http://127.0.0.1")
-                || rest_low.starts_with("http://localhost");
-            let mut end = i;
-            while end < bytes.len()
-                && bytes[end].is_ascii()
-                && !bytes[end].is_ascii_whitespace()
-                && !matches!(bytes[end], b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b'}')
-            {
-                end += 1;
-            }
-            if is_local {
-                let uri = &plain[i..end];
-                if let Some((before_q, _)) = uri.split_once('?') {
-                    out.push_str(before_q);
-                    out.push_str("?[REDACTED]");
-                } else {
-                    out.push_str(uri);
-                }
-            } else {
-                out.push_str("[REDACTED_URL]");
-            }
-            i = end;
-            continue;
-        }
-
-        if rest_low.starts_with("secret=")
-            || rest_low.starts_with("token=")
-            || rest_low.starts_with("password=")
-            || rest_low.starts_with("user=")
-        {
-            let eq = rest.find('=').unwrap_or(0) + 1;
-            out.push_str(&rest[..eq]);
-            out.push_str("[REDACTED]");
-            i += eq;
-            while i < bytes.len()
-                && bytes[i].is_ascii()
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b'&' | b'"' | b'\'' | b',' | b')')
-            {
-                i += 1;
-            }
-            continue;
-        }
-
-        if rest_low.starts_with("id:") {
-            out.push_str("id:[REDACTED]");
-            i += 3;
-            while i < bytes.len()
-                && bytes[i].is_ascii()
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b'"' | b'\'' | b',' | b')' | b']' | b'}')
-            {
-                i += 1;
-            }
-            continue;
-        }
-
-        if looks_like_uuid(rest) {
-            out.push_str("[REDACTED_UUID]");
-            i += 36;
-            continue;
-        }
-
-        if let Some(ch) = rest.chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-
-    out
-}
-
 fn read_tail_sanitized(path: &Path, max_lines: usize) -> String {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return String::new();
-    };
-    let lines: Vec<&str> = raw.lines().collect();
-    let start = lines.len().saturating_sub(max_lines.max(1));
-    lines[start..]
-        .iter()
-        .map(|l| sanitize_log_line(l))
-        .collect::<Vec<_>>()
-        .join("\n")
+    read_sanitized_log_tail(path, max_lines, 256 * 1024)
 }
 
 fn sub_public_view(sub: &SubscriptionEntry) -> SubscriptionPublicView {
@@ -467,7 +301,7 @@ fn sub_public_view(sub: &SubscriptionEntry) -> SubscriptionPublicView {
         node_count: sub.node_count,
         updated_at: sub.updated_at,
         last_via: sub.last_via.clone(),
-        last_error: sub.last_error.clone(),
+        last_error: sub.last_error.as_deref().map(sanitize_log_line),
         ua_profile: sub.ua_profile.clone(),
         custom_ua: sub.custom_ua.clone(),
         priority: sub.priority,
@@ -622,6 +456,7 @@ impl AndroidCore {
                     .or_else(|| p.auto_ai_tags.first().cloned())
                     .or(p.best_eu_tag)
             });
+        let has_insecure_nodes = resolved_raw.iter().any(|n| n.insecure_tls);
         let nodes = build_node_public_views(&resolved_raw, &state);
 
         let subs: Vec<SubscriptionPublicView> =
@@ -643,6 +478,8 @@ impl AndroidCore {
             "autoConnectOnLaunch": state.auto_connect_on_launch,
             "autoUpdateSubscriptions": state.auto_update_subscriptions,
             "subUpdateIntervalHours": state.sub_update_interval_hours,
+            "allowInsecureTls": state.allow_insecure_tls,
+            "hasInsecureNodes": has_insecure_nodes,
             "selectedMainTag": state.selected_main_tag,
             "selectedBypassTag": state.selected_bypass_tag,
             "selectedAiTag": state.selected_ai_tag,
@@ -734,8 +571,12 @@ impl AndroidCore {
                         state.direct_dns.trim()
                     };
 
-                    let (xray_routes, has_xray_bridge) =
-                        match generate_xray_config(&nodes, ports.xray_bridge_port, direct_dns) {
+                    let (xray_routes, has_xray_bridge) = match generate_xray_config_with_options(
+                        &nodes,
+                        ports.xray_bridge_port,
+                        direct_dns,
+                        state.allow_insecure_tls,
+                    ) {
                             Some((xray_json, routes)) => {
                                 let text = serde_json::to_string_pretty(&xray_json)
                                     .map_err(|e| format!("Ошибка сериализации xray.json: {e}"))?;
@@ -875,7 +716,7 @@ impl AndroidCore {
                 scenario_override,
             } => {
                 let live = live_ctrl_exists(&self.paths);
-                let plan_opt = {
+                let (next_state, plan_opt) = {
                     let _g = lock_or_recover(&self.state_lock);
                     let mut s = load_state(&self.paths);
                     if let Some(sc) = scenario_override {
@@ -917,18 +758,30 @@ impl AndroidCore {
                         s.selected_main_tag = None;
                         s.selected_bypass_tag = None;
                     }
-                    let plan = if live {
+                    if live {
                         let p = build_selector_plan_for_paths(&self.paths, &nodes, &s)?;
                         validate_bypass_plan_available(&nodes, &s, &p)?;
-                        Some(p)
+                        (
+                            Some((
+                                s.active_scenario,
+                                s.selected_main_tag.clone(),
+                                s.selected_bypass_tag.clone(),
+                            )),
+                            Some(p),
+                        )
                     } else {
-                        None
-                    };
-                    save_state(&self.paths, &s)?;
-                    plan
+                        save_state(&self.paths, &s)?;
+                        (None, None)
+                    }
                 };
-                if let Some(plan) = plan_opt {
+                if let (Some((active_sc, sel_main, sel_bypass)), Some(plan)) = (next_state, plan_opt) {
                     self.apply_plan_if_live(&plan)?;
+                    let _g = lock_or_recover(&self.state_lock);
+                    let mut s = load_state(&self.paths);
+                    s.active_scenario = active_sc;
+                    s.selected_main_tag = sel_main;
+                    s.selected_bypass_tag = sel_bypass;
+                    save_state(&self.paths, &s)?;
                 }
                 self.build_snapshot(live)
             }
@@ -954,17 +807,20 @@ impl AndroidCore {
                             );
                         }
                     }
-                    s.selected_ai_tag = tag;
-                    let plan = if live {
+                    s.selected_ai_tag = tag.clone();
+                    if live {
                         Some(build_selector_plan_for_paths(&self.paths, &nodes, &s)?)
                     } else {
+                        save_state(&self.paths, &s)?;
                         None
-                    };
-                    save_state(&self.paths, &s)?;
-                    plan
+                    }
                 };
                 if let Some(plan) = plan_opt {
                     self.apply_plan_if_live(&plan)?;
+                    let _g = lock_or_recover(&self.state_lock);
+                    let mut s = load_state(&self.paths);
+                    s.selected_ai_tag = tag;
+                    save_state(&self.paths, &s)?;
                 }
                 self.build_snapshot(live)
             }
@@ -987,6 +843,7 @@ impl AndroidCore {
                 ua_profile,
                 custom_ua,
                 force_reserve,
+                allow_http,
             } => self.add_subscription_inner(
                 name,
                 source_type,
@@ -994,6 +851,7 @@ impl AndroidCore {
                 ua_profile,
                 custom_ua,
                 force_reserve,
+                allow_http,
             ),
             ApiCommand::UpdateSubscriptionMeta {
                 id,
@@ -1043,17 +901,28 @@ impl AndroidCore {
                 self.build_snapshot(false)
             }
             ApiCommand::RefreshAllSubscriptions => {
-                let ids: Vec<String> = {
+                let subs_to_refresh: Vec<(String, String)> = {
                     let _g = lock_or_recover(&self.state_lock);
                     load_state(&self.paths)
                         .subscriptions
                         .into_iter()
                         .filter(|s| s.source_type == "url" && s.url.is_some())
-                        .map(|s| s.id)
+                        .map(|s| (s.id, s.name))
                         .collect()
                 };
-                for id in ids {
-                    let _ = self.refresh_subscription_inner(&id);
+                let mut ok_count = 0usize;
+                let mut failures: Vec<String> = Vec::new();
+                for (id, name) in subs_to_refresh {
+                    match self.refresh_subscription_inner(&id) {
+                        Ok(()) => ok_count += 1,
+                        Err(e) => failures.push(format!("{name}: {e}")),
+                    }
+                }
+                if ok_count == 0 && !failures.is_empty() {
+                    return Err(format!(
+                        "Не удалось обновить подписки: {}",
+                        failures.join("; ")
+                    ));
                 }
                 self.build_snapshot(false)
             }
@@ -1069,7 +938,7 @@ impl AndroidCore {
                 drop(_g);
                 self.build_snapshot(false)
             }
-            ApiCommand::ImportDeeplink { input } => {
+            ApiCommand::ImportDeeplink { input, allow_http } => {
                 if looks_like_raw_proxy_payload(&input) {
                     let name = extract_raw_proxy_title(&input)
                         .unwrap_or_else(|| "Импорт узлов".to_string());
@@ -1080,12 +949,11 @@ impl AndroidCore {
                         "happ".to_string(),
                         String::new(),
                         None,
+                        allow_http,
                     );
                 }
                 let resolved = resolve_subscription_input(&input)?;
-                let name = resolved
-                    .suggested_name
-                    .unwrap_or_else(|| "Подписка".to_string());
+                let name = resolved.suggested_name.unwrap_or_default();
                 let ua_profile = if resolved.from_incy_crypt {
                     "incy".to_string()
                 } else {
@@ -1098,6 +966,7 @@ impl AndroidCore {
                     ua_profile,
                     String::new(),
                     None,
+                    allow_http,
                 )
             }
             ApiCommand::SetRoutePolicy { policy } => {
@@ -1158,6 +1027,7 @@ impl AndroidCore {
                 auto_connect_on_launch,
                 auto_update_subscriptions,
                 sub_update_interval_hours,
+                allow_insecure_tls,
             } => {
                 let valid_dns = validate_ipv4_dns(&direct_dns)?;
                 let valid_hwid = match device_hwid {
@@ -1181,6 +1051,9 @@ impl AndroidCore {
                 }
                 if let Some(hours) = sub_update_interval_hours {
                     s.sub_update_interval_hours = hours.clamp(1, 168);
+                }
+                if let Some(allow_insecure) = allow_insecure_tls {
+                    s.allow_insecure_tls = allow_insecure;
                 }
                 save_state(&self.paths, &s)?;
                 drop(_g);
@@ -1281,11 +1154,14 @@ impl AndroidCore {
             }
             ApiCommand::ReadDiagnostics { max_lines } => {
                 let ctrl = read_control_file_checked(&self.paths);
-                let _g = lock_or_recover(&self.state_lock);
-                let st = load_state(&self.paths);
-                let (resolved_nodes, _, unsupported_reasons) =
-                    resolve_nodes_and_report_from_state(&self.paths, &st)
-                        .unwrap_or_else(|_| (Vec::new(), false, Vec::new()));
+                let (st, resolved_nodes, unsupported_reasons) = {
+                    let _g = lock_or_recover(&self.state_lock);
+                    let st = load_state(&self.paths);
+                    let (resolved_nodes, _, unsupported_reasons) =
+                        resolve_nodes_and_report_from_state(&self.paths, &st)
+                            .unwrap_or_else(|_| (Vec::new(), false, Vec::new()));
+                    (st, resolved_nodes, unsupported_reasons)
+                };
                 let tunnel_live = ctrl.as_ref().is_some_and(|c| is_local_port_open(c.clash_port));
                 let singbox_log = read_tail_sanitized(&self.paths.singbox_log, max_lines);
                 let xray_log = read_tail_sanitized(&self.paths.xray_log, max_lines);
@@ -1424,13 +1300,13 @@ impl AndroidCore {
                             ));
                         }
                         if let Some(doh) = wd.get("dohSummary").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                            watchdog_lines.push(format!("Xray DoH probe: {doh}"));
+                            watchdog_lines.push(format!("Xray DoH probe: {}", sanitize_log_line(doh)));
                         }
                         if let Some(p128) = wd.get("last128kb").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                            watchdog_lines.push(format!("Проба 128 КБ: {p128}"));
+                            watchdog_lines.push(format!("Проба 128 КБ: {}", sanitize_log_line(p128)));
                         }
                         if let Some(dem) = wd.get("demoted").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                            watchdog_lines.push(format!("Пониженные узлы (30м): {dem}"));
+                            watchdog_lines.push(format!("Пониженные узлы (30м): {}", sanitize_log_line(dem)));
                         }
                         if let Some(arr) = wd.get("udpTimeline").and_then(|v| v.as_array()) {
                             for item in arr {
@@ -1456,8 +1332,11 @@ impl AndroidCore {
                     unsupported_reasons.len()
                 ));
                 if !unsupported_reasons.is_empty() {
-                    let preview: Vec<&str> =
-                        unsupported_reasons.iter().take(4).map(String::as_str).collect();
+                    let preview: Vec<String> = unsupported_reasons
+                        .iter()
+                        .take(4)
+                        .map(|s| sanitize_log_line(s))
+                        .collect();
                     extra_sections.push(format!("Пропущено при парсинге: {}", preview.join("; ")));
                 }
                 extra_sections.extend(live_route_lines);
@@ -1508,6 +1387,7 @@ impl AndroidCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_subscription_inner(
         &self,
         name: String,
@@ -1516,6 +1396,7 @@ impl AndroidCore {
         ua_profile: String,
         custom_ua: String,
         force_reserve: Option<bool>,
+        allow_http: bool,
     ) -> Result<Value, String> {
         let norm_ua = normalize_ua_profile(&ua_profile);
         let clean_custom_ua = sanitize_header_str(&custom_ua);
@@ -1539,6 +1420,18 @@ impl AndroidCore {
             && !looks_like_raw_proxy_payload(&clean_input);
         let entry = if is_url {
             let resolved = resolve_subscription_input(&clean_input)?;
+            if resolved
+                .fetch_url
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("http://")
+                && !allow_http
+            {
+                return Err(
+                    "HTTP_CONFIRM_REQUIRED:Ссылка подписки использует незашифрованный HTTP. Токен подписки и HWID будут переданы без шифрования. Подтвердите добавление, если доверяете источнику."
+                        .to_string(),
+                );
+            }
             let fetch_ua = if resolved.from_incy_crypt && norm_ua == "happ" {
                 "incy".to_string()
             } else {
@@ -1629,9 +1522,8 @@ impl AndroidCore {
         self.build_snapshot(false)
     }
 
-    fn next_sub_suffix(&self) -> usize {
-        let _g = lock_or_recover(&self.state_lock);
-        load_state(&self.paths).subscriptions.len() + 1
+    fn next_sub_suffix(&self) -> String {
+        random_hex(4)
     }
 
     fn refresh_subscription_inner(&self, id: &str) -> Result<(), String> {
@@ -1686,7 +1578,7 @@ impl AndroidCore {
                 if let Some(hours) = fetched.update_interval_hours {
                     sub.update_interval_hours = Some(hours);
                 }
-                apply_fetched_userinfo(sub, fetched.userinfo);
+                apply_refreshed_userinfo(sub, fetched.userinfo);
                 save_state(&self.paths, &s)?;
                 Ok(())
             }
@@ -1737,11 +1629,19 @@ pub fn handle_command_json(req_json: &str) -> String {
     core.handle_command_json(req_json)
 }
 
-fn new_jstring_or_empty(env: &mut JNIEnv<'_>, text: &str) -> jstring {
-    match env.new_string(text) {
-        Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+fn new_jstring_or_fallback(env: &mut JNIEnv<'_>, text: &str) -> jstring {
+    if let Ok(s) = env.new_string(text) {
+        return s.into_raw();
     }
+    let _ = env.exception_clear();
+    if let Ok(s) = env.new_string(r#"{"ok":false,"error":"Ошибка кодирования ответа ядра"}"#)
+    {
+        return s.into_raw();
+    }
+    let _ = env.exception_clear();
+    env.new_string("")
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -1750,21 +1650,24 @@ pub extern "system" fn Java_com_ambi_vpn_core_AmbiCoreBridge_nativeInit(
     _class: JClass<'_>,
     data_root: JString<'_>,
 ) -> jstring {
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let dir_str: String = env
-            .get_string(&data_root)
-            .map(|s| s.into())
-            .map_err(|e| format!("JNI get_string failed: {e}"))?;
-        let snap = init_core(&PathBuf::from(dir_str))?;
-        Ok::<Value, String>(snap)
-    }));
-
-    let payload = match res {
-        Ok(Ok(data)) => json!({ "ok": true, "data": data }).to_string(),
-        Ok(Err(err)) => json!({ "ok": false, "error": err }).to_string(),
-        Err(_) => json!({ "ok": false, "error": "Panic inside AmbiCore nativeInit" }).to_string(),
-    };
-    new_jstring_or_empty(&mut env, &payload)
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dir_str: String = match env.get_string(&data_root) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                let _ = env.exception_clear();
+                return json!({ "ok": false, "error": format!("JNI get_string failed: {e}") })
+                    .to_string();
+            }
+        };
+        match init_core(&PathBuf::from(dir_str)) {
+            Ok(data) => json!({ "ok": true, "data": data }).to_string(),
+            Err(err) => json!({ "ok": false, "error": err }).to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| {
+        r#"{"ok":false,"error":"Внутренняя ошибка инициализации AmbiCore"}"#.to_string()
+    });
+    new_jstring_or_fallback(&mut env, &payload)
 }
 
 #[no_mangle]
@@ -1773,22 +1676,21 @@ pub extern "system" fn Java_com_ambi_vpn_core_AmbiCoreBridge_nativeInvoke(
     _class: JClass<'_>,
     req_json: JString<'_>,
 ) -> jstring {
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let req_str: String = env
-            .get_string(&req_json)
-            .map(|s| s.into())
-            .map_err(|e| format!("JNI get_string failed: {e}"))?;
-        Ok::<String, String>(handle_command_json(&req_str))
-    }));
-
-    let payload = match res {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => json!({ "ok": false, "error": err }).to_string(),
-        Err(_) => {
-            json!({ "ok": false, "error": "Panic inside AmbiCore nativeInvoke" }).to_string()
-        }
-    };
-    new_jstring_or_empty(&mut env, &payload)
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let req_str: String = match env.get_string(&req_json) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                let _ = env.exception_clear();
+                return json!({ "ok": false, "error": format!("JNI get_string failed: {e}") })
+                    .to_string();
+            }
+        };
+        handle_command_json(&req_str)
+    }))
+    .unwrap_or_else(|_| {
+        r#"{"ok":false,"error":"Внутренняя ошибка выполнения команды AmbiCore"}"#.to_string()
+    });
+    new_jstring_or_fallback(&mut env, &payload)
 }
 
 #[cfg(test)]
@@ -1968,6 +1870,86 @@ mod tests {
         // Diagnostics includes non-empty reportText
         let diag = unwrap_ok(&core.handle_command_json(r#"{"cmd":"read_diagnostics"}"#));
         assert!(diag["reportText"].as_str().unwrap().contains("Диагностический отчёт"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enforces_http_confirmation_gate_and_allow_insecure_tls_setting() {
+        let tmp = std::env::temp_dir().join(format!("ambi_android_sec_{}", random_hex(4)));
+        let _ = fs::remove_dir_all(&tmp);
+        let core = AndroidCore::new(&tmp).expect("AndroidCore init");
+
+        // 1. Plaintext http:// subscription without allow_http must require explicit confirmation
+        let http_add: Value = serde_json::from_str(
+            &core.handle_command_json(
+                &json!({
+                    "cmd": "add_subscription",
+                    "name": "Insecure HTTP",
+                    "source_type": "url",
+                    "url_or_raw": "http://sub.example.invalid/feed",
+                    "ua_profile": "ambi",
+                    "custom_ua": ""
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(http_add["ok"], false);
+        assert!(
+            http_add["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("HTTP_CONFIRM_REQUIRED:"),
+            "expected HTTP_CONFIRM_REQUIRED gate, got: {:?}",
+            http_add
+        );
+
+        let http_deep: Value = serde_json::from_str(
+            &core.handle_command_json(
+                &json!({
+                    "cmd": "import_deeplink",
+                    "input": "http://sub.example.invalid/feed"
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(http_deep["ok"], false);
+        assert!(
+            http_deep["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("HTTP_CONFIRM_REQUIRED:"),
+            "expected HTTP_CONFIRM_REQUIRED gate on deeplink, got: {:?}",
+            http_deep
+        );
+
+        // 2. Importing a node with allowInsecure=1 sets hasInsecureNodes=true while allowInsecureTls stays false by default
+        let imp = unwrap_ok(
+            &core.handle_command_json(
+                &json!({
+                    "cmd": "import_deeplink",
+                    "input": "vless://11111111-1111-4111-8111-111111111111@de.example.invalid:443?security=tls&allowInsecure=1#DE"
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(imp["allowInsecureTls"], false);
+        assert_eq!(imp["hasInsecureNodes"], true);
+
+        // 3. Explicit update_settings opt-in flips allowInsecureTls
+        let upd = unwrap_ok(
+            &core.handle_command_json(
+                &json!({
+                    "cmd": "update_settings",
+                    "direct_dns": "77.88.8.8",
+                    "allow_insecure_tls": true
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(upd["allowInsecureTls"], true);
 
         let _ = fs::remove_dir_all(&tmp);
     }

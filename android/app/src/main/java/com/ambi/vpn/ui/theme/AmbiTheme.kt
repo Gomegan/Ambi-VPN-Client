@@ -72,7 +72,8 @@ object AmbiDimens {
     val RadiusToast = 10.dp
     val RadiusSegmentedTrack = 8.dp
     val RadiusSegmentedItem = 6.dp
-    val SquareBtnSize = 30.dp
+    val SquareBtnSize = 34.dp
+    val MinTouchTarget = 48.dp
 }
 
 fun TextStyle.ambiNum(): TextStyle = copy(

@@ -4,18 +4,18 @@ use crate::win_net::{
     flush_dns_cache, get_system_proxy_status, is_conflicting_vpn_adapter, list_up_ipv4_adapters,
     ActiveAdapterInfo,
 };
+use crate::win_util::{
+    query_process_image_path, query_process_image_path_handle, to_wide_null, OwnedHandle,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE,
-    WAIT_OBJECT_0,
+    GetLastError, ERROR_ACCESS_DENIED, ERROR_SERVICE_DOES_NOT_EXIST, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -27,9 +27,8 @@ use windows::Win32::System::Services::{
     SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE,
+    OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,7 +216,7 @@ pub fn is_foreign_vpn_core_exe(
     };
     let path_low = raw_path.replace('/', "\\").to_ascii_lowercase();
     let ambi_root_low = normalize_win_path(ambi_bin_root);
-    if !ambi_root_low.is_empty() && path_low.starts_with(&ambi_root_low) {
+    if !ambi_root_low.is_empty() && path_low.starts_with(&format!("{ambi_root_low}\\")) {
         return false;
     }
     FOREIGN_VPN_CORE_PATH_TOKENS
@@ -357,6 +356,130 @@ fn ensure_family<'a>(
     })
 }
 
+struct PrimaryProcessSpec {
+    exes: &'static [&'static str],
+    family: FamilyKey,
+    kind: ConflictKind,
+    title: &'static str,
+    services: &'static [&'static str],
+    stop_foreign_cores: bool,
+}
+
+const PRIMARY_PROCESS_SPECS: &[PrimaryProcessSpec] = &[
+    PrimaryProcessSpec {
+        exes: &["winws.exe", "winws2.exe"],
+        family: FamilyKey::Zapret,
+        kind: ConflictKind::AntiDpi,
+        title: "Обнаружен анти-DPI: Zapret",
+        services: &["zapret", "WinDivert", "WinDivert14"],
+        stop_foreign_cores: false,
+    },
+    PrimaryProcessSpec {
+        exes: &["goodbyedpi.exe"],
+        family: FamilyKey::GoodbyeDpi,
+        kind: ConflictKind::AntiDpi,
+        title: "Обнаружен анти-DPI: GoodbyeDPI",
+        services: &["GoodbyeDPI", "goodbyedpi", "WinDivert", "WinDivert14"],
+        stop_foreign_cores: false,
+    },
+    PrimaryProcessSpec {
+        exes: &["byedpi.exe", "ciadpi.exe"],
+        family: FamilyKey::ByeDpi,
+        kind: ConflictKind::AntiDpi,
+        title: "Обнаружен анти-DPI: ByeDPI",
+        services: &[],
+        stop_foreign_cores: false,
+    },
+    PrimaryProcessSpec {
+        exes: &["happ.exe"],
+        family: FamilyKey::Happ,
+        kind: ConflictKind::VpnProcess,
+        title: "Обнаружен другой VPN: Happ",
+        services: &["happd", "HappService", "Happ"],
+        stop_foreign_cores: true,
+    },
+    PrimaryProcessSpec {
+        exes: &["hiddify.exe", "hiddifycli.exe"],
+        family: FamilyKey::Hiddify,
+        kind: ConflictKind::VpnProcess,
+        title: "Обнаружен другой VPN: Hiddify",
+        services: &["HiddifyService"],
+        stop_foreign_cores: true,
+    },
+    PrimaryProcessSpec {
+        exes: &["v2rayn.exe"],
+        family: FamilyKey::V2rayN,
+        kind: ConflictKind::VpnProcess,
+        title: "Обнаружен другой VPN: v2rayN",
+        services: &[],
+        stop_foreign_cores: true,
+    },
+    PrimaryProcessSpec {
+        exes: &["nekobox.exe", "nekoray.exe", "nekobox_core.exe"],
+        family: FamilyKey::Nekoray,
+        kind: ConflictKind::VpnProcess,
+        title: "Обнаружен другой VPN: NekoBox / NekoRay",
+        services: &[],
+        stop_foreign_cores: true,
+    },
+    PrimaryProcessSpec {
+        exes: &["amneziavpn.exe", "amneziawg.exe"],
+        family: FamilyKey::Amnezia,
+        kind: ConflictKind::VpnProcess,
+        title: "Обнаружен другой VPN: AmneziaVPN",
+        services: &["AmneziaVPN-service", "AmneziaWG"],
+        stop_foreign_cores: true,
+    },
+    PrimaryProcessSpec {
+        exes: &["cloudflare warp.exe"],
+        family: FamilyKey::CloudflareWarp,
+        kind: ConflictKind::VpnProcess,
+        title: "Обнаружен другой VPN: Cloudflare WARP",
+        services: &["CloudflareWARP"],
+        stop_foreign_cores: false,
+    },
+    PrimaryProcessSpec {
+        exes: &["clash-verge.exe", "verge-mihomo.exe", "flclash.exe", "flclashcore.exe"],
+        family: FamilyKey::Clash,
+        kind: ConflictKind::VpnProcess,
+        title: "Обнаружен другой VPN: Clash Verge / FlClash",
+        services: &[],
+        stop_foreign_cores: true,
+    },
+    PrimaryProcessSpec {
+        exes: &["outline.exe", "tun2socks.exe"],
+        family: FamilyKey::Outline,
+        kind: ConflictKind::VpnProcess,
+        title: "Обнаружен другой VPN: Outline",
+        services: &[],
+        stop_foreign_cores: false,
+    },
+];
+
+struct CompanionDaemonSpec {
+    exe: &'static str,
+    family: FamilyKey,
+    services: &'static [&'static str],
+}
+
+const COMPANION_DAEMON_SPECS: &[CompanionDaemonSpec] = &[
+    CompanionDaemonSpec {
+        exe: "happd.exe",
+        family: FamilyKey::Happ,
+        services: &["happd", "HappService", "Happ"],
+    },
+    CompanionDaemonSpec {
+        exe: "amneziavpn-service.exe",
+        family: FamilyKey::Amnezia,
+        services: &["AmneziaVPN-service", "AmneziaWG"],
+    },
+    CompanionDaemonSpec {
+        exe: "warp-svc.exe",
+        family: FamilyKey::CloudflareWarp,
+        services: &["CloudflareWARP"],
+    },
+];
+
 pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictReport {
     let mut families: BTreeMap<FamilyKey, FamilyAccum> = BTreeMap::new();
     let ambi_bin_root = Path::new(&snapshot.ambi_bin_root);
@@ -384,7 +507,9 @@ pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictRepor
         acc.stop_foreign_vpn_cores |= foreign_core;
     }
 
-    // 2. Running Anti-DPI & conflicting VPN processes
+    // 2a. Primary Anti-DPI & conflicting VPN processes (defer companion daemons to pass 2b so
+    // Toolhelp32 PID ordering never prevents attaching happd/warp-svc/amneziavpn-service).
+    let mut deferred_daemons: Vec<(String, String, &CompanionDaemonSpec)> = Vec::new();
     for proc_info in &snapshot.processes {
         let exe_low = proc_info.exe_name.trim().to_ascii_lowercase();
         if is_foreign_vpn_core_exe(&exe_low, proc_info.exe_path.as_deref(), ambi_bin_root) {
@@ -416,162 +541,33 @@ pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictRepor
         if !ALLOWED_CONFLICT_PROCESSES.contains(&exe_low.as_str()) {
             continue;
         }
-        match exe_low.as_str() {
-            "winws.exe" | "winws2.exe" => {
-                let acc = ensure_family(
-                    &mut families,
-                    FamilyKey::Zapret,
-                    ConflictKind::AntiDpi,
-                    "Обнаружен анти-DPI: Zapret",
-                );
-                push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                acc.processes.insert(exe_low);
-                acc.services.insert("zapret".to_string());
-                acc.services.insert("WinDivert".to_string());
-                acc.services.insert("WinDivert14".to_string());
+        if let Some(spec) = PRIMARY_PROCESS_SPECS
+            .iter()
+            .find(|s| s.exes.contains(&exe_low.as_str()))
+        {
+            let acc = ensure_family(&mut families, spec.family, spec.kind, spec.title);
+            push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
+            acc.processes.insert(exe_low);
+            for svc in spec.services {
+                acc.services.insert((*svc).to_string());
             }
-            "goodbyedpi.exe" => {
-                let acc = ensure_family(
-                    &mut families,
-                    FamilyKey::GoodbyeDpi,
-                    ConflictKind::AntiDpi,
-                    "Обнаружен анти-DPI: GoodbyeDPI",
-                );
-                push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                acc.processes.insert(exe_low);
-                acc.services.insert("GoodbyeDPI".to_string());
-                acc.services.insert("goodbyedpi".to_string());
-                acc.services.insert("WinDivert".to_string());
-                acc.services.insert("WinDivert14".to_string());
+            acc.stop_foreign_vpn_cores |= spec.stop_foreign_cores;
+        } else if let Some(daemon) = COMPANION_DAEMON_SPECS
+            .iter()
+            .find(|d| d.exe == exe_low.as_str())
+        {
+            deferred_daemons.push((exe_low, proc_info.exe_name.clone(), daemon));
+        }
+    }
+
+    // 2b. Attach companion background daemons only when their family is actually active.
+    for (exe_low, exe_display, daemon) in deferred_daemons {
+        if let Some(acc) = families.get_mut(&daemon.family) {
+            push_unique_detail(&mut acc.details, format!("процесс {exe_display}"));
+            acc.processes.insert(exe_low);
+            for svc in daemon.services {
+                acc.services.insert((*svc).to_string());
             }
-            "byedpi.exe" | "ciadpi.exe" => {
-                let acc = ensure_family(
-                    &mut families,
-                    FamilyKey::ByeDpi,
-                    ConflictKind::AntiDpi,
-                    "Обнаружен анти-DPI: ByeDPI",
-                );
-                push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                acc.processes.insert(exe_low);
-            }
-            "happ.exe" => {
-                let acc = ensure_family(
-                    &mut families,
-                    FamilyKey::Happ,
-                    ConflictKind::VpnProcess,
-                    "Обнаружен другой VPN: Happ",
-                );
-                push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                acc.processes.insert(exe_low);
-                acc.services.insert("happd".to_string());
-                acc.services.insert("HappService".to_string());
-                acc.services.insert("Happ".to_string());
-                acc.stop_foreign_vpn_cores = true;
-            }
-            "happd.exe" => {
-                if let Some(acc) = families.get_mut(&FamilyKey::Happ) {
-                    push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                    acc.processes.insert(exe_low);
-                    acc.services.insert("happd".to_string());
-                    acc.services.insert("HappService".to_string());
-                    acc.services.insert("Happ".to_string());
-                }
-            }
-            "hiddify.exe" | "hiddifycli.exe" => {
-                let acc = ensure_family(
-                    &mut families,
-                    FamilyKey::Hiddify,
-                    ConflictKind::VpnProcess,
-                    "Обнаружен другой VPN: Hiddify",
-                );
-                push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                acc.processes.insert(exe_low);
-                acc.services.insert("HiddifyService".to_string());
-                acc.stop_foreign_vpn_cores = true;
-            }
-            "v2rayn.exe" => {
-                let acc = ensure_family(
-                    &mut families,
-                    FamilyKey::V2rayN,
-                    ConflictKind::VpnProcess,
-                    "Обнаружен другой VPN: v2rayN",
-                );
-                push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                acc.processes.insert(exe_low);
-                acc.stop_foreign_vpn_cores = true;
-            }
-            "nekobox.exe" | "nekoray.exe" | "nekobox_core.exe" => {
-                let acc = ensure_family(
-                    &mut families,
-                    FamilyKey::Nekoray,
-                    ConflictKind::VpnProcess,
-                    "Обнаружен другой VPN: NekoBox / NekoRay",
-                );
-                push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                acc.processes.insert(exe_low);
-                acc.stop_foreign_vpn_cores = true;
-            }
-            "amneziavpn.exe" | "amneziawg.exe" => {
-                let acc = ensure_family(
-                    &mut families,
-                    FamilyKey::Amnezia,
-                    ConflictKind::VpnProcess,
-                    "Обнаружен другой VPN: AmneziaVPN",
-                );
-                push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                acc.processes.insert(exe_low);
-                acc.services.insert("AmneziaVPN-service".to_string());
-                acc.services.insert("AmneziaWG".to_string());
-                acc.stop_foreign_vpn_cores = true;
-            }
-            "amneziavpn-service.exe" => {
-                if let Some(acc) = families.get_mut(&FamilyKey::Amnezia) {
-                    push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                    acc.processes.insert(exe_low);
-                    acc.services.insert("AmneziaVPN-service".to_string());
-                    acc.services.insert("AmneziaWG".to_string());
-                }
-            }
-            "cloudflare warp.exe" => {
-                let acc = ensure_family(
-                    &mut families,
-                    FamilyKey::CloudflareWarp,
-                    ConflictKind::VpnProcess,
-                    "Обнаружен другой VPN: Cloudflare WARP",
-                );
-                push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                acc.processes.insert(exe_low);
-                acc.services.insert("CloudflareWARP".to_string());
-            }
-            "warp-svc.exe" => {
-                if let Some(acc) = families.get_mut(&FamilyKey::CloudflareWarp) {
-                    push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                    acc.processes.insert(exe_low);
-                    acc.services.insert("CloudflareWARP".to_string());
-                }
-            }
-            "clash-verge.exe" | "verge-mihomo.exe" | "flclash.exe" | "flclashcore.exe" => {
-                let acc = ensure_family(
-                    &mut families,
-                    FamilyKey::Clash,
-                    ConflictKind::VpnProcess,
-                    "Обнаружен другой VPN: Clash Verge / FlClash",
-                );
-                push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                acc.processes.insert(exe_low);
-                acc.stop_foreign_vpn_cores = true;
-            }
-            "outline.exe" | "tun2socks.exe" => {
-                let acc = ensure_family(
-                    &mut families,
-                    FamilyKey::Outline,
-                    ConflictKind::VpnProcess,
-                    "Обнаружен другой VPN: Outline",
-                );
-                push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
-                acc.processes.insert(exe_low);
-            }
-            _ => {}
         }
     }
 
@@ -696,17 +692,6 @@ pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictRepor
     ConflictReport { items }
 }
 
-struct OwnedHandle(HANDLE);
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
 struct OwnedScHandle(SC_HANDLE);
 impl Drop for OwnedScHandle {
     fn drop(&mut self) {
@@ -718,35 +703,22 @@ impl Drop for OwnedScHandle {
     }
 }
 
-fn to_wide_null(s: &str) -> Vec<u16> {
-    OsString::from(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
 fn utf16_z_to_string(slice: &[u16]) -> String {
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..end]).trim().to_string()
 }
 
-fn query_process_image_path(pid: u32) -> Option<String> {
-    unsafe {
-        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let guard = OwnedHandle(raw);
-        let mut buf = vec![0u16; 1024];
-        let mut len = buf.len() as u32;
-        if QueryFullProcessImageNameW(
-            guard.0,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_err()
-        {
-            return None;
-        }
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
+unsafe fn query_service_current_state(svc: SC_HANDLE) -> Option<windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE> {
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0u32;
+    let buf = std::slice::from_raw_parts_mut(
+        &mut status as *mut SERVICE_STATUS_PROCESS as *mut u8,
+        size_of::<SERVICE_STATUS_PROCESS>(),
+    );
+    if QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed).is_ok() {
+        Some(status.dwCurrentState)
+    } else {
+        None
     }
 }
 
@@ -804,17 +776,10 @@ fn collect_running_conflict_services() -> Vec<String> {
                 continue;
             };
             let svc_guard = OwnedScHandle(svc);
-            let mut status = SERVICE_STATUS_PROCESS::default();
-            let mut needed = 0u32;
-            let buf = std::slice::from_raw_parts_mut(
-                &mut status as *mut SERVICE_STATUS_PROCESS as *mut u8,
-                size_of::<SERVICE_STATUS_PROCESS>(),
-            );
-            if QueryServiceStatusEx(svc_guard.0, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed)
-                .is_ok()
-                && (status.dwCurrentState == SERVICE_RUNNING
-                    || status.dwCurrentState == SERVICE_START_PENDING)
-            {
+            if matches!(
+                query_service_current_state(svc_guard.0),
+                Some(SERVICE_RUNNING) | Some(SERVICE_START_PENDING)
+            ) {
                 running.push(svc_name.to_string());
             }
         }
@@ -864,15 +829,7 @@ fn stop_scm_service(scm: SC_HANDLE, svc_name: &str, wait_timeout: Duration) -> R
             }
         };
 
-        let mut status = SERVICE_STATUS_PROCESS::default();
-        let mut needed = 0u32;
-        let buf = std::slice::from_raw_parts_mut(
-            &mut status as *mut SERVICE_STATUS_PROCESS as *mut u8,
-            size_of::<SERVICE_STATUS_PROCESS>(),
-        );
-        if QueryServiceStatusEx(svc.0, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed).is_ok()
-            && status.dwCurrentState == SERVICE_STOPPED
-        {
+        if query_service_current_state(svc.0) == Some(SERVICE_STOPPED) {
             return Ok(false);
         }
 
@@ -882,28 +839,15 @@ fn stop_scm_service(scm: SC_HANDLE, svc_name: &str, wait_timeout: Duration) -> R
             if err == ERROR_ACCESS_DENIED {
                 return Err((true, format!("Нет прав администратора для остановки службы {svc_name}")));
             }
-            // Re-check if already stopped
-            let buf2 = std::slice::from_raw_parts_mut(
-                &mut status as *mut SERVICE_STATUS_PROCESS as *mut u8,
-                size_of::<SERVICE_STATUS_PROCESS>(),
-            );
-            if QueryServiceStatusEx(svc.0, SC_STATUS_PROCESS_INFO, Some(buf2), &mut needed).is_ok()
-                && status.dwCurrentState == SERVICE_STOPPED
-            {
+            if query_service_current_state(svc.0) == Some(SERVICE_STOPPED) {
                 return Ok(true);
             }
-            return Err((false, format!("Не удалось остановить службу {svc_name}: {err:?}")));
+            return Err((false, format!("Не удалось остановить службу {svc_name} (код {})", err.0)));
         }
 
         let start = Instant::now();
         while start.elapsed() < wait_timeout {
-            let buf3 = std::slice::from_raw_parts_mut(
-                &mut status as *mut SERVICE_STATUS_PROCESS as *mut u8,
-                size_of::<SERVICE_STATUS_PROCESS>(),
-            );
-            if QueryServiceStatusEx(svc.0, SC_STATUS_PROCESS_INFO, Some(buf3), &mut needed).is_ok()
-                && status.dwCurrentState == SERVICE_STOPPED
-            {
+            if query_service_current_state(svc.0) == Some(SERVICE_STOPPED) {
                 return Ok(true);
             }
             std::thread::sleep(Duration::from_millis(80));
@@ -912,30 +856,66 @@ fn stop_scm_service(scm: SC_HANDLE, svc_name: &str, wait_timeout: Duration) -> R
     }
 }
 
-fn terminate_pid_gracefully(pid: u32, label: &str) -> Result<bool, (bool, String)> {
+fn terminate_pid_gracefully(
+    pid: u32,
+    expected_exe_name: &str,
+    expected_exe_path: Option<&str>,
+) -> Result<bool, (bool, String)> {
     unsafe {
-        let proc_handle = match OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) {
+        let proc_handle = match OpenProcess(
+            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        ) {
             Ok(h) => OwnedHandle(h),
             Err(_) => {
                 let err = GetLastError();
                 if err == ERROR_ACCESS_DENIED {
                     return Err((
                         true,
-                        format!("Нет прав администратора для завершения {label} (PID {pid})"),
+                        format!(
+                            "Нет прав администратора для завершения {expected_exe_name} (PID {pid})"
+                        ),
                     ));
                 }
                 return Ok(false);
             }
         };
+
+        // Re-verify process identity on the opened handle to eliminate PID-reuse race before TerminateProcess.
+        let Some(live_path) = query_process_image_path_handle(proc_handle.0) else {
+            return Ok(false);
+        };
+        let live_name = Path::new(&live_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if !live_name.eq_ignore_ascii_case(expected_exe_name) {
+            return Ok(false);
+        }
+        if let Some(exp_path) = expected_exe_path {
+            if !live_path.eq_ignore_ascii_case(exp_path) {
+                return Ok(false);
+            }
+        }
+
         if TerminateProcess(proc_handle.0, 0).is_err() {
             let err = GetLastError();
             if err == ERROR_ACCESS_DENIED {
                 return Err((
                     true,
-                    format!("Нет прав администратора для завершения {label} (PID {pid})"),
+                    format!(
+                        "Нет прав администратора для завершения {expected_exe_name} (PID {pid})"
+                    ),
                 ));
             }
-            return Err((false, format!("Не удалось завершить {label} (PID {pid}): {err:?}")));
+            return Err((
+                false,
+                format!(
+                    "Не удалось завершить {expected_exe_name} (PID {pid}, код {})",
+                    err.0
+                ),
+            ));
         }
         let _ = WaitForSingleObject(proc_handle.0, 1500) == WAIT_OBJECT_0;
         Ok(true)
@@ -996,7 +976,11 @@ pub fn resolve_conflicts_system(
             if !should_stop {
                 continue;
             }
-            match terminate_pid_gracefully(proc_info.pid, &proc_info.exe_name) {
+            match terminate_pid_gracefully(
+                proc_info.pid,
+                &proc_info.exe_name,
+                proc_info.exe_path.as_deref(),
+            ) {
                 Ok(true) => {
                     stopped_names.insert(proc_info.exe_name);
                 }
@@ -1262,5 +1246,52 @@ mod tests {
         // Read-only check must never panic or modify anything
         let _ = report.to_resolve_plan();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ambi_root_trailing_backslash_and_deferred_daemon_order() {
+        let snap = SystemConflictSnapshot {
+            adapters: vec![],
+            processes: vec![
+                // Own sing-box inside trailing-backslash root must NOT be flagged even if path has `\sing-box\`
+                RunningProcessSnapshot {
+                    pid: 100,
+                    exe_name: "sing-box.exe".to_string(),
+                    exe_path: Some(r"C:\Program Files\Ambi\sing-box\sing-box.exe".to_string()),
+                },
+                // Prefix-sibling directory `Ambi2` MUST be flagged as foreign
+                RunningProcessSnapshot {
+                    pid: 101,
+                    exe_name: "sing-box.exe".to_string(),
+                    exe_path: Some(r"C:\Program Files\Ambi2\sing-box\sing-box.exe".to_string()),
+                },
+                // Companion daemon listed BEFORE primary process must still attach via pass 2b
+                RunningProcessSnapshot {
+                    pid: 102,
+                    exe_name: "happd.exe".to_string(),
+                    exe_path: Some(r"C:\Program Files\Happ\happd.exe".to_string()),
+                },
+                RunningProcessSnapshot {
+                    pid: 103,
+                    exe_name: "Happ.exe".to_string(),
+                    exe_path: Some(r"C:\Program Files\Happ\Happ.exe".to_string()),
+                },
+            ],
+            running_services: vec![],
+            system_proxy_enabled: false,
+            system_proxy_server: String::new(),
+            ambi_own_proxy_server: None,
+            ambi_bin_root: r"C:\Program Files\Ambi\".to_string(),
+        };
+
+        let report = analyze_tun_conflicts(&snap);
+        assert_eq!(report.items.len(), 2, "expected foreign Ambi2 core + Happ family");
+        let plan = report.to_resolve_plan();
+        assert!(plan.stop_foreign_vpn_cores);
+        assert!(plan.processes.contains(&"happ.exe".to_string()));
+        assert!(
+            plan.processes.contains(&"happd.exe".to_string()),
+            "deferred happd.exe must attach even when enumerated before Happ.exe"
+        );
     }
 }

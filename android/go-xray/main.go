@@ -14,19 +14,40 @@ static int bind_fd_to_net(uint64_t net_handle, int fd) {
 	return android_setsocknetwork((net_handle_t)net_handle, fd);
 }
 
-static const char* jstr_to_cstr(JNIEnv *env, jstring s) {
-	if (s == NULL) return NULL;
-	return (*env)->GetStringUTFChars(env, s, NULL);
-}
-
-static void release_cstr(JNIEnv *env, jstring s, const char *c) {
-	if (s != NULL && c != NULL) {
-		(*env)->ReleaseStringUTFChars(env, s, c);
+static char* jbytes_to_buf(JNIEnv *env, jbyteArray arr, int *out_len) {
+	*out_len = 0;
+	if (arr == NULL) return NULL;
+	jsize n = (*env)->GetArrayLength(env, arr);
+	if (n <= 0) return NULL;
+	char *buf = (char*)malloc((size_t)n);
+	if (buf == NULL) return NULL;
+	(*env)->GetByteArrayRegion(env, arr, 0, n, (jbyte*)buf);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		free(buf);
+		return NULL;
 	}
+	*out_len = (int)n;
+	return buf;
 }
 
-static jstring cstr_to_jstr(JNIEnv *env, const char *s) {
-	return (*env)->NewStringUTF(env, s ? s : "");
+static jbyteArray bytes_to_jbytes(JNIEnv *env, const char *data, int len) {
+	if (len < 0) len = 0;
+	jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+	if (arr == NULL) {
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionClear(env);
+		}
+		return NULL;
+	}
+	if (len > 0 && data != NULL) {
+		(*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte*)data);
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionClear(env);
+			return NULL;
+		}
+	}
+	return arr;
 }
 
 static void log_android(int prio, const char *msg) {
@@ -63,6 +84,7 @@ import (
 )
 
 var (
+	opMu            sync.Mutex
 	xrayMu          sync.Mutex
 	xrayInstance    *core.Instance
 	dnsMu           sync.RWMutex
@@ -163,19 +185,22 @@ func init() {
 	}
 }
 
-func goString(env *C.JNIEnv, js C.jstring) string {
-	c := C.jstr_to_cstr(env, js)
-	if c == nil {
+func goBytesString(env *C.JNIEnv, arr C.jbyteArray) string {
+	var n C.int
+	p := C.jbytes_to_buf(env, arr, &n)
+	if p == nil || n <= 0 {
 		return ""
 	}
-	defer C.release_cstr(env, js, c)
-	return C.GoString(c)
+	defer C.free(unsafe.Pointer(p))
+	return C.GoStringN(p, n)
 }
 
-func jString(env *C.JNIEnv, s string) C.jstring {
-	c := C.CString(s)
-	defer C.free(unsafe.Pointer(c))
-	return C.cstr_to_jstr(env, c)
+func jBytesString(env *C.JNIEnv, s string) C.jbyteArray {
+	if len(s) == 0 {
+		return C.bytes_to_jbytes(env, nil, 0)
+	}
+	b := []byte(s)
+	return C.bytes_to_jbytes(env, (*C.char)(unsafe.Pointer(&b[0])), C.int(len(b)))
 }
 
 func parseDnsList(csv string) []string {
@@ -588,7 +613,7 @@ func injectRuntimeOverrides(cfgJson string, logPath string, dnsList []string, or
 	return string(encoded)
 }
 
-func stopActiveXray() string {
+func stopActiveXrayLocked() string {
 	xrayMu.Lock()
 	inst := xrayInstance
 	xrayInstance = nil
@@ -606,33 +631,39 @@ func stopActiveXray() string {
 				return err.Error()
 			}
 			return ""
-		case <-time.After(2500 * time.Millisecond):
+		case <-time.After(5000 * time.Millisecond):
+			c := C.CString("inst.Close timed out after 5s")
+			C.log_android(5, c)
+			C.free(unsafe.Pointer(c))
 			debug.FreeOSMemory()
-			return ""
+			return "xray close timeout"
 		}
 	}
 	debug.FreeOSMemory()
 	return ""
 }
 
-//export Java_com_ambi_vpn_engine_NativeXray_nativeStart
-func Java_com_ambi_vpn_engine_NativeXray_nativeStart(
+//export Java_com_ambi_vpn_engine_NativeXray_nativeStartBytes
+func Java_com_ambi_vpn_engine_NativeXray_nativeStartBytes(
 	env *C.JNIEnv,
 	clazz C.jclass,
-	jConfigJson C.jstring,
-	jLogPath C.jstring,
-	jFallbackDns C.jstring,
+	jConfigJson C.jbyteArray,
+	jLogPath C.jbyteArray,
+	jFallbackDns C.jbyteArray,
 	jNetHandle C.jlong,
-) C.jstring {
-	cfgJson := goString(env, jConfigJson)
-	logPath := goString(env, jLogPath)
-	fallbackDns := goString(env, jFallbackDns)
+) C.jbyteArray {
+	opMu.Lock()
+	defer opMu.Unlock()
+
+	cfgJson := goBytesString(env, jConfigJson)
+	logPath := goBytesString(env, jLogPath)
+	fallbackDns := goBytesString(env, jFallbackDns)
 	var netHandle uint64
 	if jNetHandle > 0 {
 		netHandle = uint64(jNetHandle)
 	}
 
-	stopActiveXray()
+	stopActiveXrayLocked()
 	dnsList := applyAndroidResolver(fallbackDns, netHandle)
 	orderedDoh, _ := probeDoH(netHandle)
 	patchedCfg := injectRuntimeOverrides(cfgJson, logPath, dnsList, orderedDoh)
@@ -642,7 +673,7 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeStart(
 		c := C.CString("LoadJSONConfig failed: " + err.Error())
 		C.log_android(6, c)
 		C.free(unsafe.Pointer(c))
-		return jString(env, err.Error())
+		return jBytesString(env, err.Error())
 	}
 
 	inst, err := core.New(cfg)
@@ -650,7 +681,7 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeStart(
 		c := C.CString("core.New failed: " + err.Error())
 		C.log_android(6, c)
 		C.free(unsafe.Pointer(c))
-		return jString(env, err.Error())
+		return jBytesString(env, err.Error())
 	}
 
 	if err := inst.Start(); err != nil {
@@ -658,33 +689,41 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeStart(
 		c := C.CString("inst.Start failed: " + err.Error())
 		C.log_android(6, c)
 		C.free(unsafe.Pointer(c))
-		return jString(env, err.Error())
+		return jBytesString(env, err.Error())
 	}
 
 	xrayMu.Lock()
 	xrayInstance = inst
 	xrayMu.Unlock()
 
-	return jString(env, "")
+	return jBytesString(env, "")
 }
 
-//export Java_com_ambi_vpn_engine_NativeXray_nativeUpdateNetwork
-func Java_com_ambi_vpn_engine_NativeXray_nativeUpdateNetwork(
+//export Java_com_ambi_vpn_engine_NativeXray_nativeUpdateNetworkBytes
+func Java_com_ambi_vpn_engine_NativeXray_nativeUpdateNetworkBytes(
 	env *C.JNIEnv,
 	clazz C.jclass,
-	jDnsCsv C.jstring,
+	jDnsCsv C.jbyteArray,
 	jNetHandle C.jlong,
 ) {
 	var netHandle uint64
 	if jNetHandle > 0 {
 		netHandle = uint64(jNetHandle)
 	}
-	applyAndroidResolver(goString(env, jDnsCsv), netHandle)
+	prevHandle := getActiveNetHandle()
+	applyAndroidResolver(goBytesString(env, jDnsCsv), netHandle)
+	if netHandle != 0 && netHandle != prevHandle {
+		go func(nh uint64) {
+			probeDoH(nh)
+		}(netHandle)
+	}
 }
 
-//export Java_com_ambi_vpn_engine_NativeXray_nativeStop
-func Java_com_ambi_vpn_engine_NativeXray_nativeStop(env *C.JNIEnv, clazz C.jclass) C.jstring {
-	return jString(env, stopActiveXray())
+//export Java_com_ambi_vpn_engine_NativeXray_nativeStopBytes
+func Java_com_ambi_vpn_engine_NativeXray_nativeStopBytes(env *C.JNIEnv, clazz C.jclass) C.jbyteArray {
+	opMu.Lock()
+	defer opMu.Unlock()
+	return jBytesString(env, stopActiveXrayLocked())
 }
 
 //export Java_com_ambi_vpn_engine_NativeXray_nativeIsRunning
@@ -698,17 +737,17 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeIsRunning(env *C.JNIEnv, clazz C.
 	return C.JNI_FALSE
 }
 
-//export Java_com_ambi_vpn_engine_NativeXray_nativeVersion
-func Java_com_ambi_vpn_engine_NativeXray_nativeVersion(env *C.JNIEnv, clazz C.jclass) C.jstring {
-	return jString(env, core.Version())
+//export Java_com_ambi_vpn_engine_NativeXray_nativeVersionBytes
+func Java_com_ambi_vpn_engine_NativeXray_nativeVersionBytes(env *C.JNIEnv, clazz C.jclass) C.jbyteArray {
+	return jBytesString(env, core.Version())
 }
 
-//export Java_com_ambi_vpn_engine_NativeXray_nativeGetDohSummary
-func Java_com_ambi_vpn_engine_NativeXray_nativeGetDohSummary(env *C.JNIEnv, clazz C.jclass) C.jstring {
+//export Java_com_ambi_vpn_engine_NativeXray_nativeGetDohSummaryBytes
+func Java_com_ambi_vpn_engine_NativeXray_nativeGetDohSummaryBytes(env *C.JNIEnv, clazz C.jclass) C.jbyteArray {
 	dnsMu.RLock()
 	s := lastDohSummary
 	dnsMu.RUnlock()
-	return jString(env, s)
+	return jBytesString(env, s)
 }
 
 func main() {}

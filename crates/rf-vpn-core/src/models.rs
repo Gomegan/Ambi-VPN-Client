@@ -53,12 +53,20 @@ impl SubscriptionQuota {
         self.upload_bytes.saturating_add(self.download_bytes)
     }
 
-    pub fn remaining_bytes(&self) -> u64 {
+    pub fn is_unlimited(&self) -> bool {
+        self.total_bytes == 0
+    }
+
+    pub fn remaining_bytes_opt(&self) -> Option<u64> {
         if self.total_bytes == 0 {
-            0
+            None
         } else {
-            self.total_bytes.saturating_sub(self.used_bytes())
+            Some(self.total_bytes.saturating_sub(self.used_bytes()))
         }
+    }
+
+    pub fn remaining_bytes(&self) -> u64 {
+        self.remaining_bytes_opt().unwrap_or(0)
     }
 }
 
@@ -161,6 +169,8 @@ pub struct Node {
     pub needs_xray_bridge: bool,
     #[serde(default)]
     pub bridge_reason: Option<String>,
+    #[serde(default)]
+    pub insecure_tls: bool,
     pub backend: NodeBackend,
 }
 
@@ -186,6 +196,8 @@ pub struct NodePublicView {
     pub needs_xray_bridge: bool,
     #[serde(default)]
     pub bridge_reason: Option<String>,
+    #[serde(default)]
+    pub insecure_tls: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,19 +241,6 @@ pub struct ControlInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ControlPublicView {
-    pub pid: u32,
-    pub mixed_port: u16,
-    pub test_socks_port: u16,
-    pub clash_port: u16,
-    pub mode: AppMode,
-    pub route_policy: RoutePolicy,
-    pub elevated: bool,
-    pub has_xray_bridge: bool,
-    pub system_proxy_applied: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhysicalNicInfo {
     pub interface_index: u32,
     pub alias: String,
@@ -281,6 +280,8 @@ pub struct AppState {
     pub minimize_to_tray: bool,
     #[serde(default)]
     pub auto_connect_on_launch: bool,
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
     #[serde(default = "default_true")]
     pub auto_update_subscriptions: bool,
     #[serde(default = "default_sub_update_interval_hours")]

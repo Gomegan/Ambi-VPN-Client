@@ -10,8 +10,9 @@ use crate::singbox_gen::random_hex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn default_variant_a_apps() -> Vec<AppRuleEntry> {
     Vec::new()
@@ -184,7 +185,7 @@ pub fn ensure_user_rule_files_exist(paths: &Paths) {
     );
 }
 
-fn ensure_user_us_domains_migrated(paths: &Paths) {
+fn ensure_user_us_domains_migrated(paths: &Paths) -> bool {
     let us_path = paths.root.join("rules").join("user-us.json");
     if !us_path.exists() {
         let initial = json!({
@@ -194,14 +195,18 @@ fn ensure_user_us_domains_migrated(paths: &Paths) {
             }]
         });
         if let Ok(s) = serde_json::to_string_pretty(&initial) {
-            let _ = atomic_write_with_retry(&us_path, s.as_bytes());
+            return atomic_write_with_retry(&us_path, s.as_bytes()).is_ok();
         }
-        return;
+        return false;
     }
 
+    let mut all_ok = true;
     for dom in DEFAULT_GEMINI_US_DOMAINS {
-        let _ = add_user_rule_domain(paths, "us", dom);
+        if add_user_rule_domain(paths, "us", dom).is_err() {
+            all_ok = false;
+        }
     }
+    all_ok
 }
 
 pub fn reset_user_rule_files_to_defaults(paths: &Paths) -> Result<(), String> {
@@ -302,6 +307,7 @@ impl Default for AppState {
             google_cdn_ai_migrated_v1: true,
             minimize_to_tray: true,
             auto_connect_on_launch: false,
+            allow_insecure_tls: false,
             auto_update_subscriptions: true,
             sub_update_interval_hours: 24,
             active_scenario: TrafficScenario::Normal,
@@ -318,76 +324,116 @@ impl Default for AppState {
     }
 }
 
-pub fn load_state(paths: &Paths) -> AppState {
-    if let Ok(raw) = fs::read_to_string(&paths.state_file) {
-        let trimmed = raw.trim_start_matches('\u{feff}');
-        if let Ok(mut st) = serde_json::from_str::<AppState>(trimmed) {
-            ensure_user_rule_files_exist(paths);
-            let mut dirty = false;
-            if st.device_hwid.trim().is_empty() {
-                st.device_hwid = generate_device_hwid();
-                dirty = true;
-            }
-            if !st.gemini_domains_migrated_v1 {
-                ensure_user_us_domains_migrated(paths);
-                st.gemini_domains_migrated_v1 = true;
-                dirty = true;
-            }
-            if !st.us_cleaned_2ip_v1 {
-                let _ = remove_user_rule_domain(paths, "us", "2ip.ru");
-                let _ = remove_user_rule_domain(paths, "us", "2ip.io");
-                st.us_cleaned_2ip_v1 = true;
-                dirty = true;
-            }
-            if !st.google_ai_migrated_v1 {
-                let _ = add_user_rule_domain(paths, "us", "google.com");
-                st.google_ai_migrated_v1 = true;
-                dirty = true;
-            }
-            if !st.mobile_ai_domains_migrated_v1 {
-                ensure_user_us_domains_migrated(paths);
-                st.mobile_ai_domains_migrated_v1 = true;
-                dirty = true;
-            }
-            if !st.mixed_sub_reserve_fixed_v1 {
-                for sub in &mut st.subscriptions {
-                    if !sub.priority_manual {
-                        crate::subscriptions::apply_fetched_userinfo(sub, None);
-                    }
+fn read_state_file_with_retry(path: &Path) -> Result<String, std::io::Error> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::read_to_string(path) {
+            Ok(raw) => return Ok(raw),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(40));
                 }
-                st.mixed_sub_reserve_fixed_v1 = true;
-                dirty = true;
             }
-            if !st.google_cdn_ai_migrated_v1 {
-                let _ = add_user_rule_domain(paths, "us", "googleusercontent.com");
-                let _ = add_user_rule_domain(paths, "us", "gstatic.com");
-                st.google_cdn_ai_migrated_v1 = true;
-                dirty = true;
-            }
-            for sub in &mut st.subscriptions {
-                if sub.ua_profile.trim().is_empty() {
-                    sub.ua_profile = "happ".to_string();
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("read failed")))
+}
+
+fn backup_corrupt_state_file(path: &Path) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup = path.with_file_name(format!("state.json.corrupt.{ts}.bak"));
+    let _ = fs::copy(path, backup);
+}
+
+pub fn load_state(paths: &Paths) -> AppState {
+    match read_state_file_with_retry(&paths.state_file) {
+        Ok(raw) => {
+            let trimmed = raw.trim_start_matches('\u{feff}');
+            if let Ok(mut st) = serde_json::from_str::<AppState>(trimmed) {
+                ensure_user_rule_files_exist(paths);
+                let mut dirty = false;
+                if st.device_hwid.trim().is_empty() {
+                    st.device_hwid = generate_device_hwid();
                     dirty = true;
                 }
-                if !sub.priority_manual && sub.userinfo.is_some() {
-                    let prev = sub.priority;
-                    crate::subscriptions::apply_fetched_userinfo(sub, None);
-                    if sub.priority != prev {
+                if !st.gemini_domains_migrated_v1 && ensure_user_us_domains_migrated(paths) {
+                    st.gemini_domains_migrated_v1 = true;
+                    dirty = true;
+                }
+                if !st.us_cleaned_2ip_v1 {
+                    let ok1 = remove_user_rule_domain(paths, "us", "2ip.ru").is_ok();
+                    let ok2 = remove_user_rule_domain(paths, "us", "2ip.io").is_ok();
+                    if ok1 && ok2 {
+                        st.us_cleaned_2ip_v1 = true;
                         dirty = true;
                     }
                 }
+                if !st.google_ai_migrated_v1 && add_user_rule_domain(paths, "us", "google.com").is_ok() {
+                    st.google_ai_migrated_v1 = true;
+                    dirty = true;
+                }
+                if !st.mobile_ai_domains_migrated_v1 && ensure_user_us_domains_migrated(paths) {
+                    st.mobile_ai_domains_migrated_v1 = true;
+                    dirty = true;
+                }
+                if !st.mixed_sub_reserve_fixed_v1 {
+                    for sub in &mut st.subscriptions {
+                        if !sub.priority_manual {
+                            crate::subscriptions::apply_fetched_userinfo(sub, None);
+                        }
+                    }
+                    st.mixed_sub_reserve_fixed_v1 = true;
+                    dirty = true;
+                }
+                if !st.google_cdn_ai_migrated_v1 {
+                    let ok1 = add_user_rule_domain(paths, "us", "googleusercontent.com").is_ok();
+                    let ok2 = add_user_rule_domain(paths, "us", "gstatic.com").is_ok();
+                    if ok1 && ok2 {
+                        st.google_cdn_ai_migrated_v1 = true;
+                        dirty = true;
+                    }
+                }
+                for sub in &mut st.subscriptions {
+                    if sub.ua_profile.trim().is_empty() {
+                        sub.ua_profile = "happ".to_string();
+                        dirty = true;
+                    }
+                    if !sub.priority_manual && sub.userinfo.is_some() {
+                        let prev = sub.priority;
+                        crate::subscriptions::apply_fetched_userinfo(sub, None);
+                        if sub.priority != prev {
+                            dirty = true;
+                        }
+                    }
+                }
+                if dirty {
+                    let _ = save_state(paths, &st);
+                }
+                return st;
             }
-            if dirty {
-                let _ = save_state(paths, &st);
-            }
-            return st;
+            // Corrupt JSON on disk: preserve a backup copy and NEVER silently overwrite the user's file.
+            backup_corrupt_state_file(&paths.state_file);
+            ensure_user_rule_files_exist(paths);
+            AppState::default()
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            ensure_user_rule_files_exist(paths);
+            let _ = ensure_user_us_domains_migrated(paths);
+            let st = AppState::default();
+            let _ = save_state(paths, &st);
+            st
+        }
+        Err(_) => {
+            // Transient sharing / I/O error: return in-memory defaults without clobbering state.json!
+            ensure_user_rule_files_exist(paths);
+            AppState::default()
         }
     }
-    ensure_user_rule_files_exist(paths);
-    ensure_user_us_domains_migrated(paths);
-    let st = AppState::default();
-    let _ = save_state(paths, &st);
-    st
 }
 
 pub fn save_state(paths: &Paths, state: &AppState) -> Result<(), String> {
@@ -398,24 +444,36 @@ pub fn save_state(paths: &Paths, state: &AppState) -> Result<(), String> {
     atomic_write_with_retry(&paths.state_file, json.as_bytes())
 }
 
-/// Atomic file write with retry loop against Windows ERROR_SHARING_VIOLATION
-/// when sing-box fsnotify reads the file concurrently.
+/// True atomic file write using a unique temporary sibling file and OS atomic replace
+/// (`MoveFileExW` on Windows, `fs::rename` on Unix) with retry against transient sharing locks.
 pub fn atomic_write_with_retry(target: &Path, content: &[u8]) -> Result<(), String> {
-    let tmp = target.with_extension("json.tmp");
-    fs::write(&tmp, content).map_err(|e| format!("Ошибка записи {}: {e}", tmp.display()))?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
+    }
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = target.with_file_name(format!(
+        "{base_name}.tmp.{}.{}",
+        std::process::id(),
+        random_hex(4)
+    ));
+    fs::write(&tmp, content).map_err(|e| format!("Ошибка записи временного файла: {e}"))?;
 
     let mut last_err = None;
-    for attempt in 0..5 {
-        match fs::rename(&tmp, target) {
+    for attempt in 0..6 {
+        #[cfg(windows)]
+        let res = crate::win_util::atomic_replace_file(&tmp, target);
+        #[cfg(not(windows))]
+        let res = fs::rename(&tmp, target).map_err(|e| format!("{e}"));
+
+        match res {
             Ok(()) => return Ok(()),
             Err(e) => {
-                // On Windows rename over existing can fail on sharing violation; fallback copy+remove
-                if fs::write(target, content).is_ok() {
-                    let _ = fs::remove_file(&tmp);
-                    return Ok(());
-                }
                 last_err = Some(e);
-                if attempt < 4 {
+                if attempt < 5 {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
@@ -423,9 +481,9 @@ pub fn atomic_write_with_retry(target: &Path, content: &[u8]) -> Result<(), Stri
     }
     let _ = fs::remove_file(&tmp);
     Err(format!(
-        "Не удалось атомарно обновить {}: {:?}",
+        "Не удалось атомарно обновить {}: {}",
         target.display(),
-        last_err
+        last_err.unwrap_or_else(|| "неизвестная ошибка".to_string())
     ))
 }
 
@@ -452,6 +510,7 @@ pub fn resolve_nodes_and_report_from_state(
                 node.subscription_id = sub.id.clone();
                 node.subscription_name = sub.name.clone();
                 node.is_reserve = is_res;
+                node.key = format!("{}|{}", sub.id, node.key);
             }
             for reason in report.unsupported_reasons {
                 unsupported_reasons.push(format!("{}: {reason}", sub.name));
@@ -485,10 +544,16 @@ pub fn resolve_nodes_and_report_from_state(
         }
     }
 
-    // Re-assign stable sequential IDs, manual role overrides, clean display names, and globally unique tags
+    // Re-assign stable sequential IDs, manual role overrides (supporting both subscription-scoped
+    // and legacy v1.0.x keys), clean display names, and globally unique tags.
     for (idx, node) in all_nodes.iter_mut().enumerate() {
         node.id = format!("node-{idx}");
-        if let Some(ov) = state.role_overrides.get(&node.key) {
+        let legacy_key = format!("{}:{}:{}", node.server, node.port, node.name);
+        if let Some(ov) = state
+            .role_overrides
+            .get(&node.key)
+            .or_else(|| state.role_overrides.get(&legacy_key))
+        {
             node.role = match ov {
                 RoleOverride::Auto => node.auto_role,
                 RoleOverride::Eu => NodeRole::Eu,
@@ -533,9 +598,11 @@ pub fn build_node_public_views(
     nodes
         .iter()
         .map(|n| {
+            let legacy_key = format!("{}:{}:{}", n.server, n.port, n.name);
             let ov = state
                 .role_overrides
                 .get(&n.key)
+                .or_else(|| state.role_overrides.get(&legacy_key))
                 .copied()
                 .unwrap_or(RoleOverride::Auto);
             crate::models::NodePublicView {
@@ -565,6 +632,7 @@ pub fn build_node_public_views(
                 protocol: n.protocol.clone(),
                 needs_xray_bridge: n.needs_xray_bridge,
                 bridge_reason: n.bridge_reason.clone(),
+                insecure_tls: n.insecure_tls,
             }
         })
         .collect()
@@ -689,12 +757,57 @@ pub fn add_user_rule_domain(
     Ok((dom, list))
 }
 
+pub fn read_user_rule_domains_split(
+    paths: &Paths,
+    list_name: &str,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let path = user_rule_path(paths, list_name)?;
+    if !path.exists() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("Не удалось прочитать {}: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Ошибка JSON в {}: {e}", path.display()))?;
+
+    let mut suffixes = Vec::new();
+    let mut exact = Vec::new();
+    if let Some(rules) = val.get("rules").and_then(|r| r.as_array()) {
+        for r in rules {
+            if let Some(arr) = r.get("domain_suffix").and_then(|a| a.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let own = s.to_string();
+                        if !suffixes.contains(&own) {
+                            suffixes.push(own);
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = r.get("domain").and_then(|a| a.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let own = s.to_string();
+                        if !exact.contains(&own) {
+                            exact.push(own);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((suffixes, exact))
+}
+
 pub fn remove_user_rule_domain(
     paths: &Paths,
     list_name: &str,
     domain: &str,
 ) -> Result<Vec<String>, String> {
     let path = user_rule_path(paths, list_name)?;
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
     let raw = fs::read_to_string(&path)
         .map_err(|e| format!("Не удалось прочитать {}: {e}", path.display()))?;
     let mut val: Value = serde_json::from_str(&raw)
@@ -717,6 +830,279 @@ pub fn remove_user_rule_domain(
     let out_str = serde_json::to_string_pretty(&val).map_err(|e| format!("{e}"))?;
     atomic_write_with_retry(&path, out_str.as_bytes())?;
     read_user_rule_domains(paths, list_name)
+}
+
+/// Masks subscription URLs, proxy URIs, auth headers, UUIDs, JSON secret fields, and Windows
+/// user profile names from diagnostic log lines in a UTF-8-safe single pass.
+pub fn sanitize_log_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+
+    while !rest.is_empty() {
+        // 0. Strip ANSI CSI escape sequences (e.g. `\x1b[31m`)
+        if rest.starts_with("\x1b[") {
+            let after_csi = &rest[2..];
+            if let Some(end_idx) = after_csi.find(|c: char| ('@'..='~').contains(&c)) {
+                rest = &after_csi[end_idx + 1..];
+                continue;
+            }
+        }
+
+        // 1. Proxy / transport URIs: redact completely
+        if let Some(prefix_len) = [
+            "vless://",
+            "vmess://",
+            "trojan://",
+            "shadowsocks://",
+            "ss://",
+            "hysteria2://",
+            "hysteria://",
+            "hy2://",
+            "socks5h://",
+            "socks5://",
+            "socks://",
+            "wss://",
+            "ws://",
+        ]
+        .iter()
+        .find_map(|p| {
+            rest.as_bytes()
+                .get(..p.len())
+                .filter(|h| h.eq_ignore_ascii_case(p.as_bytes()))
+                .map(|_| p.len())
+        }) {
+            let end = rest[prefix_len..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ',' | ';'))
+                .map(|rel| prefix_len + rel)
+                .unwrap_or(rest.len());
+            out.push_str("[REDACTED_URI]");
+            rest = &rest[end..];
+            continue;
+        }
+
+        // 2. HTTP(S) URLs: preserve scheme + host, mask userinfo/path/query tokens
+        if let Some(scheme_len) = ["https://", "http://"].iter().find_map(|p| {
+            rest.as_bytes()
+                .get(..p.len())
+                .filter(|h| h.eq_ignore_ascii_case(p.as_bytes()))
+                .map(|_| p.len())
+        }) {
+            let end = rest[scheme_len..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ',' | ';'))
+                .map(|rel| scheme_len + rel)
+                .unwrap_or(rest.len());
+            let full = &rest[..end];
+            if let Ok(parsed) = url::Url::parse(full) {
+                let host = parsed.host_str().unwrap_or("");
+                let is_loopback = host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback());
+                if is_loopback {
+                    out.push_str(parsed.scheme());
+                    out.push_str("://");
+                    out.push_str(host);
+                    if let Some(p) = parsed.port() {
+                        out.push(':');
+                        out.push_str(&p.to_string());
+                    }
+                    out.push_str(parsed.path());
+                    if parsed.query().is_some() || parsed.fragment().is_some() {
+                        out.push_str("?[REDACTED]");
+                    }
+                } else {
+                    out.push_str("[REDACTED_URL]");
+                }
+            } else {
+                out.push_str("[REDACTED_URL]");
+            }
+            rest = &rest[end..];
+            continue;
+        }
+
+        // 3. Bearer / Basic auth tokens
+        if let Some(hdr_len) = ["Bearer ", "Basic "].iter().find_map(|p| {
+            rest.as_bytes()
+                .get(..p.len())
+                .filter(|h| h.eq_ignore_ascii_case(p.as_bytes()))
+                .map(|_| p.len())
+        }) {
+            out.push_str(&rest[..hdr_len]);
+            let after = &rest[hdr_len..];
+            let tok_end = after
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}'))
+                .unwrap_or(after.len());
+            out.push_str("[REDACTED]");
+            rest = &after[tok_end..];
+            continue;
+        }
+
+        // 4. Key-value secrets (JSON, headers, query/log pairs)
+        if let Some((key_raw, sep_end)) = match_secret_kv_prefix(rest) {
+            out.push_str(key_raw);
+            let after = &rest[sep_end..];
+            let (quoted, val_start) = if after.starts_with('"') || after.starts_with('\'') {
+                (true, 1usize)
+            } else {
+                (false, 0usize)
+            };
+            if quoted {
+                let quote_ch = after.as_bytes()[0] as char;
+                out.push(quote_ch);
+                let inner = &after[val_start..];
+                let val_end = inner.find(quote_ch).unwrap_or(inner.len());
+                out.push_str("[REDACTED]");
+                if val_end < inner.len() {
+                    out.push(quote_ch);
+                    rest = &inner[val_end + 1..];
+                } else {
+                    rest = "";
+                }
+            } else {
+                let val_end = after
+                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '}' | ']' | ')' | '&'))
+                    .unwrap_or(after.len());
+                out.push_str("[REDACTED]");
+                rest = &after[val_end..];
+            }
+            continue;
+        }
+
+        // 5. Windows profile path usernames (`\Users\<name>\`)
+        if rest
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|h| h.eq_ignore_ascii_case(b"\\users\\") || h.eq_ignore_ascii_case(b"/users/"))
+        {
+            let sep = rest.as_bytes()[0] as char;
+            out.push_str(&rest[..7]);
+            let after = &rest[7..];
+            let name_end = after
+                .find(|c: char| c == '\\' || c == '/' || c.is_whitespace() || c == '"' || c == '\'')
+                .unwrap_or(after.len());
+            if name_end > 0 {
+                out.push_str("<USER>");
+                rest = &after[name_end..];
+            } else {
+                let _ = sep;
+                rest = after;
+            }
+            continue;
+        }
+
+        // 6. Standard UUIDs (`8-4-4-4-12` hex)
+        if is_uuid_prefix(rest) {
+            out.push_str("[REDACTED_UUID]");
+            rest = &rest[36..];
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn match_secret_kv_prefix(rest: &str) -> Option<(&str, usize)> {
+    const SECRET_KEYS: &[&str] = &[
+        "x-hwid",
+        "device_hwid",
+        "password",
+        "secret",
+        "clash_secret",
+        "token",
+        "private_key",
+        "public_key",
+        "short_id",
+        "exit_ip",
+        "authorization",
+    ];
+    let bytes = rest.as_bytes();
+    let (quote_offset, start_slice) = if bytes.first() == Some(&b'"') {
+        (1usize, &rest[1..])
+    } else {
+        (0usize, rest)
+    };
+    for &key in SECRET_KEYS {
+        if start_slice
+            .as_bytes()
+            .get(..key.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(key.as_bytes()))
+        {
+            let mut idx = quote_offset + key.len();
+            if quote_offset == 1 {
+                if bytes.get(idx) != Some(&b'"') {
+                    continue;
+                }
+                idx += 1;
+            }
+            // Skip optional spaces before `:` or `=`
+            while bytes.get(idx).is_some_and(|&b| b == b' ') {
+                idx += 1;
+            }
+            if !matches!(bytes.get(idx), Some(b':') | Some(b'=')) {
+                continue;
+            }
+            idx += 1;
+            while bytes.get(idx).is_some_and(|&b| b == b' ') {
+                idx += 1;
+            }
+            return Some((&rest[..idx], idx));
+        }
+    }
+    None
+}
+
+fn is_uuid_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 36 {
+        return false;
+    }
+    for (i, &ch) in b[..36].iter().enumerate() {
+        let expect_dash = matches!(i, 8 | 13 | 18 | 23);
+        if expect_dash {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads at most the trailing `max_bytes` of a log file, returning the last `max_lines` sanitized lines.
+pub fn read_sanitized_log_tail(path: &Path, max_lines: usize, max_bytes: usize) -> String {
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    let file_len = meta.len();
+    let start_pos = file_len.saturating_sub(max_bytes as u64);
+    if start_pos > 0 && file.seek(SeekFrom::Start(start_pos)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity((file_len - start_pos).min(max_bytes as u64) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.lines().collect();
+    // Drop potentially truncated partial first line when we seeked past offset 0.
+    if start_pos > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    let start_idx = lines.len().saturating_sub(max_lines);
+    lines[start_idx..]
+        .iter()
+        .map(|l| sanitize_log_line(l))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn ensure_rule_structure(val: &mut Value) {
@@ -877,5 +1263,51 @@ mod tests {
         assert!(!final_domains.iter().any(|d| d == "gstatic.com"));
         assert!(final_domains.iter().any(|d| d == "googleusercontent.com"));
         let _ = fs::remove_dir_all(&tmp_legacy);
+    }
+
+    #[test]
+    fn sanitize_log_line_masks_secrets_with_cyrillic_and_windows_paths() {
+        let dirty = "\x1b[31mОшибка\x1b[0m: C:\\Users\\Иван\\AppData Bearer jwt123 token=tok_abc https://sub.secret.invalid/path?k=1 http://127.0.0.1:19097/ui?secret=xyz vless://11111111-1111-4111-8111-111111111111@host:443#Тест uuid=22222222-2222-4222-8222-222222222222";
+        let clean = sanitize_log_line(dirty);
+        assert!(clean.contains("Ошибка:"));
+        assert!(!clean.contains("\x1b["));
+        assert!(!clean.contains("Иван"));
+        assert!(clean.contains("C:\\Users\\<USER>\\AppData"));
+        assert!(!clean.contains("jwt123"));
+        assert!(!clean.contains("tok_abc"));
+        assert!(!clean.contains("sub.secret.invalid"));
+        assert!(clean.contains("[REDACTED_URL]"));
+        assert!(clean.contains("http://127.0.0.1:19097/ui?[REDACTED]"));
+        assert!(!clean.contains("11111111-1111-4111-8111-111111111111"));
+        assert!(!clean.contains("22222222-2222-4222-8222-222222222222"));
+    }
+
+    #[test]
+    fn load_state_quarantines_corrupt_json_without_silent_clobber() {
+        let tmp = std::env::temp_dir().join(format!("rf-vpn-corrupt-state-{}", random_hex(4)));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = Paths::resolve_with_data_dir(Some(&tmp)).expect("paths");
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let corrupt_payload = "{ not valid json !!!";
+        fs::write(&paths.state_file, corrupt_payload).unwrap();
+
+        let loaded = load_state(&paths);
+        assert!(loaded.subscriptions.is_empty());
+
+        let backups: Vec<_> = fs::read_dir(&paths.data_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("state.json.corrupt.")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "corrupt state.json must be preserved as .corrupt.*.bak");
+        assert_eq!(
+            fs::read_to_string(backups[0].path()).unwrap(),
+            corrupt_payload
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

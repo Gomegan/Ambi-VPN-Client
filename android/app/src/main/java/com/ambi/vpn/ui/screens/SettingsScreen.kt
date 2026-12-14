@@ -77,11 +77,13 @@ fun SettingsScreen(
     onSetAutoConnect: (Boolean) -> Unit,
     onSetAutoUpdateSubs: (Boolean) -> Unit,
     onSetSubIntervalHours: (Int) -> Unit,
+    onRequestAllowInsecureTls: (Boolean) -> Unit,
     onUpdateGeoRules: () -> Unit,
     onOpenExportBackup: () -> Unit,
     onTriggerImportBackup: () -> Unit,
     onRequestResetSettings: () -> Unit,
     onRefreshDiagnostics: () -> Unit,
+    onOpenLicenses: () -> Unit,
     onCheckForUpdate: () -> Unit,
     onInstallUpdate: () -> Unit,
     onToastMessage: (String) -> Unit,
@@ -96,11 +98,12 @@ fun SettingsScreen(
 
     var dnsInput by remember(snapshot.directDns) { mutableStateOf(snapshot.directDns) }
     var hwidInput by remember(snapshot.deviceHwid) { mutableStateOf(snapshot.deviceHwid) }
+    var advancedExpanded by remember { mutableStateOf(false) }
     var diagExpanded by remember { mutableStateOf(false) }
     var logTab by remember { mutableStateOf(DiagLogTab.REPORT) }
 
-    LaunchedEffect(diagExpanded) {
-        if (diagExpanded) {
+    LaunchedEffect(advancedExpanded, diagExpanded) {
+        if (advancedExpanded && diagExpanded) {
             onRefreshDiagnostics()
         }
     }
@@ -120,202 +123,7 @@ fun SettingsScreen(
             color = AmbiColors.TextPrimary,
         )
 
-        // Connection settings matching Windows .section-label + .panel-list
-        AmbiSectionLabel("Подключение")
-        AmbiPanelList {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    text = "Стек TUN",
-                    fontSize = 13.5.sp,
-                    color = AmbiColors.TextPrimary,
-                    modifier = Modifier.weight(1f),
-                )
-                AmbiSegmentedControl(
-                    items = listOf(
-                        TunStacks.GVISOR to "gVisor",
-                        TunStacks.MIXED to "Mixed",
-                    ),
-                    selected = snapshot.stack,
-                    onSelect = onSetStack,
-                    modifier = Modifier.width(156.dp),
-                )
-            }
-
-            AmbiPanelDivider()
-
-            Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("Прямой РФ DNS", fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
-                Text("DNS для российских сайтов и исключений", fontSize = 12.sp, color = AmbiColors.TextSecondary)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = dnsInput,
-                        onValueChange = { dnsInput = it },
-                        placeholder = {
-                            Text(
-                                text = "77.88.8.8",
-                                style = TextStyle(
-                                    fontSize = 13.sp,
-                                    fontFamily = FontFamily.SansSerif,
-                                    fontFeatureSettings = "tnum, zero 0",
-                                ),
-                            )
-                        },
-                        textStyle = TextStyle(
-                            fontSize = 13.sp,
-                            fontFamily = FontFamily.SansSerif,
-                            fontFeatureSettings = "tnum, zero 0",
-                            color = AmbiColors.TextPrimary,
-                        ),
-                        singleLine = true,
-                        colors = ambiFieldColors(),
-                        shape = RoundedCornerShape(AmbiDimens.RadiusControl),
-                        modifier = Modifier.weight(1f),
-                    )
-                    AmbiButton(
-                        text = "Применить",
-                        onClick = { onSaveDirectDns(dnsInput) },
-                        compact = true,
-                    )
-                }
-            }
-
-            AmbiPanelDivider()
-
-            Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("Device HWID (для подписок)", fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
-                Text("Идентификатор устройства для привязки подписки", fontSize = 12.sp, color = AmbiColors.TextSecondary)
-                OutlinedTextField(
-                    value = hwidInput,
-                    onValueChange = { hwidInput = it },
-                    textStyle = TextStyle(
-                        fontSize = 12.5.sp,
-                        fontFamily = FontFamily.SansSerif,
-                        fontFeatureSettings = "tnum, zero 0",
-                        color = AmbiColors.TextPrimary,
-                    ),
-                    singleLine = true,
-                    colors = ambiFieldColors(),
-                    shape = RoundedCornerShape(AmbiDimens.RadiusControl),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    AmbiButton(
-                        text = "Сохранить",
-                        onClick = { onSaveHwid(hwidInput) },
-                        compact = true,
-                    )
-                    AmbiButton(
-                        text = "Сбросить",
-                        onClick = {
-                            val def = RuleAssetsSeeder.computeDefaultDeviceHwid(context)
-                            hwidInput = def
-                            onSaveHwid(def)
-                        },
-                        compact = true,
-                    )
-                }
-            }
-
-            AmbiPanelDivider()
-
-            val mixedPort = snapshot.mixedPort ?: 17808
-            val proxyAddr = "127.0.0.1:$mixedPort"
-            Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("Локальные прокси-порты", fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
-                Text(
-                    text = if (snapshot.tunnelRunning && snapshot.mixedPort != null) {
-                        "Активен сейчас (HTTP и SOCKS5 на одном mixed-порту)"
-                    } else {
-                        "Порт по умолчанию (активируется при запуске VPN)"
-                    },
-                    fontSize = 12.sp,
-                    color = AmbiColors.TextSecondary,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "HTTP прокси",
-                        fontSize = 12.5.sp,
-                        color = AmbiColors.TextSecondary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = proxyAddr,
-                        style = TextStyle(
-                            fontSize = 12.5.sp,
-                            fontFamily = FontFamily.SansSerif,
-                            fontFeatureSettings = "tnum, zero 0",
-                        ),
-                        color = AmbiColors.TextPrimary,
-                    )
-                    AmbiButton(
-                        text = "Копировать",
-                        onClick = {
-                            val cm = context.getSystemService(ClipboardManager::class.java)
-                            cm?.setPrimaryClip(ClipData.newPlainText("Ambi HTTP Proxy", "http://$proxyAddr"))
-                            onToastMessage("HTTP-прокси http://$proxyAddr скопирован")
-                        },
-                        compact = true,
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "SOCKS5 прокси",
-                        fontSize = 12.5.sp,
-                        color = AmbiColors.TextSecondary,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = proxyAddr,
-                        style = TextStyle(
-                            fontSize = 12.5.sp,
-                            fontFamily = FontFamily.SansSerif,
-                            fontFeatureSettings = "tnum, zero 0",
-                        ),
-                        color = AmbiColors.TextPrimary,
-                    )
-                    AmbiButton(
-                        text = "Копировать",
-                        onClick = {
-                            val cm = context.getSystemService(ClipboardManager::class.java)
-                            cm?.setPrimaryClip(ClipData.newPlainText("Ambi SOCKS5 Proxy", "socks5://$proxyAddr"))
-                            onToastMessage("SOCKS5-прокси socks5://$proxyAddr скопирован")
-                        },
-                        compact = true,
-                    )
-                }
-            }
-        }
-
-        // Behavior settings matching Windows .section-label + .panel-list
+        // Behavior settings (consumer-facing)
         AmbiSectionLabel("Поведение")
         AmbiPanelList {
             SettingsToggleRow(
@@ -340,7 +148,7 @@ fun SettingsScreen(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("Интервал по умолчанию", fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
+                Text("Интервал обновления", fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
                 AmbiSegmentedControl(
                     items = listOf(6 to "6 ч", 12 to "12 ч", 24 to "24 ч", 72 to "72 ч"),
                     selected = snapshot.subUpdateIntervalHours,
@@ -349,7 +157,7 @@ fun SettingsScreen(
             }
         }
 
-        // Geo databases & backup matching Windows .section-label + .panel-list
+        // Geo databases & backup
         AmbiSectionLabel("Базы и резервные копии")
         AmbiPanelList {
             val geoDate = snapshot.geoUpdatedAt?.let { "Обновлены: ${formatDateShort(it)}" }
@@ -362,7 +170,7 @@ fun SettingsScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Базы РФ (.srs)", fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
+                    Text("Базы российских сайтов", fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
                     Text(
                         text = geoDate,
                         style = TextStyle(
@@ -427,85 +235,318 @@ fun SettingsScreen(
             }
         }
 
-        // Diagnostics & logs matching Windows .collapsible-header
-        AmbiCard(onClick = { diagExpanded = !diagExpanded }) {
+        // Collapsed Advanced Settings section (engineering parameters: TUN stack, DNS, HWID, proxy ports, TLS, logs)
+        AmbiCard(onClick = { advancedExpanded = !advancedExpanded }) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Расширенные настройки",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AmbiColors.TextPrimary,
+                    )
+                    Text(
+                        text = "Стек TUN, DNS, HWID, прокси-порты и логи ядер",
+                        fontSize = 12.sp,
+                        color = AmbiColors.TextSecondary,
+                    )
+                }
                 Text(
-                    text = "Диагностика и логи",
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = AmbiColors.TextPrimary,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = if (diagExpanded) "Свернуть" else "Открыть",
+                    text = if (advancedExpanded) "Свернуть" else "Показать",
                     fontSize = 12.sp,
                     color = AmbiColors.TextSecondary,
                 )
             }
         }
 
-        if (diagExpanded) {
-            val activeLogText = when (logTab) {
-                DiagLogTab.REPORT -> diagnostics?.reportText.orEmpty().ifBlank { "Формирование диагностического отчёта…" }
-                DiagLogTab.SINGBOX -> diagnostics?.singboxLog.orEmpty().ifBlank { "Лог sing-box пока пуст" }
-                DiagLogTab.XRAY -> diagnostics?.xrayLog.orEmpty().ifBlank { "Лог Xray пока пуст" }
-            }
-            AmbiCard {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+        if (advancedExpanded) {
+            AmbiPanelList {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    Text(
+                        text = "Стек TUN",
+                        fontSize = 13.5.sp,
+                        color = AmbiColors.TextPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
                     AmbiSegmentedControl(
                         items = listOf(
-                            DiagLogTab.REPORT to "Отчёт",
-                            DiagLogTab.SINGBOX to "sing-box",
-                            DiagLogTab.XRAY to "Xray",
+                            TunStacks.GVISOR to "gVisor",
+                            TunStacks.MIXED to "Mixed",
                         ),
-                        selected = logTab,
-                        onSelect = { logTab = it },
+                        selected = snapshot.stack,
+                        onSelect = onSetStack,
+                        modifier = Modifier.width(156.dp),
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                }
+
+                AmbiPanelDivider()
+
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Прямой РФ DNS", fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
+                    Text("DNS для российских сайтов и исключений", fontSize = 12.sp, color = AmbiColors.TextSecondary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = dnsInput,
+                            onValueChange = { dnsInput = it },
+                            placeholder = {
+                                Text(
+                                    text = "77.88.8.8",
+                                    style = TextStyle(
+                                        fontSize = 13.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontFeatureSettings = "tnum, zero 0",
+                                    ),
+                                )
+                            },
+                            textStyle = TextStyle(
+                                fontSize = 13.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontFeatureSettings = "tnum, zero 0",
+                                color = AmbiColors.TextPrimary,
+                            ),
+                            singleLine = true,
+                            colors = ambiFieldColors(),
+                            shape = RoundedCornerShape(AmbiDimens.RadiusControl),
+                            modifier = Modifier.weight(1f),
+                        )
                         AmbiButton(
-                            text = "Обновить",
-                            onClick = onRefreshDiagnostics,
+                            text = "Применить",
+                            onClick = { onSaveDirectDns(dnsInput) },
+                            compact = true,
+                        )
+                    }
+                }
+
+                AmbiPanelDivider()
+
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Device HWID (для подписок)", fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
+                    Text("Идентификатор устройства для привязки подписки", fontSize = 12.sp, color = AmbiColors.TextSecondary)
+                    OutlinedTextField(
+                        value = hwidInput,
+                        onValueChange = { hwidInput = it },
+                        textStyle = TextStyle(
+                            fontSize = 12.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontFeatureSettings = "tnum, zero 0",
+                            color = AmbiColors.TextPrimary,
+                        ),
+                        singleLine = true,
+                        colors = ambiFieldColors(),
+                        shape = RoundedCornerShape(AmbiDimens.RadiusControl),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AmbiButton(
+                            text = "Сохранить",
+                            onClick = { onSaveHwid(hwidInput) },
                             compact = true,
                         )
                         AmbiButton(
-                            text = "Скопировать",
+                            text = "Сбросить",
                             onClick = {
-                                val cm = context.getSystemService(ClipboardManager::class.java)
-                                cm?.setPrimaryClip(ClipData.newPlainText("Ambi Log", activeLogText))
-                                onToastMessage("Лог скопирован")
+                                val def = RuleAssetsSeeder.computeDefaultDeviceHwid(context)
+                                hwidInput = def
+                                onSaveHwid(def)
                             },
                             compact = true,
                         )
                     }
+                }
 
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 120.dp, max = 260.dp)
-                            .background(AmbiColors.BgSurfaceMuted, RoundedCornerShape(AmbiDimens.RadiusControl))
-                            .border(1.dp, AmbiColors.BorderSubtle, RoundedCornerShape(AmbiDimens.RadiusControl))
-                            .padding(10.dp)
-                            .verticalScroll(rememberScrollState())
-                            .horizontalScroll(rememberScrollState()),
+                AmbiPanelDivider()
+
+                SettingsToggleRow(
+                    title = "Разрешить небезопасный TLS (allowInsecure)",
+                    subtitle = "Отключает проверку сертификата для узлов с allowInsecure=1. Включайте только при доверии к провайдеру.",
+                    checked = snapshot.allowInsecureTls,
+                    onCheckedChange = onRequestAllowInsecureTls,
+                )
+
+                AmbiPanelDivider()
+
+                val mixedPort = snapshot.mixedPort ?: 17808
+                val proxyAddr = "127.0.0.1:$mixedPort"
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("Локальные прокси-порты", fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
+                    Text(
+                        text = if (snapshot.tunnelRunning && snapshot.mixedPort != null) {
+                            "Активен сейчас (HTTP и SOCKS5 на одном mixed-порту)"
+                        } else {
+                            "Порт по умолчанию (активируется при запуске VPN)"
+                        },
+                        fontSize = 12.sp,
+                        color = AmbiColors.TextSecondary,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            text = activeLogText,
-                            style = TextStyle(
-                                fontSize = 11.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontFeatureSettings = "zero 0",
-                            ),
+                            text = "HTTP прокси",
+                            fontSize = 12.5.sp,
                             color = AmbiColors.TextSecondary,
+                            modifier = Modifier.weight(1f),
                         )
+                        Text(
+                            text = proxyAddr,
+                            style = TextStyle(
+                                fontSize = 12.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontFeatureSettings = "tnum, zero 0",
+                            ),
+                            color = AmbiColors.TextPrimary,
+                        )
+                        AmbiButton(
+                            text = "Копировать",
+                            onClick = {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText("Ambi HTTP Proxy", "http://$proxyAddr"))
+                                onToastMessage("HTTP-прокси http://$proxyAddr скопирован")
+                            },
+                            compact = true,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "SOCKS5 прокси",
+                            fontSize = 12.5.sp,
+                            color = AmbiColors.TextSecondary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = proxyAddr,
+                            style = TextStyle(
+                                fontSize = 12.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontFeatureSettings = "tnum, zero 0",
+                            ),
+                            color = AmbiColors.TextPrimary,
+                        )
+                        AmbiButton(
+                            text = "Копировать",
+                            onClick = {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText("Ambi SOCKS5 Proxy", "socks5://$proxyAddr"))
+                                onToastMessage("SOCKS5-прокси socks5://$proxyAddr скопирован")
+                            },
+                            compact = true,
+                        )
+                    }
+                }
+            }
+
+            AmbiCard(onClick = { diagExpanded = !diagExpanded }) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Диагностика и логи ядер",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AmbiColors.TextPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = if (diagExpanded) "Свернуть" else "Открыть",
+                        fontSize = 12.sp,
+                        color = AmbiColors.TextSecondary,
+                    )
+                }
+            }
+
+            if (diagExpanded) {
+                val activeLogText = when (logTab) {
+                    DiagLogTab.REPORT -> diagnostics?.reportText.orEmpty().ifBlank { "Формирование диагностического отчёта…" }
+                    DiagLogTab.SINGBOX -> diagnostics?.singboxLog.orEmpty().ifBlank { "Лог sing-box пока пуст" }
+                    DiagLogTab.XRAY -> diagnostics?.xrayLog.orEmpty().ifBlank { "Лог Xray пока пуст" }
+                }
+                AmbiCard {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        AmbiSegmentedControl(
+                            items = listOf(
+                                DiagLogTab.REPORT to "Отчёт",
+                                DiagLogTab.SINGBOX to "sing-box",
+                                DiagLogTab.XRAY to "Xray",
+                            ),
+                            selected = logTab,
+                            onSelect = { logTab = it },
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AmbiButton(
+                                text = "Обновить",
+                                onClick = onRefreshDiagnostics,
+                                compact = true,
+                            )
+                            AmbiButton(
+                                text = "Скопировать",
+                                onClick = {
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Ambi Log", activeLogText))
+                                    onToastMessage("Лог скопирован")
+                                },
+                                compact = true,
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 120.dp, max = 260.dp)
+                                .background(AmbiColors.BgSurfaceMuted, RoundedCornerShape(AmbiDimens.RadiusControl))
+                                .border(1.dp, AmbiColors.BorderSubtle, RoundedCornerShape(AmbiDimens.RadiusControl))
+                                .padding(10.dp)
+                                .verticalScroll(rememberScrollState())
+                                .horizontalScroll(rememberScrollState()),
+                        ) {
+                            Text(
+                                text = activeLogText,
+                                style = TextStyle(
+                                    fontSize = 11.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontFeatureSettings = "zero 0",
+                                ),
+                                color = AmbiColors.TextSecondary,
+                            )
+                        }
                     }
                 }
             }
@@ -538,7 +579,7 @@ fun SettingsScreen(
                             color = AmbiColors.TextPrimary,
                         )
                         Text(
-                            text = "sing-box · Xray · TUN",
+                            text = "Умная маршрутизация трафика",
                             fontSize = 12.sp,
                             color = AmbiColors.TextSecondary,
                         )
@@ -568,6 +609,11 @@ fun SettingsScreen(
                             compact = true,
                         )
                     }
+                    AmbiButton(
+                        text = "Лицензии",
+                        onClick = onOpenLicenses,
+                        compact = true,
+                    )
                 }
             }
         }

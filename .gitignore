@@ -32,7 +32,15 @@ Thumbs.db
 /android/app/src/main/jniLibs/
 /android/app/src/main/assets/rules/*.srs
 /android/app/src/main/assets/rules/*.json
+/android/app/src/main/assets/licenses/
 *.apk
 *.aab
 *.jks
 *.keystore
+
+# Local audit outputs, signing keys, and workspace skills
+/keys/
+.agents/
+.agent/
+audit/
+

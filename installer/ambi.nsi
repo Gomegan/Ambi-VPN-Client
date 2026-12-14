@@ -17,6 +17,64 @@ SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "LogicLib.nsh"
+
+; Helper: StrContains (Needle on top, Haystack below -> returns Needle if found, "" otherwise)
+Function StrContains
+  Exch $R1 ; needle
+  Exch
+  Exch $R2 ; haystack
+  Push $R3
+  Push $R4
+  Push $R5
+  StrLen $R3 $R1
+  StrCpy $R4 0
+  loop_sc:
+    StrCpy $R5 $R2 $R3 $R4
+    StrCmp $R5 $R1 found_sc
+    StrCmp $R5 "" notfound_sc
+    IntOp $R4 $R4 + 1
+    Goto loop_sc
+  found_sc:
+    StrCpy $R1 $R1
+    Goto done_sc
+  notfound_sc:
+    StrCpy $R1 ""
+  done_sc:
+    Pop $R5
+    Pop $R4
+    Pop $R3
+    Pop $R2
+    Exch $R1
+FunctionEnd
+
+Function un.StrContains
+  Exch $R1
+  Exch
+  Exch $R2
+  Push $R3
+  Push $R4
+  Push $R5
+  StrLen $R3 $R1
+  StrCpy $R4 0
+  un_loop_sc:
+    StrCpy $R5 $R2 $R3 $R4
+    StrCmp $R5 $R1 un_found_sc
+    StrCmp $R5 "" un_notfound_sc
+    IntOp $R4 $R4 + 1
+    Goto un_loop_sc
+  un_found_sc:
+    StrCpy $R1 $R1
+    Goto un_done_sc
+  un_notfound_sc:
+    StrCpy $R1 ""
+  un_done_sc:
+    Pop $R5
+    Pop $R4
+    Pop $R3
+    Pop $R2
+    Exch $R1
+FunctionEnd
 
 Name "Ambi ${VERSION}"
 OutFile "${OUT_FILE}"
@@ -54,30 +112,57 @@ Section "Ambi и служба AmbiService" SecCore
   SetRegView 64
 
   ; Stop running AmbiService and Ambi.exe cleanly before replacing files
-  nsExec::ExecToLog 'sc.exe stop AmbiService'
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" stop AmbiService'
   Pop $0
-  nsExec::ExecToLog 'taskkill.exe /IM Ambi.exe /F'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM Ambi.exe /F'
   Pop $0
-  Sleep 1200
+  ; Wait up to 10s for AmbiService to reach STOPPED state instead of blind Sleep
+  StrCpy $R0 0
+  wait_stop_install:
+    nsExec::ExecToStack '"$SYSDIR\sc.exe" query AmbiService'
+    Pop $0
+    Pop $1
+    ${If} $0 != 0
+      Goto wait_stop_install_done
+    ${EndIf}
+    Push $1
+    Push "STOPPED"
+    Call StrContains
+    Pop $2
+    ${If} $2 != ""
+      Goto wait_stop_install_done
+    ${EndIf}
+    IntOp $R0 $R0 + 1
+    ${If} $R0 >= 25
+      Goto wait_stop_install_done
+    ${EndIf}
+    Sleep 400
+    Goto wait_stop_install
+  wait_stop_install_done:
 
   SetOutPath "$INSTDIR"
   File /r "${STAGING_DIR}\*.*"
 
+  ; Lock down $INSTDIR ACLs so non-admin users cannot hijack SYSTEM service binaries/DLLs
+  ; SIDs: S-1-5-18 (SYSTEM), S-1-5-32-544 (Administrators), S-1-5-32-545 (Users)
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$INSTDIR" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(OI)(CI)RX"'
+  Pop $0
+
   ; Install or update Windows Service AmbiService (runs rf-vpn-runner.exe service under LocalSystem)
-  nsExec::ExecToLog 'sc.exe query AmbiService'
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" query AmbiService'
   Pop $0
   ${If} $0 == 0
-    nsExec::ExecToLog 'sc.exe config AmbiService binPath= "\"$INSTDIR\rf-vpn-runner.exe\" service" start= auto DisplayName= "Ambi VPN Service"'
+    nsExec::ExecToLog '"$SYSDIR\sc.exe" config AmbiService binPath= "\"$INSTDIR\rf-vpn-runner.exe\" service" start= auto DisplayName= "Ambi VPN Service"'
     Pop $0
   ${Else}
-    nsExec::ExecToLog 'sc.exe create AmbiService binPath= "\"$INSTDIR\rf-vpn-runner.exe\" service" start= auto DisplayName= "Ambi VPN Service"'
+    nsExec::ExecToLog '"$SYSDIR\sc.exe" create AmbiService binPath= "\"$INSTDIR\rf-vpn-runner.exe\" service" start= auto DisplayName= "Ambi VPN Service"'
     Pop $0
   ${EndIf}
-  nsExec::ExecToLog 'sc.exe description AmbiService "Ambi VPN TUN Service (runs sing-box and xray without UAC)"'
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" description AmbiService "Ambi VPN TUN Service (runs sing-box and xray without UAC)"'
   Pop $0
-  nsExec::ExecToLog 'sc.exe failure AmbiService reset= 86400 actions= restart/3000/restart/5000/""/0'
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" failure AmbiService reset= 86400 actions= restart/3000/restart/5000/""/0'
   Pop $0
-  nsExec::ExecToLog 'sc.exe start AmbiService'
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" start AmbiService'
   Pop $0
 
   ; Start Menu shortcut (app launch only)
@@ -133,17 +218,43 @@ LangString DESC_SecProtocols ${LANG_ENGLISH} "Open incy:// and ambi:// subscript
 Section "Uninstall"
   SetRegView 64
 
-  ; Stop and delete AmbiService
-  nsExec::ExecToLog 'sc.exe stop AmbiService'
+  ; Stop and delete AmbiService (poll until STOPPED up to 10s)
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" stop AmbiService'
   Pop $0
-  Sleep 1200
-  nsExec::ExecToLog 'sc.exe delete AmbiService'
+  StrCpy $R0 0
+  wait_stop_uninst:
+    nsExec::ExecToStack '"$SYSDIR\sc.exe" query AmbiService'
+    Pop $0
+    Pop $1
+    ${If} $0 != 0
+      Goto wait_stop_uninst_done
+    ${EndIf}
+    Push $1
+    Push "STOPPED"
+    Call un.StrContains
+    Pop $2
+    ${If} $2 != ""
+      Goto wait_stop_uninst_done
+    ${EndIf}
+    IntOp $R0 $R0 + 1
+    ${If} $R0 >= 25
+      Goto wait_stop_uninst_done
+    ${EndIf}
+    Sleep 400
+    Goto wait_stop_uninst
+  wait_stop_uninst_done:
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" delete AmbiService'
   Pop $0
 
   ; Stop Ambi.exe if running
-  nsExec::ExecToLog 'taskkill.exe /IM Ambi.exe /F'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM Ambi.exe /F'
   Pop $0
-  Sleep 500
+  Sleep 400
+
+  ; Clean up service isolated runtime in %ProgramData%\Ambi\service-runtime
+  SetShellVarContext all
+  RMDir /r "$APPDATA\Ambi\service-runtime"
+  SetShellVarContext current
 
   ; Force-clear current user's WinINET system proxy and refresh WinINET
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyEnable" 0

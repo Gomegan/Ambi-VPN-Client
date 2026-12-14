@@ -5,6 +5,7 @@ pub mod clash_api;
 #[cfg(windows)]
 pub mod conflicts;
 pub mod geo_update;
+pub mod http_safe;
 #[cfg(windows)]
 pub mod ipc;
 pub mod models;
@@ -21,5 +22,7 @@ pub mod subscriptions;
 pub mod updater;
 #[cfg(windows)]
 pub mod win_net;
+#[cfg(windows)]
+pub mod win_util;
 pub mod xray_convert;
 pub mod xray_gen;

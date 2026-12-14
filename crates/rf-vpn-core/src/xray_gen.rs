@@ -1,6 +1,7 @@
-use crate::models::{Node, NodeBackend, XrayBridgeRoute};
+use crate::models::{Node, NodeBackend, NodeRole, XrayBridgeRoute};
 use rand::Rng;
 use serde_json::{json, Value};
+use std::net::IpAddr;
 
 pub const DEFAULT_XRAY_BRIDGE_PORT: u16 = 20170;
 
@@ -33,15 +34,9 @@ fn sanitize_xray_sockopt(
     map.remove("interface");
     map.remove("tproxy");
 
-    let needs_domain_strategy = map
-        .get("domainStrategy")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().is_empty() || s.eq_ignore_ascii_case("AsIs"))
-        .unwrap_or(true);
-    if needs_domain_strategy {
-        let strategy = if is_ipv6_host { "UseIPv4v6" } else { "UseIPv4" };
-        map.insert("domainStrategy".to_string(), json!(strategy));
-    }
+    // Always enforce safe domainStrategy so untrusted JSON cannot force unexpected IPv6/AsIs leaks.
+    let strategy = if is_ipv6_host { "UseIPv4v6" } else { "UseIPv4" };
+    map.insert("domainStrategy".to_string(), json!(strategy));
 
     match keep_dialer_proxy {
         Some(tag) if !tag.is_empty() => {
@@ -53,14 +48,28 @@ fn sanitize_xray_sockopt(
     }
 }
 
+fn strip_insecure_tls_from_stream(stream_map: &mut serde_json::Map<String, Value>) {
+    if let Some(tls) = stream_map
+        .get_mut("tlsSettings")
+        .and_then(|v| v.as_object_mut())
+    {
+        tls.remove("allowInsecure");
+    }
+}
+
 fn sanitize_outbound_stream_settings(
     ob: &mut Value,
     keep_dialer_proxy: Option<&str>,
     is_ipv6_host: bool,
+    allow_insecure_tls: bool,
 ) {
     let Some(ob_map) = ob.as_object_mut() else {
         return;
     };
+    // Strip legacy routing/binding overrides from untrusted subscription JSON.
+    ob_map.remove("proxySettings");
+    ob_map.remove("sendThrough");
+
     let stream_val = ob_map
         .entry("streamSettings".to_string())
         .or_insert_with(|| json!({}));
@@ -69,31 +78,74 @@ fn sanitize_outbound_stream_settings(
             .entry("sockopt".to_string())
             .or_insert_with(|| json!({}));
         sanitize_xray_sockopt(sockopt_val, keep_dialer_proxy, is_ipv6_host);
+        if !allow_insecure_tls {
+            strip_insecure_tls_from_stream(stream_map);
+        }
 
-        // Also sanitize nested `downloadSettings.sockopt` for XHTTP / SplitHTTP XMUX profiles.
+        // Also sanitize nested `downloadSettings.sockopt` and TLS for XHTTP / SplitHTTP XMUX profiles.
         for key in ["xhttpSettings", "splithttpSettings"] {
-            if let Some(dl_sockopt) = stream_map
+            if let Some(dl_map) = stream_map
                 .get_mut(key)
                 .and_then(|v| v.get_mut("downloadSettings"))
-                .and_then(|v| v.get_mut("sockopt"))
+                .and_then(|v| v.as_object_mut())
             {
+                let dl_sockopt = dl_map
+                    .entry("sockopt".to_string())
+                    .or_insert_with(|| json!({}));
                 sanitize_xray_sockopt(dl_sockopt, keep_dialer_proxy, is_ipv6_host);
+                if !allow_insecure_tls {
+                    strip_insecure_tls_from_stream(dl_map);
+                }
             }
         }
     }
 }
 
+fn is_safe_freedom_dialer_helper(helper: &Value) -> bool {
+    let Some(map) = helper.as_object() else {
+        return false;
+    };
+    let proto = map
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if proto != "freedom" {
+        return false;
+    }
+    // Reject freedom `redirect` which could divert outbound connections to 127.0.0.1 / LAN.
+    let has_redirect = map
+        .get("settings")
+        .and_then(|s| s.get("redirect"))
+        .and_then(|r| r.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    !has_redirect
+}
+
 /// Builds ONE unified xray-core JSON configuration serving all Xray-bridge nodes
 /// simultaneously over a single local 127.0.0.1 SOCKS5 inbound (`udp: true`) using
 /// password authentication + `routing.rules[].user`.
-/// Uses explicit `direct_dns_ip` (never "localhost") so DNS queries originate from
-/// `xray.exe` directly rather than Windows `svchost.exe` (`Dnscache`).
+/// Defaults to verified TLS (`allow_insecure_tls = false`).
 pub fn generate_xray_config(
     nodes: &[Node],
     bridge_port: u16,
     direct_dns_ip: &str,
 ) -> Option<(Value, Vec<XrayBridgeRoute>)> {
-    let xray_nodes: Vec<&Node> = nodes.iter().filter(|n| n.needs_xray_bridge).collect();
+    generate_xray_config_with_options(nodes, bridge_port, direct_dns_ip, false)
+}
+
+/// Same as `generate_xray_config`, with explicit opt-in for `tlsSettings.allowInsecure`.
+pub fn generate_xray_config_with_options(
+    nodes: &[Node],
+    bridge_port: u16,
+    direct_dns_ip: &str,
+    allow_insecure_tls: bool,
+) -> Option<(Value, Vec<XrayBridgeRoute>)> {
+    let xray_nodes: Vec<&Node> = nodes
+        .iter()
+        .filter(|n| n.needs_xray_bridge && n.role != NodeRole::Direct)
+        .collect();
     if xray_nodes.is_empty() {
         return None;
     }
@@ -133,9 +185,18 @@ pub fn generate_xray_config(
 
             let resolved_dialer_tag = if had_dialer_proxy {
                 if let Some(mut helper) = helper_outbound {
+                    if !is_safe_freedom_dialer_helper(&helper) {
+                        // Fail-closed: skip nodes whose dialerProxy helper attempts redirect/chaining.
+                        continue;
+                    }
                     let helper_tag = format!("dialer-{out_tag}");
                     helper["tag"] = json!(helper_tag);
-                    sanitize_outbound_stream_settings(&mut helper, None, is_ipv6_host);
+                    sanitize_outbound_stream_settings(
+                        &mut helper,
+                        None,
+                        is_ipv6_host,
+                        allow_insecure_tls,
+                    );
                     outbounds.push(helper);
                     Some(helper_tag)
                 } else {
@@ -145,7 +206,12 @@ pub fn generate_xray_config(
                 None
             };
 
-            sanitize_outbound_stream_settings(&mut ob, resolved_dialer_tag.as_deref(), is_ipv6_host);
+            sanitize_outbound_stream_settings(
+                &mut ob,
+                resolved_dialer_tag.as_deref(),
+                is_ipv6_host,
+                allow_insecure_tls,
+            );
             outbounds.push(ob);
 
             accounts.push(json!({
@@ -204,11 +270,13 @@ pub fn generate_xray_config(
         })
     };
 
-    let fallback_ip = if direct_dns_ip.trim().is_empty() {
-        "77.88.8.8"
-    } else {
-        direct_dns_ip.trim()
-    };
+    let fallback_ip = direct_dns_ip
+        .trim()
+        .parse::<IpAddr>()
+        .ok()
+        .filter(|ip| crate::http_safe::is_public_routable_ip(*ip))
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "77.88.8.8".to_string());
     let mut dns_servers = vec![
         json!({
             "address": "https+local://1.1.1.1/dns-query",
@@ -300,6 +368,7 @@ mod tests {
             protocol: "vless".into(),
             needs_xray_bridge: true,
             bridge_reason: Some("test_xray".into()),
+            insecure_tls: false,
             backend: NodeBackend::XrayJson {
                 outbound: json!({
                     "protocol": "vless",
@@ -404,6 +473,7 @@ mod tests {
             protocol: "vless".into(),
             needs_xray_bridge: true,
             bridge_reason: Some("xhttp_transport".into()),
+            insecure_tls: false,
             backend: NodeBackend::XrayJson {
                 outbound: json!({
                     "protocol": "vless",
@@ -452,6 +522,7 @@ mod tests {
             protocol: "vless".into(),
             needs_xray_bridge: true,
             bridge_reason: Some("test_xray".into()),
+            insecure_tls: false,
             backend: NodeBackend::XrayJson {
                 outbound: json!({
                     "protocol": "vless",

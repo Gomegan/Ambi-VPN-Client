@@ -31,6 +31,18 @@ fn non_empty_str(v: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+fn sanitize_header_str(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn has_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
 fn is_non_empty_value(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -220,6 +232,9 @@ fn build_tls_object(
         ) {
             return Err(format!("unknown_tls_field:{unknown}"));
         }
+        if m.get("disableSystemRoot").and_then(|v| v.as_bool()) == Some(true) {
+            return Err("tls_disable_system_root".to_string());
+        }
         for adv in [
             "pinnedPeerCertificateChainSha256",
             "echConfigList",
@@ -235,9 +250,11 @@ fn build_tls_object(
         }
     }
 
-    let sni = tls_map
-        .and_then(|m| non_empty_str(m.get("serverName")))
-        .unwrap_or_else(|| default_sni.to_string());
+    let sni = sanitize_header_str(
+        &tls_map
+            .and_then(|m| non_empty_str(m.get("serverName")))
+            .unwrap_or_else(|| default_sni.to_string()),
+    );
     let allow_insecure = tls_map
         .and_then(|m| m.get("allowInsecure"))
         .and_then(|v| v.as_bool())
@@ -264,9 +281,8 @@ fn build_tls_object(
         let cleaned: Vec<String> = alpn_arr
             .iter()
             .filter_map(|v| v.as_str())
-            .map(str::trim)
+            .map(sanitize_header_str)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
             .collect();
         if !cleaned.is_empty() {
             tls_out.insert("alpn".to_string(), json!(cleaned));
@@ -402,21 +418,37 @@ fn build_transport_object(
                 if m.get("acceptProxyProtocol").and_then(|v| v.as_bool()) == Some(true) {
                     return Err("ws_proxy_protocol".to_string());
                 }
+                if m.get("heartbeatPeriod").is_some_and(is_non_empty_value) {
+                    return Err("ws_heartbeat_period".to_string());
+                }
             }
-            let path = ws_map
+            let path_raw = ws_map
                 .and_then(|m| non_empty_str(m.get("path")))
                 .unwrap_or_else(|| "/".to_string());
+            let path = sanitize_header_str(&path_raw);
+            let path = if path.is_empty() { "/".to_string() } else { path };
             let mut headers_out = Map::new();
             if let Some(hdrs) = ws_map.and_then(|m| m.get("headers")).and_then(|v| v.as_object()) {
                 for (k, v) in hdrs {
+                    if has_crlf_or_nul(k) {
+                        continue;
+                    }
+                    let clean_k = k.trim();
+                    if clean_k.is_empty() {
+                        continue;
+                    }
                     if let Some(vs) = v.as_str() {
-                        headers_out.insert(k.clone(), json!(vs));
+                        let clean_v = sanitize_header_str(vs);
+                        headers_out.insert(clean_k.to_string(), json!(clean_v));
                     }
                 }
             }
-            if !headers_out.contains_key("Host") && !headers_out.contains_key("host") {
+            if !headers_out.keys().any(|k| k.eq_ignore_ascii_case("host")) {
                 if let Some(h) = ws_map.and_then(|m| non_empty_str(m.get("host"))) {
-                    headers_out.insert("Host".to_string(), json!(h));
+                    let clean_h = sanitize_header_str(&h);
+                    if !clean_h.is_empty() {
+                        headers_out.insert("Host".to_string(), json!(clean_h));
+                    }
                 }
             }
             let mut tr = json!({
@@ -444,19 +476,37 @@ fn build_transport_object(
                     return Err("httpupgrade_proxy_protocol".to_string());
                 }
             }
-            let path = hu_map
+            let path_raw = hu_map
                 .and_then(|m| non_empty_str(m.get("path")))
                 .unwrap_or_else(|| "/".to_string());
+            let path = sanitize_header_str(&path_raw);
+            let path = if path.is_empty() { "/".to_string() } else { path };
             let mut tr = json!({
                 "type": "httpupgrade",
                 "path": path
             });
             if let Some(h) = hu_map.and_then(|m| non_empty_str(m.get("host"))) {
-                tr["host"] = json!(h);
+                let clean_h = sanitize_header_str(&h);
+                if !clean_h.is_empty() {
+                    tr["host"] = json!(clean_h);
+                }
             }
             if let Some(hdrs) = hu_map.and_then(|m| m.get("headers")).and_then(|v| v.as_object()) {
-                if !hdrs.is_empty() {
-                    tr["headers"] = Value::Object(hdrs.clone());
+                let mut headers_out = Map::new();
+                for (k, v) in hdrs {
+                    if has_crlf_or_nul(k) {
+                        continue;
+                    }
+                    let clean_k = k.trim();
+                    if clean_k.is_empty() {
+                        continue;
+                    }
+                    if let Some(vs) = v.as_str() {
+                        headers_out.insert(clean_k.to_string(), json!(sanitize_header_str(vs)));
+                    }
+                }
+                if !headers_out.is_empty() {
+                    tr["headers"] = Value::Object(headers_out);
                 }
             }
             Ok((Some(tr), "httpupgrade"))
@@ -485,6 +535,9 @@ fn build_transport_object(
                 }
                 if non_empty_str(m.get("authority")).is_some() {
                     return Err("grpc_authority".to_string());
+                }
+                if m.get("multiMode").and_then(|v| v.as_bool()) == Some(true) {
+                    return Err("grpc_multi_mode".to_string());
                 }
             }
             let service_name = grpc_map
@@ -630,7 +683,9 @@ fn convert_hysteria2(
                         if ms.get("packetSize").is_some_and(is_non_empty_value) {
                             return bridge("hysteria_salamander_gecko");
                         }
-                        let pwd = non_empty_str(ms.get("password")).unwrap_or_default();
+                        let Some(pwd) = non_empty_str(ms.get("password")) else {
+                            return bridge("hysteria_salamander_empty_password");
+                        };
                         obfs_out = Some(json!({
                             "type": "salamander",
                             "password": pwd
@@ -848,6 +903,11 @@ pub fn xray_outbound_to_singbox(
         if let Some(unknown) = find_unknown_key(settings, &["servers", "address", "port", "method", "password", "uot"]) {
             return bridge(format!("ss_unknown_setting:{unknown}"));
         }
+        if let Some(servers_arr) = settings.get("servers").and_then(|v| v.as_array()) {
+            if servers_arr.len() > 1 {
+                return bridge("ss_multi_servers");
+            }
+        }
         let srv = settings
             .get("servers")
             .and_then(|v| v.as_array())
@@ -876,8 +936,6 @@ pub fn xray_outbound_to_singbox(
             "aes-256-gcm",
             "chacha20-ietf-poly1305",
             "xchacha20-ietf-poly1305",
-            "none",
-            "plain",
         ]);
         if !supported_methods.contains(method.as_str()) {
             return bridge(format!("ss_unsupported_method:{method}"));
@@ -934,6 +992,11 @@ pub fn xray_outbound_to_singbox(
             if let Some(unknown) = find_unknown_key(settings, &["vnext", "address", "port", "id", "encryption", "flow"]) {
                 return bridge(format!("vless_unknown_setting:{unknown}"));
             }
+            if let Some(vnext_arr) = settings.get("vnext").and_then(|v| v.as_array()) {
+                if vnext_arr.len() > 1 {
+                    return bridge("vless_multi_vnext");
+                }
+            }
             let (host, port, user_obj) = if let Some(vnext) = settings
                 .get("vnext")
                 .and_then(|v| v.as_array())
@@ -949,6 +1012,11 @@ pub fn xray_outbound_to_singbox(
                 let Some(port) = vnext.get("port").and_then(parse_port_u16) else {
                     return bridge("vless_missing_port");
                 };
+                if let Some(users_arr) = vnext.get("users").and_then(|u| u.as_array()) {
+                    if users_arr.len() > 1 {
+                        return bridge("vless_multi_users");
+                    }
+                }
                 let Some(user) = vnext
                     .get("users")
                     .and_then(|u| u.as_array())
@@ -1002,6 +1070,11 @@ pub fn xray_outbound_to_singbox(
             if let Some(unknown) = find_unknown_key(settings, &["servers", "address", "port", "password"]) {
                 return bridge(format!("trojan_unknown_setting:{unknown}"));
             }
+            if let Some(servers_arr) = settings.get("servers").and_then(|v| v.as_array()) {
+                if servers_arr.len() > 1 {
+                    return bridge("trojan_multi_servers");
+                }
+            }
             let srv = settings
                 .get("servers")
                 .and_then(|v| v.as_array())
@@ -1012,6 +1085,9 @@ pub fn xray_outbound_to_singbox(
                 find_unknown_key(srv, &["address", "port", "password", "email", "level", "flow"])
             {
                 return bridge(format!("trojan_unknown_server_field:{unknown}"));
+            }
+            if non_empty_str(srv.get("flow")).is_some() {
+                return bridge("trojan_flow");
             }
             let Some(host) = non_empty_str(srv.get("address")) else {
                 return bridge("trojan_missing_address");
@@ -1035,12 +1111,13 @@ pub fn xray_outbound_to_singbox(
             if let Some(unknown) = find_unknown_key(settings, &["vnext"]) {
                 return bridge(format!("vmess_unknown_setting:{unknown}"));
             }
-            let Some(vnext) = settings
-                .get("vnext")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_object())
-            else {
+            let Some(vnext_arr) = settings.get("vnext").and_then(|v| v.as_array()) else {
+                return bridge("vmess_missing_vnext");
+            };
+            if vnext_arr.len() > 1 {
+                return bridge("vmess_multi_vnext");
+            }
+            let Some(vnext) = vnext_arr.first().and_then(|v| v.as_object()) else {
                 return bridge("vmess_missing_vnext");
             };
             if let Some(unknown) = find_unknown_key(vnext, &["address", "port", "users"]) {
@@ -1052,12 +1129,13 @@ pub fn xray_outbound_to_singbox(
             let Some(port) = vnext.get("port").and_then(parse_port_u16) else {
                 return bridge("vmess_missing_port");
             };
-            let Some(user) = vnext
-                .get("users")
-                .and_then(|u| u.as_array())
-                .and_then(|a| a.first())
-                .and_then(|u| u.as_object())
-            else {
+            let Some(users_arr) = vnext.get("users").and_then(|u| u.as_array()) else {
+                return bridge("vmess_missing_user");
+            };
+            if users_arr.len() > 1 {
+                return bridge("vmess_multi_users");
+            }
+            let Some(user) = users_arr.first().and_then(|u| u.as_object()) else {
                 return bridge("vmess_missing_user");
             };
             if let Some(unknown) =
@@ -1068,7 +1146,11 @@ pub fn xray_outbound_to_singbox(
             let Some(uuid) = non_empty_str(user.get("id")) else {
                 return bridge("vmess_missing_uuid");
             };
-            let alter_id = user.get("alterId").and_then(|v| v.as_u64()).unwrap_or(0);
+            let alter_id = match user.get("alterId") {
+                Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+                Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+                _ => 0,
+            };
             let scy = non_empty_str(user.get("security"))
                 .unwrap_or_else(|| "auto".to_string())
                 .to_ascii_lowercase();

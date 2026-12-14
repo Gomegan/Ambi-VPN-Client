@@ -121,9 +121,25 @@ $badging | Where-Object { $_ -match "^(package:|sdkVersion:|targetSdkVersion:|na
 }
 
 $info = Get-Item $ReleaseApkDst
-$hash = (Get-FileHash $ReleaseApkDst -Algorithm SHA256).Hash
+$hash = (Get-FileHash $ReleaseApkDst -Algorithm SHA256).Hash.ToLowerInvariant()
 $sizeMb = [Math]::Round($info.Length / 1MB, 2)
+
+# Write fail-closed SHA256SUMS-android.txt alongside APK for GitHub Releases & in-app updater verification
+$ApkName = Split-Path -Leaf $ReleaseApkDst
+$SumsAndroidPath = Join-Path $DistAndroidDir "SHA256SUMS-android.txt"
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[System.IO.File]::WriteAllText($SumsAndroidPath, "$hash  $ApkName`n", $utf8NoBom)
+
+# Also merge APK hash into root dist-release\SHA256SUMS.txt if present
+$RootSums = Join-Path $RepoRoot "dist-release\SHA256SUMS.txt"
+if (Test-Path -LiteralPath $RootSums) {
+    $existingLines = Get-Content -LiteralPath $RootSums | Where-Object { $_ -and ($_ -notmatch [regex]::Escape($ApkName)) }
+    $merged = @($existingLines) + @("$hash  $ApkName")
+    [System.IO.File]::WriteAllText($RootSums, ($merged -join "`n") + "`n", $utf8NoBom)
+}
+
 Write-Host ""
 Write-Host "Release APK ready: $ReleaseApkDst"
+Write-Host "Checksums file: $SumsAndroidPath"
 Write-Host "Size: $($info.Length) bytes ($sizeMb MB)"
 Write-Host "SHA256: $hash"

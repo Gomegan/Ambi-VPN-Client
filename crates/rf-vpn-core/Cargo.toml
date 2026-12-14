@@ -6,8 +6,10 @@ license.workspace = true
 description = "Core orchestrator, parsers, config generators, and scanner for rf-vpn"
 
 [dependencies]
+aes-gcm = "0.10"
 base64 = { workspace = true }
 clap = { workspace = true }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "rand_core"] }
 futures-util = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
@@ -29,7 +31,6 @@ features = [
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
-    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
@@ -40,6 +41,7 @@ features = [
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Services",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -47,4 +49,3 @@ features = [
 
 [target.'cfg(not(windows))'.dependencies]
 reqwest = { workspace = true, features = ["rustls-tls"] }
-aes-gcm = "0.10"

@@ -2,16 +2,16 @@ use crate::ipc::{send_control_request, ControlServer};
 use crate::models::{AppMode, AppState, ControlInfo, RoutePolicy, TunStack};
 use crate::parser::parse_subscription_text;
 use crate::singbox_gen::{
-    allocate_runtime_ports, generate_singbox_config_desktop, load_or_create_clash_secret,
+    allocate_runtime_ports, generate_singbox_config_desktop_with_rules, load_or_create_clash_secret,
     random_hex, RuntimePorts, DEFAULT_MIXED_INBOUND_PORT,
 };
 use crate::store::{load_state, resolve_nodes_from_state};
 use crate::win_net::{
     clear_system_proxy, detect_physical_nic, flush_dns_cache, get_system_proxy_status, is_elevated,
-    is_pid_alive, launch_elevated, open_url_unelevated, set_system_proxy, JobGuard,
-    OwnerProcessWatch,
+    is_pid_alive, launch_elevated, open_url_unelevated, restore_or_clear_system_proxy,
+    set_system_proxy_with_backup, JobGuard, OwnerProcessWatch, WinInetProxyBackup,
 };
-use crate::xray_gen::generate_xray_config;
+use crate::xray_gen::generate_xray_config_with_options;
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -19,16 +19,29 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 static CONSOLE_STOP: AtomicBool = AtomicBool::new(false);
 static PROXY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_PROXY_RUNTIME_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn clear_active_system_proxy_best_effort() {
+    let dir_opt = ACTIVE_PROXY_RUNTIME_DIR
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(dir) = dir_opt {
+        let _ = restore_or_clear_system_proxy(&dir);
+    } else {
+        let _ = clear_system_proxy();
+    }
+}
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> windows::Win32::Foundation::BOOL {
     if PROXY_ACTIVE.load(Ordering::SeqCst) {
-        let _ = clear_system_proxy();
+        clear_active_system_proxy_best_effort();
     }
     CONSOLE_STOP.store(true, Ordering::SeqCst);
 
@@ -130,7 +143,7 @@ fn resolve_bin_root() -> Result<PathBuf, String> {
     ))
 }
 
-fn format_dir_for_cli(path: &Path) -> String {
+pub fn format_dir_for_cli(path: &Path) -> String {
     let s = path.to_string_lossy();
     if s.len() > 3 && s.ends_with('\\') {
         s.trim_end_matches('\\').to_string()
@@ -141,7 +154,8 @@ fn format_dir_for_cli(path: &Path) -> String {
     }
 }
 
-/// Locates `rf-vpn-runner.exe` next to the current binary, in `paths.root`, or in `target/`.
+/// Locates `rf-vpn-runner.exe` next to the current binary or in `paths.bin_root`.
+/// Never trusts user-writable `paths.root` when installed separately from `paths.bin_root`.
 pub fn resolve_runner_exe(paths: &Paths) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     if exe
@@ -158,13 +172,9 @@ pub fn resolve_runner_exe(paths: &Paths) -> Result<PathBuf, String> {
         candidates.push(exe_dir.join("rf-vpn-runner.exe"));
     }
     candidates.push(paths.bin_root.join("rf-vpn-runner.exe"));
-    candidates.push(paths.root.join("rf-vpn-runner.exe"));
     if cfg!(debug_assertions) {
-        candidates.push(paths.root.join("target").join("debug").join("rf-vpn-runner.exe"));
-        candidates.push(paths.root.join("target").join("release").join("rf-vpn-runner.exe"));
-    } else {
-        candidates.push(paths.root.join("target").join("release").join("rf-vpn-runner.exe"));
-        candidates.push(paths.root.join("target").join("debug").join("rf-vpn-runner.exe"));
+        candidates.push(paths.bin_root.join("target").join("debug").join("rf-vpn-runner.exe"));
+        candidates.push(paths.bin_root.join("target").join("release").join("rf-vpn-runner.exe"));
     }
 
     for candidate in &candidates {
@@ -191,6 +201,7 @@ impl Paths {
     pub fn resolve_for_service(service_bin_root: &Path, data_dir: &Path) -> Result<Self, String> {
         let bin_root = std::path::absolute(service_bin_root)
             .map_err(|e| format!("service bin_root failed: {e}"))?;
+        crate::win_util::check_ancestors_and_self_no_reparse(&bin_root)?;
         if !bin_root.join("bin").join("sing-box.exe").is_file() {
             return Err("В каталоге службы отсутствует bin\\sing-box.exe".to_string());
         }
@@ -206,14 +217,21 @@ impl Paths {
             .map_err(|e| format!("Не удалось создать runtime: {e}"))?;
         fs::create_dir_all(&data_sub)
             .map_err(|e| format!("Не удалось создать data: {e}"))?;
+        let _ = crate::win_util::check_optional_path_no_reparse(&runtime_dir)?;
+
+        // Isolate privileged service configs & rule-sets into SYSTEM/Administrators-only %ProgramData%\Ambi\service-runtime
+        // so user-writable data_dir cannot race sing-box.json/xray.json or plant rule symlinks.
+        let secure_dir = crate::win_util::ensure_secure_service_runtime_dir()?;
+        let service_rules_dir = secure_dir.join("rules");
+        stage_service_rules(&bin_root.join("rules"), &root.join("rules"), &service_rules_dir, false)?;
 
         Ok(Self {
             ui_dir: bin_root.join("ui"),
             bin_singbox: bin_root.join("bin").join("sing-box.exe"),
             bin_xray: bin_root.join("bin").join("xray.exe"),
-            singbox_cfg: runtime_dir.join("sing-box.json"),
-            xray_cfg: runtime_dir.join("xray.json"),
-            pending_meta: runtime_dir.join("pending-meta.json"),
+            singbox_cfg: secure_dir.join("sing-box.json"),
+            xray_cfg: secure_dir.join("xray.json"),
+            pending_meta: secure_dir.join("pending-meta.json"),
             control_file: runtime_dir.join("control.json"),
             singbox_log: runtime_dir.join("sing-box.log"),
             xray_log: runtime_dir.join("xray.log"),
@@ -224,17 +242,15 @@ impl Paths {
             bin_root,
             runtime_dir,
             data_dir: data_sub,
+            rules_dir: service_rules_dir,
             root,
         })
     }
 
     pub fn resolve_with_data_dir(data_dir_override: Option<&Path>) -> Result<Self, String> {
-        let bin_root = match data_dir_override {
-            Some(dir) if dir.join("bin").join("sing-box.exe").exists() => {
-                std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())
-            }
-            _ => resolve_bin_root()?,
-        };
+        // Security: always locate executable binaries relative to current_exe(), NEVER from
+        // a user-writable `--data-dir` (prevents `%LOCALAPPDATA%\Ambi\bin` UAC hijack).
+        let bin_root = resolve_bin_root()?;
 
         let root = match data_dir_override {
             Some(dir) => std::path::absolute(dir).map_err(|e| format!("absolute path failed: {e}"))?,
@@ -257,6 +273,7 @@ impl Paths {
 
         let runtime_dir = root.join("runtime");
         let data_dir = root.join("data");
+        let rules_dir = root.join("rules");
         fs::create_dir_all(&runtime_dir)
             .map_err(|e| format!("Не удалось создать runtime: {e}"))?;
         fs::create_dir_all(&data_dir)
@@ -279,9 +296,98 @@ impl Paths {
             bin_root,
             runtime_dir,
             data_dir,
+            rules_dir,
             root,
         })
     }
+}
+
+const SERVICE_RULE_FILES_SRS: &[&str] = &[
+    "geoip-ru.srs",
+    "geosite-category-ru.srs",
+    "geosite-category-gov-ru.srs",
+    "geosite-category-bank-ru.srs",
+    "geosite-category-ecommerce-ru.srs",
+    "geosite-category-education-ru.srs",
+    "geosite-category-media-ru.srs",
+];
+
+const SERVICE_RULE_FILES_JSON: &[&str] = &[
+    "user-direct.json",
+    "user-eu.json",
+    "user-us.json",
+    "user-block.json",
+];
+
+/// Safely copies validated rule files (`.srs` and `user-*.json`) into `AmbiService`'s isolated
+/// SYSTEM-only runtime directory without following symlinks/junctions.
+pub fn stage_service_rules(
+    bin_rules_dir: &Path,
+    user_rules_dir: &Path,
+    dst_rules_dir: &Path,
+    only_user_json: bool,
+) -> Result<(), String> {
+    const MAX_RULE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    fs::create_dir_all(dst_rules_dir)
+        .map_err(|e| format!("Не удалось создать служебную папку правил: {e}"))?;
+
+    let copy_checked = |src: &Path, dst: &Path, is_srs: bool| -> Result<(), String> {
+        let exists = crate::win_util::check_optional_path_no_reparse(src)?;
+        if !exists {
+            return Ok(());
+        }
+        let meta = fs::symlink_metadata(src)
+            .map_err(|e| format!("Не удалось прочитать метаданные {}: {e}", src.display()))?;
+        if !meta.is_file() || meta.len() > MAX_RULE_FILE_BYTES {
+            return Err(format!("Некорректный файл правил: {}", src.display()));
+        }
+        let bytes = fs::read(src)
+            .map_err(|e| format!("Не удалось прочитать {}: {e}", src.display()))?;
+        if is_srs {
+            crate::geo_update::validate_srs_bytes(&bytes)?;
+        } else {
+            let v: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Некорректный JSON правил {}: {e}", src.display()))?;
+            if !v.is_object() {
+                return Err(format!("Ожидался JSON-объект в {}", src.display()));
+            }
+        }
+        let tmp = dst.with_extension("stage.tmp");
+        fs::write(&tmp, &bytes)
+            .map_err(|e| format!("Не удалось записать {}: {e}", tmp.display()))?;
+        crate::win_util::atomic_replace_file(&tmp, dst).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })?;
+        Ok(())
+    };
+
+    if !only_user_json {
+        for name in SERVICE_RULE_FILES_SRS {
+            let user_src = user_rules_dir.join(name);
+            let bin_src = bin_rules_dir.join(name);
+            let dst = dst_rules_dir.join(name);
+            if user_src.is_file() {
+                if copy_checked(&user_src, &dst, true).is_err() && bin_src.is_file() {
+                    copy_checked(&bin_src, &dst, true)?;
+                }
+            } else if bin_src.is_file() {
+                copy_checked(&bin_src, &dst, true)?;
+            }
+        }
+    }
+
+    for name in SERVICE_RULE_FILES_JSON {
+        let user_src = user_rules_dir.join(name);
+        let bin_src = bin_rules_dir.join(name);
+        let dst = dst_rules_dir.join(name);
+        if user_src.is_file() {
+            copy_checked(&user_src, &dst, false)?;
+        } else if !only_user_json && bin_src.is_file() {
+            copy_checked(&bin_src, &dst, false)?;
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,8 +454,12 @@ pub fn generate_for_nodes(
         state.direct_dns.trim()
     };
 
-    let (xray_routes, has_xray_bridge) =
-        match generate_xray_config(nodes, ports.xray_bridge_port, direct_dns_ip) {
+    let (xray_routes, has_xray_bridge) = match generate_xray_config_with_options(
+        nodes,
+        ports.xray_bridge_port,
+        direct_dns_ip,
+        state.allow_insecure_tls,
+    ) {
             Some((xray_json, routes)) => {
                 let text = serde_json::to_string_pretty(&xray_json)
                     .map_err(|e| format!("Ошибка сериализации xray.json: {e}"))?;
@@ -378,9 +488,10 @@ pub fn generate_for_nodes(
         );
     }
 
-    let sb_gen = generate_singbox_config_desktop(
+    let sb_gen = generate_singbox_config_desktop_with_rules(
         &paths.root,
         &paths.ui_dir,
+        Some(&paths.rules_dir),
         nodes,
         &xray_routes,
         state,
@@ -420,7 +531,7 @@ pub fn validate_configs(paths: &Paths, check_xray: bool) -> Result<(), String> {
     sb_cmd
         .args(["check", "--disable-color", "-c"])
         .arg(&paths.singbox_cfg)
-        .current_dir(&paths.root)
+        .current_dir(&paths.bin_root)
         .stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -442,7 +553,7 @@ pub fn validate_configs(paths: &Paths, check_xray: bool) -> Result<(), String> {
         xr_cmd
             .args(["run", "-test", "-c"])
             .arg(&paths.xray_cfg)
-            .current_dir(&paths.root)
+            .current_dir(&paths.bin_root)
             .stdin(Stdio::null());
         #[cfg(windows)]
         {
@@ -537,7 +648,23 @@ pub fn read_active_control(paths: &Paths) -> Option<ControlInfo> {
     let raw = fs::read_to_string(&paths.control_file).ok()?;
     let info: ControlInfo = serde_json::from_str(&raw).ok()?;
     if is_pid_alive(info.pid) {
-        return Some(info);
+        // Guard against PID reuse: if we can inspect the process image path, verify it is
+        // actually `rf-vpn-runner.exe`; if access is denied (SYSTEM/elevated), confirm IPC port listens.
+        if let Some(img) = crate::win_util::query_process_image_path(info.pid) {
+            let is_runner = Path::new(&img)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("rf-vpn-runner.exe"));
+            if is_runner {
+                return Some(info);
+            }
+            return None;
+        }
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], info.port));
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
+            return Some(info);
+        }
+        return None;
     }
     if info.managed_by_service {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], info.port));
@@ -577,10 +704,11 @@ pub fn stop_active(paths: &Paths) -> Result<(), String> {
         }
         return Err("Процесс не завершился за 5 секунд; используйте reset-network.ps1".to_string());
     }
-    let _ = clear_system_proxy();
+    let _ = restore_or_clear_system_proxy(&paths.runtime_dir);
     let _ = fs::remove_file(&paths.control_file);
     let _ = fs::remove_file(&paths.singbox_cfg);
     let _ = fs::remove_file(&paths.xray_cfg);
+    let _ = fs::remove_file(&paths.pending_meta);
     flush_dns_cache();
     println!("Активный раннер rf-vpn не найден (системный прокси и кэш DNS проверены).");
     Ok(())
@@ -652,18 +780,28 @@ fn start_background_inner(
             TunStack::Gvisor => "gvisor",
             TunStack::Mixed => "mixed",
         };
+        let safe_dns: std::net::Ipv4Addr = state
+            .direct_dns
+            .trim()
+            .parse()
+            .unwrap_or(std::net::Ipv4Addr::new(77, 88, 8, 8));
         let mut args = format!(
             "--data-dir \"{}\" runner --mode tun --stack {} --dns \"{}\" --skip-gen --owner-pid {}",
-            data_dir_arg, stack_arg, state.direct_dns, gui_pid
+            data_dir_arg, stack_arg, safe_dns, gui_pid
         );
         if let Some(plan_path) = resolve_plan_file {
             args.push_str(&format!(
                 " --resolve-conflicts-file \"{}\"",
-                plan_path.display()
+                format_dir_for_cli(plan_path)
             ));
         }
-        launch_elevated(&runner_exe, &args, &paths.root)?;
+        launch_elevated(&runner_exe, &args, &paths.bin_root)?;
     } else {
+        let safe_dns: std::net::Ipv4Addr = state
+            .direct_dns
+            .trim()
+            .parse()
+            .unwrap_or(std::net::Ipv4Addr::new(77, 88, 8, 8));
         let mut cmd = Command::new(&runner_exe);
         cmd.arg("--data-dir")
             .arg(&paths.root)
@@ -679,11 +817,11 @@ fn start_background_inner(
                 TunStack::Mixed => "mixed",
             })
             .arg("--dns")
-            .arg(&state.direct_dns)
+            .arg(safe_dns.to_string())
             .arg("--skip-gen")
             .arg("--owner-pid")
             .arg(gui_pid.to_string())
-            .current_dir(&paths.root)
+            .current_dir(&paths.bin_root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -780,15 +918,19 @@ pub fn start_orchestrated(
             TunStack::Gvisor => "gvisor",
             TunStack::Mixed => "mixed",
         };
+        let safe_dns: std::net::Ipv4Addr = direct_dns_ip
+            .trim()
+            .parse()
+            .unwrap_or(std::net::Ipv4Addr::new(77, 88, 8, 8));
         let mut args = format!(
             "--data-dir \"{}\" runner --mode tun --stack {} --dns \"{}\" --skip-gen",
-            data_dir_arg, stack_arg, direct_dns_ip
+            data_dir_arg, stack_arg, safe_dns
         );
         if let Some(p) = input_path {
-            args.push_str(&format!(" --input \"{}\"", p.display()));
+            args.push_str(&format!(" --input \"{}\"", format_dir_for_cli(p)));
         }
         println!("Запуск TUN-раннера с запросом UAC...");
-        launch_elevated(&runner_exe, &args, &paths.root)?;
+        launch_elevated(&runner_exe, &args, &paths.bin_root)?;
 
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(12) {
@@ -874,26 +1016,36 @@ pub fn run_runner_loop(
     result
 }
 
-/// Clears leftover Ambi/sing-box WinINET system proxy if no active runner exists.
+/// Clears or restores leftover Ambi/sing-box WinINET system proxy if no active runner exists.
 /// Does NOT touch proxies pointing to external hosts/ports (such as Happ or corporate proxies).
 pub fn cleanup_orphan_system_proxy(paths: &Paths) -> bool {
     if read_active_vpn_control(paths).is_some() {
         return false;
     }
+    let backup_path = paths.runtime_dir.join("proxy-backup.json");
+    let backup = fs::read_to_string(&backup_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<WinInetProxyBackup>(&s).ok());
+
     let (enabled, server) = get_system_proxy_status();
     if !enabled {
+        let _ = fs::remove_file(&backup_path);
         return false;
     }
     let srv_trim = server.trim();
-    let matches_ambi_port = srv_trim == format!("127.0.0.1:{DEFAULT_MIXED_INBOUND_PORT}")
+    let matches_backup = backup
+        .as_ref()
+        .is_some_and(|b| !b.applied_server.is_empty() && srv_trim.eq_ignore_ascii_case(&b.applied_server));
+    let matches_ambi_port = matches_backup
+        || srv_trim == format!("127.0.0.1:{DEFAULT_MIXED_INBOUND_PORT}")
         || srv_trim == format!("localhost:{DEFAULT_MIXED_INBOUND_PORT}")
         || srv_trim == "127.0.0.1:10808"
         || srv_trim == "localhost:10808";
-    if matches_ambi_port && clear_system_proxy().is_ok() {
+    if matches_ambi_port && restore_or_clear_system_proxy(&paths.runtime_dir).is_ok() {
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&paths.tray_log) {
             let _ = writeln!(
                 f,
-                "[WARN] Обнаружен остаточный системный прокси Ambi ({srv_trim}) без активного раннера — очищен при старте."
+                "[WARN] Обнаружен остаточный системный прокси Ambi ({srv_trim}) без активного раннера — восстановлен при старте."
             );
         }
         return true;
@@ -903,19 +1055,21 @@ pub fn cleanup_orphan_system_proxy(paths: &Paths) -> bool {
 
 struct ShutdownListenerGuard {
     hwnd_raw: isize,
+    thread_id: u32,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ShutdownListenerGuard {
     fn spawn() -> Self {
         use std::sync::mpsc;
-        let (tx, rx) = mpsc::channel::<isize>();
+        let (tx, rx) = mpsc::channel::<(isize, u32)>();
         let thread = std::thread::spawn(move || unsafe {
             use std::ffi::OsStr;
             use std::os::windows::ffi::OsStrExt;
             use windows::core::PCWSTR;
             use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows::Win32::System::Threading::GetCurrentThreadId;
             use windows::Win32::UI::WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
                 PostQuitMessage, RegisterClassW, TranslateMessage, CW_USEDEFAULT, MSG,
@@ -932,7 +1086,7 @@ impl ShutdownListenerGuard {
                 match msg {
                     WM_QUERYENDSESSION => {
                         if PROXY_ACTIVE.load(Ordering::SeqCst) {
-                            let _ = clear_system_proxy();
+                            clear_active_system_proxy_best_effort();
                         }
                         CONSOLE_STOP.store(true, Ordering::SeqCst);
                         LRESULT(1)
@@ -940,7 +1094,7 @@ impl ShutdownListenerGuard {
                     WM_ENDSESSION => {
                         if wparam.0 != 0 {
                             if PROXY_ACTIVE.load(Ordering::SeqCst) {
-                                let _ = clear_system_proxy();
+                                clear_active_system_proxy_best_effort();
                             }
                             CONSOLE_STOP.store(true, Ordering::SeqCst);
                             let start = Instant::now();
@@ -964,6 +1118,7 @@ impl ShutdownListenerGuard {
                 }
             }
 
+            let tid = GetCurrentThreadId();
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let class_name: Vec<u16> = OsStr::new("AmbiRunnerShutdownWnd\0").encode_wide().collect();
             let wc = WNDCLASSW {
@@ -988,7 +1143,7 @@ impl ShutdownListenerGuard {
                 None,
             )
             .unwrap_or_default();
-            let _ = tx.send(hwnd.0 as isize);
+            let _ = tx.send((hwnd.0 as isize, tid));
             if !hwnd.0.is_null() {
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -997,9 +1152,10 @@ impl ShutdownListenerGuard {
                 }
             }
         });
-        let hwnd_raw = rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0);
+        let (hwnd_raw, thread_id) = rx.recv_timeout(Duration::from_secs(2)).unwrap_or((0, 0));
         Self {
             hwnd_raw,
+            thread_id,
             thread: Some(thread),
         }
     }
@@ -1017,10 +1173,136 @@ impl Drop for ShutdownListenerGuard {
                     windows::Win32::Foundation::LPARAM(0),
                 );
             }
+        } else if self.thread_id != 0 {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                    self.thread_id,
+                    windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
+        } else {
+            // Channel timed out before window/thread registration; detach instead of deadlocking drop().
+            let _ = self.thread.take();
+            return;
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// Spawns `xray.exe` (when needed) and `sing-box.exe` under `job` in isolated process groups,
+/// verifying both remain alive for 500ms and cleaning up cleanly on any spawn/assign failure.
+fn spawn_core_children(
+    paths: &Paths,
+    has_xray_bridge: bool,
+    job: &JobGuard,
+) -> Result<Vec<(&'static str, Child)>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW_AND_GROUP: u32 = 0x08000000 | 0x00000200;
+
+    let mut children: Vec<(&'static str, Child)> = Vec::new();
+
+    if has_xray_bridge {
+        let log_file = fs::File::create(&paths.xray_log)
+            .map_err(|e| format!("Не удалось создать xray.log: {e}"))?;
+        let err_file = log_file.try_clone().map_err(|e| format!("{e}"))?;
+        let mut cmd = Command::new(&paths.bin_xray);
+        cmd.args(["run", "-c"])
+            .arg(&paths.xray_cfg)
+            .current_dir(&paths.bin_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(err_file))
+            .creation_flags(CREATE_NO_WINDOW_AND_GROUP);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить xray.exe: {e}"))?;
+        if let Err(e) = job.assign(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        children.push(("xray", child));
+        std::thread::sleep(Duration::from_millis(250));
+    } else {
+        let _ = fs::remove_file(&paths.xray_log);
+    }
+
+    let sb_log = fs::File::create(&paths.singbox_log)
+        .map_err(|e| format!("Не удалось создать sing-box.log: {e}"))?;
+    let sb_err = sb_log.try_clone().map_err(|e| format!("{e}"))?;
+    let mut sb_cmd = Command::new(&paths.bin_singbox);
+    sb_cmd
+        .args(["run", "--disable-color", "-c"])
+        .arg(&paths.singbox_cfg)
+        .current_dir(&paths.bin_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(sb_log))
+        .stderr(Stdio::from(sb_err))
+        .creation_flags(CREATE_NO_WINDOW_AND_GROUP);
+
+    let mut sb_child = match sb_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            shutdown_core_children(children);
+            return Err(format!("Не удалось запустить sing-box.exe: {e}"));
+        }
+    };
+    if let Err(e) = job.assign(&sb_child) {
+        let _ = sb_child.kill();
+        let _ = sb_child.wait();
+        shutdown_core_children(children);
+        return Err(e);
+    }
+    children.push(("sing-box", sb_child));
+
+    std::thread::sleep(Duration::from_millis(500));
+    let mut startup_err: Option<String> = None;
+    for (name, ch) in &mut children {
+        if let Ok(Some(status)) = ch.try_wait() {
+            startup_err = Some(format!(
+                "Процесс {name} завершился сразу после старта ({status}). Смотрите runtime\\{name}.log"
+            ));
+            break;
+        }
+    }
+    if let Some(err) = startup_err {
+        shutdown_core_children(children);
+        return Err(err);
+    }
+    Ok(children)
+}
+
+/// Requests graceful shutdown (`CTRL_BREAK_EVENT`) so `sing-box` cleans up TUN routes/adapter,
+/// falling back to `TerminateProcess` (`ch.kill()`) after 1.2s.
+fn shutdown_core_children(mut children: Vec<(&'static str, Child)>) {
+    use windows::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+
+    // Stop sing-box first (reverse order of spawn) so TUN tears down cleanly before xray exits.
+    children.reverse();
+    for (_, ch) in &children {
+        unsafe {
+            let _ = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, ch.id());
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < deadline {
+        let all_done = children
+            .iter_mut()
+            .all(|(_, ch)| matches!(ch.try_wait(), Ok(Some(_))));
+        if all_done {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for (_, mut ch) in children {
+        if matches!(ch.try_wait(), Ok(None)) {
+            let _ = ch.kill();
+        }
+        let _ = ch.wait();
     }
 }
 
@@ -1087,82 +1369,44 @@ fn run_runner_inner(
     let meta = if skip_gen && paths.pending_meta.exists() {
         let raw = fs::read_to_string(&paths.pending_meta)
             .map_err(|e| format!("Не удалось прочитать pending-meta.json: {e}"))?;
-        serde_json::from_str::<GeneratedMeta>(&raw)
-            .map_err(|e| format!("Ошибка парсинга pending-meta.json: {e}"))?
+        let parsed = serde_json::from_str::<GeneratedMeta>(&raw)
+            .map_err(|e| format!("Ошибка парсинга pending-meta.json: {e}"))?;
+        let _ = fs::remove_file(&paths.pending_meta);
+        parsed
     } else {
-        generate_and_validate(paths, input_path, mode, stack, direct_dns_ip)?
+        let m = generate_and_validate(paths, input_path, mode, stack, direct_dns_ip)?;
+        let _ = fs::remove_file(&paths.pending_meta);
+        m
     };
 
     let job = JobGuard::new()?;
-    let mut children: Vec<(&str, Child)> = Vec::new();
-
-    if meta.has_xray_bridge {
-        let log_file = fs::File::create(&paths.xray_log)
-            .map_err(|e| format!("Не удалось создать xray.log: {e}"))?;
-        let err_file = log_file.try_clone().map_err(|e| format!("{e}"))?;
-        let mut cmd = Command::new(&paths.bin_xray);
-        cmd.args(["run", "-c"])
-            .arg(&paths.xray_cfg)
-            .current_dir(&paths.root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(err_file));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let child = cmd.spawn().map_err(|e| format!("Не удалось запустить xray.exe: {e}"))?;
-        job.assign(&child)?;
-        children.push(("xray", child));
-        std::thread::sleep(Duration::from_millis(250));
-    } else {
-        let _ = fs::remove_file(&paths.xray_log);
-    }
-
-    let sb_log = fs::File::create(&paths.singbox_log)
-        .map_err(|e| format!("Не удалось создать sing-box.log: {e}"))?;
-    let sb_err = sb_log.try_clone().map_err(|e| format!("{e}"))?;
-    let mut sb_cmd = Command::new(&paths.bin_singbox);
-    sb_cmd
-        .args(["run", "--disable-color", "-c"])
-        .arg(&paths.singbox_cfg)
-        .current_dir(&paths.root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(sb_log))
-        .stderr(Stdio::from(sb_err));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        sb_cmd.creation_flags(0x08000000);
-    }
-    let sb_child = sb_cmd
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить sing-box.exe: {e}"))?;
-    job.assign(&sb_child)?;
-    children.push(("sing-box", sb_child));
-
-    std::thread::sleep(Duration::from_millis(500));
-    for (name, ch) in &mut children {
-        if let Ok(Some(status)) = ch.try_wait() {
-            return Err(format!(
-                "Процесс {name} завершился сразу после старта ({status}). Смотрите runtime\\{name}.log"
-            ));
-        }
-    }
+    let mut children = spawn_core_children(paths, meta.has_xray_bridge, &job)?;
 
     let set_sysproxy = mode == AppMode::Proxy && apply_system_proxy;
     let stop_flag = Arc::new(AtomicBool::new(false));
     CONSOLE_STOP.store(false, Ordering::SeqCst);
     CLEANUP_DONE.store(false, Ordering::SeqCst);
     PROXY_ACTIVE.store(set_sysproxy, Ordering::SeqCst);
+    if let Ok(mut guard) = ACTIVE_PROXY_RUNTIME_DIR.lock() {
+        *guard = if set_sysproxy {
+            Some(paths.runtime_dir.clone())
+        } else {
+            None
+        };
+    }
     let _shutdown_guard = ShutdownListenerGuard::spawn();
     unsafe {
         let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
     }
 
     let token = random_hex(32);
-    let ctrl_srv = ControlServer::start(token.clone(), Arc::clone(&stop_flag))?;
+    let ctrl_srv = match ControlServer::start(token.clone(), Arc::clone(&stop_flag)) {
+        Ok(s) => s,
+        Err(e) => {
+            shutdown_core_children(children);
+            return Err(e);
+        }
+    };
 
     let ctrl_info = ControlInfo {
         pid: std::process::id(),
@@ -1187,11 +1431,22 @@ fn run_runner_inner(
         scan_only,
     };
     let ctrl_json = serde_json::to_string_pretty(&ctrl_info).map_err(|e| format!("{e}"))?;
-    fs::write(&paths.control_file, ctrl_json.as_bytes())
-        .map_err(|e| format!("Не удалось записать control.json: {e}"))?;
+    if let Err(e) = fs::write(&paths.control_file, ctrl_json.as_bytes()) {
+        ctrl_srv.request_stop();
+        shutdown_core_children(children);
+        return Err(format!("Не удалось записать control.json: {e}"));
+    }
 
     if set_sysproxy {
-        set_system_proxy(&format!("127.0.0.1:{}", meta.ports.mixed_port))?;
+        if let Err(e) = set_system_proxy_with_backup(
+            &paths.runtime_dir,
+            &format!("127.0.0.1:{}", meta.ports.mixed_port),
+        ) {
+            ctrl_srv.request_stop();
+            shutdown_core_children(children);
+            let _ = fs::remove_file(&paths.control_file);
+            return Err(e);
+        }
     }
 
     let ui_url = zashboard_url(meta.ports.clash_port, &meta.clash_secret);
@@ -1242,16 +1497,17 @@ fn run_runner_inner(
 
     ctrl_srv.request_stop();
     if set_sysproxy {
-        let _ = clear_system_proxy();
+        let _ = restore_or_clear_system_proxy(&paths.runtime_dir);
         PROXY_ACTIVE.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = ACTIVE_PROXY_RUNTIME_DIR.lock() {
+            *guard = None;
+        }
     }
-    for (_, mut ch) in children {
-        let _ = ch.kill();
-        let _ = ch.wait();
-    }
+    shutdown_core_children(children);
     let _ = fs::remove_file(&paths.control_file);
     let _ = fs::remove_file(&paths.singbox_cfg);
     let _ = fs::remove_file(&paths.xray_cfg);
+    let _ = fs::remove_file(&paths.pending_meta);
     flush_dns_cache();
     CLEANUP_DONE.store(true, Ordering::SeqCst);
     append_runner_log(paths, "[INFO] Остановка и очистка завершены.");
@@ -1287,90 +1543,15 @@ pub fn spawn_tunnel_for_service(
     );
 
     let meta = generate_from_state_and_validate(paths, state, Some(AppMode::Tun))?;
+    let _ = fs::remove_file(&paths.pending_meta);
     let job = JobGuard::new()?;
-    let mut children: Vec<(&'static str, Child)> = Vec::new();
-
-    if meta.has_xray_bridge {
-        let log_file = fs::File::create(&paths.xray_log)
-            .map_err(|e| format!("Не удалось создать xray.log: {e}"))?;
-        let err_file = log_file.try_clone().map_err(|e| format!("{e}"))?;
-        let mut cmd = Command::new(&paths.bin_xray);
-        cmd.args(["run", "-c"])
-            .arg(&paths.xray_cfg)
-            .current_dir(&paths.root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(err_file));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Не удалось запустить xray.exe: {e}"))?;
-        job.assign(&child)?;
-        children.push(("xray", child));
-        std::thread::sleep(Duration::from_millis(250));
-    } else {
-        let _ = fs::remove_file(&paths.xray_log);
-    }
-
-    let sb_log = fs::File::create(&paths.singbox_log)
-        .map_err(|e| format!("Не удалось создать sing-box.log: {e}"))?;
-    let sb_err = sb_log.try_clone().map_err(|e| format!("{e}"))?;
-    let mut sb_cmd = Command::new(&paths.bin_singbox);
-    sb_cmd
-        .args(["run", "--disable-color", "-c"])
-        .arg(&paths.singbox_cfg)
-        .current_dir(&paths.root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(sb_log))
-        .stderr(Stdio::from(sb_err));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        sb_cmd.creation_flags(0x08000000);
-    }
-    let sb_child = match sb_cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            for (_, mut ch) in children {
-                let _ = ch.kill();
-                let _ = ch.wait();
-            }
-            return Err(format!("Не удалось запустить sing-box.exe: {e}"));
-        }
-    };
-    job.assign(&sb_child)?;
-    children.push(("sing-box", sb_child));
-
-    std::thread::sleep(Duration::from_millis(500));
-    let mut startup_err: Option<String> = None;
-    for (name, ch) in &mut children {
-        if let Ok(Some(status)) = ch.try_wait() {
-            startup_err = Some(format!(
-                "Процесс {name} завершился сразу после старта ({status}). Смотрите runtime\\{name}.log"
-            ));
-            break;
-        }
-    }
-    if let Some(err) = startup_err {
-        for (_, mut rem) in children {
-            let _ = rem.kill();
-            let _ = rem.wait();
-        }
-        return Err(err);
-    }
+    let mut children = spawn_core_children(paths, meta.has_xray_bridge, &job)?;
 
     let token = random_hex(32);
     let ctrl_srv = match ControlServer::start(token.clone(), Arc::clone(&stop_flag)) {
         Ok(s) => s,
         Err(e) => {
-            for (_, mut ch) in children {
-                let _ = ch.kill();
-                let _ = ch.wait();
-            }
+            shutdown_core_children(children);
             return Err(e);
         }
     };
@@ -1398,8 +1579,11 @@ pub fn spawn_tunnel_for_service(
         scan_only: false,
     };
     let ctrl_json = serde_json::to_string_pretty(&ctrl_info).map_err(|e| format!("{e}"))?;
-    fs::write(&paths.control_file, ctrl_json.as_bytes())
-        .map_err(|e| format!("Не удалось записать control.json: {e}"))?;
+    if let Err(e) = fs::write(&paths.control_file, ctrl_json.as_bytes()) {
+        ctrl_srv.request_stop();
+        shutdown_core_children(children);
+        return Err(format!("Не удалось записать control.json: {e}"));
+    }
 
     append_runner_log(
         paths,
@@ -1435,10 +1619,7 @@ pub fn spawn_tunnel_for_service(
         }
 
         ctrl_srv.request_stop();
-        for (_, mut ch) in children {
-            let _ = ch.kill();
-            let _ = ch.wait();
-        }
+        shutdown_core_children(children);
         let _ = fs::remove_file(&paths_c.control_file);
         let _ = fs::remove_file(&paths_c.singbox_cfg);
         let _ = fs::remove_file(&paths_c.xray_cfg);

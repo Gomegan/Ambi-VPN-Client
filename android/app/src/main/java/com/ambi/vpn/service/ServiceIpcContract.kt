@@ -1,6 +1,8 @@
 package com.ambi.vpn.service
 
 object ServiceIpcContract {
+    const val PERMISSION_INTERNAL_IPC = "com.ambi.vpn.permission.INTERNAL_IPC"
+
     const val ACTION_START_VPN = "com.ambi.vpn.action.START_VPN"
     const val ACTION_START_SCAN_CORE = "com.ambi.vpn.action.START_SCAN_CORE"
     const val ACTION_STOP = "com.ambi.vpn.action.STOP"

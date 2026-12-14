@@ -3,7 +3,7 @@ name = "ambi-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Ambi — нативный клиент маршрутизации трафика (iced)"
+description = "Ambi — нативный клиент маршрутизации трафика для Windows"
 
 [[bin]]
 name = "Ambi"

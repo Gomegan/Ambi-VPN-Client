@@ -390,6 +390,7 @@ private val UA_PROFILE_OPTIONS = listOf(
     "hiddify" to "Hiddify",
     "v2rayn" to "v2rayN",
     "clash" to "Clash",
+    "flclash" to "FlClash",
     "custom" to "Свой UA",
 )
 
@@ -397,6 +398,9 @@ private val UA_PROFILE_OPTIONS = listOf(
 @Composable
 fun SubscriptionFormDialog(
     editSub: SubscriptionPublicView?,
+    prefillSourceType: String = "url",
+    prefillUrlOrRaw: String = "",
+    prefillUaProfile: String? = null,
     onSaveNew: (
         name: String,
         sourceType: String,
@@ -418,10 +422,16 @@ fun SubscriptionFormDialog(
 ) {
     val context = LocalContext.current
     val isEdit = editSub != null
-    var sourceType by remember(editSub) { mutableStateOf("url") }
+    var sourceType by remember(editSub, prefillSourceType) {
+        mutableStateOf(if (isEdit) "url" else prefillSourceType)
+    }
     var name by remember(editSub) { mutableStateOf(editSub?.name.orEmpty()) }
-    var urlOrRaw by remember(editSub) { mutableStateOf("") }
-    var uaProfile by remember(editSub) { mutableStateOf(editSub?.uaProfile?.ifBlank { "happ" } ?: "happ") }
+    var urlOrRaw by remember(editSub, prefillUrlOrRaw) {
+        mutableStateOf(if (isEdit) "" else prefillUrlOrRaw)
+    }
+    var uaProfile by remember(editSub, prefillUaProfile) {
+        mutableStateOf(editSub?.uaProfile?.ifBlank { "happ" } ?: prefillUaProfile ?: "happ")
+    }
     var customUa by remember(editSub) { mutableStateOf(editSub?.customUa.orEmpty()) }
     var priorityMode by remember(editSub) {
         mutableStateOf(
@@ -956,6 +966,57 @@ fun ConfirmActionDialog(
                 onClick = onConfirm,
                 kind = if (isDanger) AmbiButtonKind.DANGER else AmbiButtonKind.PRIMARY,
             )
+        }
+    }
+}
+
+@Composable
+fun LicensesDialog(
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    var selectedDoc by remember { mutableStateOf("notices") }
+    val contentText = remember(selectedDoc) {
+        val assetPath = if (selectedDoc == "gpl") "licenses/LICENSE" else "licenses/THIRD_PARTY_NOTICES.txt"
+        runCatching {
+            context.assets.open(assetPath).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }.getOrElse {
+            "Файл лицензии недоступен в текущей сборке."
+        }
+    }
+
+    AmbiDialogContainer(title = "Лицензии и стороннее ПО", onDismiss = onDismiss) {
+        AmbiSegmentedControl(
+            items = listOf(
+                "notices" to "Компоненты",
+                "gpl" to "Лицензия GPL-3.0",
+            ),
+            selected = selectedDoc,
+            onSelect = { selectedDoc = it },
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 180.dp, max = 380.dp)
+                .background(AmbiColors.BgSurfaceMuted, RoundedCornerShape(AmbiDimens.RadiusControl))
+                .verticalScroll(rememberScrollState())
+                .padding(10.dp),
+        ) {
+            Text(
+                text = contentText,
+                style = TextStyle(
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontFeatureSettings = "zero 0",
+                ),
+                color = AmbiColors.TextSecondary,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            AmbiButton(text = "Закрыть", onClick = onDismiss)
         }
     }
 }

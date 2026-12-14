@@ -1,12 +1,20 @@
 use crate::models::ControlInfo;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_HEADERS: usize = 64;
 const MAX_HEADER_BYTES: usize = 8192;
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 16;
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub struct ControlServer {
     pub port: u16,
@@ -26,13 +34,22 @@ impl ControlServer {
             .map_err(|e| format!("Ошибка set_nonblocking: {e}"))?;
 
         let flag_clone = Arc::clone(&stop_flag);
+        let active_conns = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             while !flag_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _addr)) => {
+                        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_CONCURRENT_IPC_CLIENTS {
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                            drop(stream);
+                            continue;
+                        }
+                        let guard = ActiveConnGuard(Arc::clone(&active_conns));
                         let tok = token.clone();
                         let fl = Arc::clone(&flag_clone);
                         std::thread::spawn(move || {
+                            let _guard = guard;
                             handle_client(stream, port, &tok, &fl);
                         });
                     }
@@ -54,38 +71,60 @@ impl ControlServer {
     }
 }
 
+fn read_headers_bounded(stream: &mut TcpStream) -> Result<Vec<u8>, u16> {
+    let mut raw = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len() + n > MAX_HEADER_BYTES {
+                    return Err(431);
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") || raw.windows(2).any(|w| w == b"\n\n") {
+                    break;
+                }
+            }
+            Err(_) => return Err(400),
+        }
+    }
+    Ok(raw)
+}
+
 fn handle_client(mut stream: TcpStream, port: u16, expected_token: &str, stop_flag: &Arc<AtomicBool>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-    let mut reader = BufReader::new(&stream);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
+    let raw = match read_headers_bounded(&mut stream) {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => return,
+        Err(code) => {
+            send_http(&mut stream, code, r#"{"error":"headers too large"}"#);
+            return;
+        }
+    };
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        send_http(&mut stream, 400, r#"{"error":"invalid utf8"}"#);
         return;
-    }
+    };
+    let mut lines = text.lines();
+    let Some(request_line) = lines.next() else {
+        return;
+    };
     if request_line.len() > 2048 {
         send_http(&mut stream, 431, r#"{"error":"request line too large"}"#);
         return;
     }
 
-    let mut total_bytes = request_line.len();
     let mut headers = Vec::new();
-    loop {
+    for line in lines {
         if headers.len() >= MAX_HEADERS {
             send_http(&mut stream, 431, r#"{"error":"too many headers"}"#);
             return;
         }
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_err() {
-            return;
-        }
-        total_bytes += line.len();
-        if total_bytes > MAX_HEADER_BYTES {
-            send_http(&mut stream, 431, r#"{"error":"headers too large"}"#);
-            return;
-        }
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        let trimmed = line.trim_end_matches('\r');
         if trimmed.is_empty() {
             break;
         }

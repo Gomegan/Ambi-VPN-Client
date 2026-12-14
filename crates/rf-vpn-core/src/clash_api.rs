@@ -84,7 +84,15 @@ fn build_clash_client(timeout_secs: Option<u64>) -> Result<reqwest::Client, Stri
 }
 
 fn encode_uri_segment(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Fetches active connections from sing-box Clash API (`GET /connections`).
@@ -96,16 +104,16 @@ pub async fn get_connections(ctrl: &ControlInfo) -> Result<Vec<ClashConnectionIn
         .bearer_auth(&ctrl.clash_secret)
         .send()
         .await
-        .map_err(|e| format!("Clash API GET /connections failed: {e}"))?;
+        .map_err(|e| format!("Не удалось получить список соединений: {}", crate::http_safe::sanitize_reqwest_error(&e)))?;
 
     if !resp.status().is_success() {
-        return Err(format!("Clash API вернул статус {}", resp.status()));
+        return Err(format!("Ядро вернуло ошибку HTTP {} при запросе соединений", resp.status().as_u16()));
     }
 
     let body: ConnectionsResponse = resp
         .json()
         .await
-        .map_err(|e| format!("Ошибка разбора /connections: {e}"))?;
+        .map_err(|_| "Ошибка разбора ответа ядра (/connections)".to_string())?;
     Ok(body.connections.unwrap_or_default())
 }
 
@@ -195,16 +203,16 @@ pub async fn get_proxies_state(
         .bearer_auth(&ctrl.clash_secret)
         .send()
         .await
-        .map_err(|e| format!("Clash API GET /proxies failed: {e}"))?;
+        .map_err(|e| format!("Не удалось получить состояние маршрутов: {}", crate::http_safe::sanitize_reqwest_error(&e)))?;
 
     if !resp.status().is_success() {
-        return Err(format!("Clash API GET /proxies статус {}", resp.status()));
+        return Err(format!("Ядро вернуло ошибку HTTP {} при запросе маршрутов", resp.status().as_u16()));
     }
 
     let parsed: ProxiesResponse = resp
         .json()
         .await
-        .map_err(|e| format!("Ошибка разбора /proxies: {e}"))?;
+        .map_err(|_| "Ошибка разбора ответа ядра (/proxies)".to_string())?;
     Ok(parsed.proxies)
 }
 
@@ -222,13 +230,13 @@ pub async fn select_proxy_group(
         .json(&json!({ "name": target }))
         .send()
         .await
-        .map_err(|e| format!("Clash API PUT /proxies/{group} failed: {e}"))?;
+        .map_err(|e| format!("Не удалось переключить группу {group}: {}", crate::http_safe::sanitize_reqwest_error(&e)))?;
 
     if !resp.status().is_success() {
         let st = resp.status();
-        let body = resp.text().await.unwrap_or_default();
         return Err(format!(
-            "Не удалось переключить {group} на {target} ({st}): {body}"
+            "Не удалось переключить {group} на {target} (HTTP {})",
+            st.as_u16()
         ));
     }
     Ok(())
@@ -239,11 +247,17 @@ pub fn resolve_clash_chain(
     proxies: &HashMap<String, ClashProxyEntry>,
     group: &str,
 ) -> Option<String> {
-    let mut cur = proxies.get(group)?.now.clone()?;
+    let mut cur = proxies
+        .get(group)?
+        .now
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
     for _ in 0..4 {
         if let Some(sub) = proxies.get(&cur) {
-            if let Some(ref inner) = sub.now {
-                cur = inner.clone();
+            if let Some(inner) = sub.now.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cur = inner.to_string();
                 continue;
             }
         }
@@ -375,21 +389,32 @@ pub async fn apply_selector_plan_via_clash(
     }
 
     let mut changed_groups: Vec<&str> = Vec::new();
+    let mut switch_err: Option<String> = None;
     for &(group, target) in &desired {
         let cur = proxies.get(group).and_then(|e| e.now.as_deref());
         if cur != Some(target) {
-            select_proxy_group(ctrl, group, target).await?;
-            changed_groups.push(group);
+            match select_proxy_group(ctrl, group, target).await {
+                Ok(()) => changed_groups.push(group),
+                Err(e) => {
+                    switch_err = Some(e);
+                    break;
+                }
+            }
         }
     }
 
-    if changed_groups.is_empty() {
-        return Ok(0);
-    }
+    let closed = if changed_groups.is_empty() {
+        0
+    } else {
+        close_connections_by_chains(ctrl, &changed_groups)
+            .await
+            .unwrap_or(0)
+    };
 
-    Ok(close_connections_by_chains(ctrl, &changed_groups)
-        .await
-        .unwrap_or(0))
+    if let Some(err) = switch_err {
+        return Err(err);
+    }
+    Ok(closed)
 }
 
 #[derive(Debug, Deserialize)]
@@ -453,21 +478,33 @@ pub async fn stream_clash_traffic<F>(
         return;
     }
 
+    const MAX_TRAFFIC_BUF: usize = 64 * 1024;
     let mut buf: Vec<u8> = Vec::with_capacity(512);
     let mut stream = resp.bytes_stream();
     while !cancel.load(Ordering::Relaxed) {
         let next = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
         match next {
             Ok(Some(Ok(chunk))) => {
+                if buf.len().saturating_add(chunk.len()) > MAX_TRAFFIC_BUF {
+                    buf.clear();
+                    if chunk.len() > MAX_TRAFFIC_BUF {
+                        continue;
+                    }
+                }
                 buf.extend_from_slice(&chunk);
-                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = buf.drain(..=pos).collect();
-                    let trimmed = std::str::from_utf8(&line).unwrap_or("").trim();
+                let mut cursor = 0usize;
+                while let Some(rel_pos) = buf[cursor..].iter().position(|&b| b == b'\n') {
+                    let line = &buf[cursor..cursor + rel_pos];
+                    cursor += rel_pos + 1;
+                    let trimmed = std::str::from_utf8(line).unwrap_or("").trim();
                     if !trimmed.is_empty() {
                         if let Ok(tick) = serde_json::from_str::<TrafficTick>(trimmed) {
                             on_tick(tick);
                         }
                     }
+                }
+                if cursor > 0 {
+                    buf.drain(..cursor);
                 }
             }
             Ok(Some(Err(_))) | Ok(None) => break,

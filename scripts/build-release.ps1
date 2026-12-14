@@ -1,8 +1,9 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$Version = "1.0.10",
+    [string]$Version = "1.0.11",
     [switch]$SkipCargoBuild,
-    [string]$NsisPath = ""
+    [string]$NsisPath = "",
+    [string]$SigningKeyPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -86,8 +87,8 @@ New-Item -ItemType Directory -Path (Join-Path $StagingCommon "rules") -Force | O
 Copy-Item -LiteralPath $TargetAmbi -Destination (Join-Path $StagingCommon "Ambi.exe") -Force
 Copy-Item -LiteralPath $TargetRunner -Destination (Join-Path $StagingCommon "rf-vpn-runner.exe") -Force
 
-# Top-level release files (strictly without Start-*.cmd, Stop-VPN.cmd, templates/, data/, runtime/, src-tauri/, frontend/)
-foreach ($f in @("THIRD_PARTY_NOTICES.txt", "reset-network.ps1", "Reset-Network.cmd")) {
+# Top-level release files (strictly include GPL-3.0 LICENSE + THIRD_PARTY_NOTICES.txt; zero dev artifacts)
+foreach ($f in @("LICENSE", "THIRD_PARTY_NOTICES.txt", "reset-network.ps1", "Reset-Network.cmd")) {
     $src = Join-Path $Root $f
     if (-not (Test-Path -LiteralPath $src)) {
         throw "Отсутствует обязательный файл релиза: $src"
@@ -125,13 +126,13 @@ foreach ($r in @(
     Copy-Item -LiteralPath $src -Destination (Join-Path $StagingCommon "rules\$r") -Force
 }
 
-# Zashboard UI (trimmed of unused heavy fonts and Earth globe textures)
+# Zashboard UI (proprietary Apple/Xiaomi fonts already removed from repo; only drop optional Earth textures if present)
 $UiSrc = Join-Path $Root "ui"
 if (Test-Path -LiteralPath $UiSrc) {
     $UiDst = Join-Path $StagingCommon "ui"
     Copy-Item -LiteralPath $UiSrc -Destination $UiDst -Recurse -Force
     Get-ChildItem -LiteralPath $UiDst -Recurse -File | Where-Object {
-        $_.Name -like "SarasaUiSC-*" -or $_.Name -like "*earth*"
+        $_.Name -like "PingFangSC-*" -or $_.Name -like "MiSans-VF*"
     } | Remove-Item -Force
 }
 
@@ -189,6 +190,16 @@ foreach ($artifactName in @($PortableZipName, $SetupExeName)) {
 $SumsPath = Join-Path $DistDir "SHA256SUMS.txt"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($SumsPath, ($hashLines -join "`n") + "`n", $utf8NoBom)
+
+# Optional Ed25519 signature over SHA256SUMS.txt (via -SigningKeyPath or $env:AMBI_UPDATE_SIGNING_KEY)
+$SigPath = Join-Path $DistDir "SHA256SUMS.txt.sig"
+if (-not [string]::IsNullOrWhiteSpace($SigningKeyPath) -and (Test-Path -LiteralPath $SigningKeyPath)) {
+    & $TargetRunner update-sign --key-file $SigningKeyPath --input $SumsPath --output $SigPath
+    if ($LASTEXITCODE -ne 0) { throw "Не удалось подписать SHA256SUMS.txt" }
+} elseif (-not [string]::IsNullOrWhiteSpace($env:AMBI_UPDATE_SIGNING_KEY)) {
+    & $TargetRunner update-sign --input $SumsPath --output $SigPath
+    if ($LASTEXITCODE -ne 0) { throw "Не удалось подписать SHA256SUMS.txt через AMBI_UPDATE_SIGNING_KEY" }
+}
 
 Write-Host "Готово! Артефакты в $DistDir :" -ForegroundColor Green
 Get-ChildItem -LiteralPath $DistDir | Select-Object Name, Length

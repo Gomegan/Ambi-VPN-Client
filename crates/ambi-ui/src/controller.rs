@@ -32,18 +32,20 @@ use rf_vpn_core::runner::{
 };
 use rf_vpn_core::scanner::{probe_node_128kb, ScannerManager};
 use rf_vpn_core::service_ipc::{
-    is_service_available, try_service_resolve_conflicts, ServiceResolveOutcome,
+    is_service_available, try_service_resolve_conflicts, try_service_sync_user_rules,
+    ServiceResolveOutcome,
 };
 use rf_vpn_core::singbox_gen::{build_selector_plan_for_paths, random_hex, SelectorPlan};
 use rf_vpn_core::store::{
-    add_user_rule_domain, build_node_public_views, load_state, read_user_rule_domains,
-    remove_user_rule_domain, reset_user_rule_files_to_defaults,
-    resolve_nodes_and_report_from_state, resolve_nodes_from_state, save_state,
+    add_user_rule_domain, build_node_public_views, load_state, read_sanitized_log_tail,
+    read_user_rule_domains, remove_user_rule_domain, reset_user_rule_files_to_defaults,
+    resolve_nodes_and_report_from_state, resolve_nodes_from_state, sanitize_log_line, save_state,
 };
 use rf_vpn_core::subscriptions::{
-    apply_fetched_userinfo, clean_host_fallback, fetch_subscription_with_fallback,
-    format_subscription_error_short, is_subscription_due_for_auto_update, normalize_ua_profile,
-    resolve_subscription_input, SubscriptionFetchOptions,
+    apply_fetched_userinfo, apply_refreshed_userinfo, clean_host_fallback,
+    fetch_subscription_with_fallback, format_subscription_error_short,
+    is_subscription_due_for_auto_update, normalize_ua_profile, resolve_subscription_input,
+    SubscriptionFetchOptions,
 };
 use rf_vpn_core::updater::{
     check_for_update, download_update_asset, launch_windows_update_and_prepare_exit,
@@ -144,6 +146,8 @@ pub struct AppSnapshot {
     pub auto_connect_on_launch: bool,
     pub auto_update_subscriptions: bool,
     pub sub_update_interval_hours: u32,
+    pub allow_insecure_tls: bool,
+    pub has_insecure_nodes: bool,
     pub autostart_enabled: bool,
     pub is_portable: bool,
     pub has_uninstaller: bool,
@@ -193,6 +197,9 @@ pub struct SharedApp {
     pub core_versions_cache: OnceLock<CoreVersions>,
     pub auto_sub_updating: AtomicBool,
     pub geo_updating: AtomicBool,
+    pub pending_update: Mutex<Option<UpdateInfo>>,
+    pub pending_backup_path: Mutex<Option<std::path::PathBuf>>,
+    pub pending_tun_conflicts: Mutex<Option<serde_json::Value>>,
 }
 
 impl SharedApp {
@@ -259,6 +266,7 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
     };
     let (nodes, _) = resolve_nodes_from_state(&shared.paths, &st)
         .unwrap_or_else(|_| (Vec::new(), false));
+    let has_insecure_nodes = nodes.iter().any(|n| n.insecure_tls);
     let node_views = build_node_public_views(&nodes, &st);
     let auto_ai_tag = build_selector_plan_for_paths(&shared.paths, &nodes, &st)
         .ok()
@@ -339,6 +347,8 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
         auto_connect_on_launch: st.auto_connect_on_launch,
         auto_update_subscriptions: st.auto_update_subscriptions,
         sub_update_interval_hours: st.sub_update_interval_hours.clamp(1, 168),
+        allow_insecure_tls: st.allow_insecure_tls,
+        has_insecure_nodes,
         autostart_enabled,
         is_portable: shared.paths.is_portable(),
         has_uninstaller,
@@ -528,13 +538,13 @@ pub async fn resolve_conflicts_and_connect_vpn(
                                 if let Ok(runner_exe) = rf_vpn_core::runner::resolve_runner_exe(&paths_c) {
                                     let args = format!(
                                         "--data-dir \"{}\" resolve-conflicts --plan-file \"{}\"",
-                                        paths_c.root.display(),
-                                        plan_path.display()
+                                        rf_vpn_core::runner::format_dir_for_cli(&paths_c.root),
+                                        rf_vpn_core::runner::format_dir_for_cli(&plan_path)
                                     );
                                     rf_vpn_core::win_net::launch_elevated(
                                         &runner_exe,
                                         &args,
-                                        &paths_c.root,
+                                        &paths_c.bin_root,
                                     )?;
                                     let deadline = Instant::now() + Duration::from_secs(8);
                                     while plan_path.exists() && Instant::now() < deadline {
@@ -1356,6 +1366,7 @@ pub async fn select_ai_node_impl(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn add_subscription_impl(
     shared: Arc<SharedApp>,
     name: String,
@@ -1364,6 +1375,7 @@ pub async fn add_subscription_impl(
     ua_profile: String,
     custom_ua: String,
     force_reserve: Option<bool>,
+    allow_http: bool,
 ) -> Result<(), String> {
     let clean_name = name.trim().to_string();
     let clean_input = url_or_raw.trim().to_string();
@@ -1412,6 +1424,18 @@ pub async fn add_subscription_impl(
         }
     } else {
         let resolved = resolve_subscription_input(&clean_input)?;
+        if resolved
+            .fetch_url
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("http://")
+            && !allow_http
+        {
+            return Err(
+                "HTTP_CONFIRM_REQUIRED:Ссылка подписки использует незашифрованный HTTP. Токен подписки и HWID будут переданы без шифрования. Подтвердите добавление, если доверяете источнику."
+                    .to_string(),
+            );
+        }
         if resolved.from_incy_crypt && ua_norm == "happ" {
             ua_norm = "incy".to_string();
         }
@@ -1522,7 +1546,7 @@ pub async fn refresh_subscription_impl(
             if fetched.update_interval_hours.is_some() {
                 sub.update_interval_hours = fetched.update_interval_hours;
             }
-            apply_fetched_userinfo(sub, fetched.userinfo);
+            apply_refreshed_userinfo(sub, fetched.userinfo);
             save_state(&shared.paths, &s)
         }
         Err(err) => {
@@ -1565,6 +1589,7 @@ pub async fn refresh_all_subscriptions_impl(shared: Arc<SharedApp>) -> Result<()
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn update_subscription_settings_impl(
     shared: Arc<SharedApp>,
     sub_id: String,
@@ -1573,6 +1598,7 @@ pub async fn update_subscription_settings_impl(
     custom_ua: String,
     new_url_or_raw: Option<String>,
     force_reserve: Option<bool>,
+    allow_http: bool,
 ) -> Result<(), String> {
     let should_refresh = {
         let _g = shared.lock_state();
@@ -1619,6 +1645,18 @@ pub async fn update_subscription_settings_impl(
                     sub.last_error = None;
                 } else {
                     let resolved = resolve_subscription_input(t)?;
+                    if resolved
+                        .fetch_url
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("http://")
+                        && !allow_http
+                    {
+                        return Err(
+                            "HTTP_CONFIRM_REQUIRED:Ссылка подписки использует незашифрованный HTTP. Токен подписки и HWID будут переданы без шифрования. Подтвердите сохранение, если доверяете источнику."
+                                .to_string(),
+                        );
+                    }
                     if resolved.from_incy_crypt && sub.ua_profile == "happ" {
                         sub.ua_profile = "incy".to_string();
                     }
@@ -1770,6 +1808,7 @@ pub async fn add_domain_rule_impl(
         add_user_rule_domain(&shared.paths, &list_name, &raw_domain)?
     };
     if let Some(ctrl) = check_live_control(&shared.paths) {
+        let _ = try_service_sync_user_rules(&shared.paths);
         tokio::time::sleep(Duration::from_millis(300)).await;
         let _ = close_connections_for_domain(&ctrl, &normalized).await;
     }
@@ -1786,6 +1825,7 @@ pub async fn remove_domain_rule_impl(
         let _ = remove_user_rule_domain(&shared.paths, &list_name, &domain)?;
     }
     if let Some(ctrl) = check_live_control(&shared.paths) {
+        let _ = try_service_sync_user_rules(&shared.paths);
         tokio::time::sleep(Duration::from_millis(300)).await;
         let _ = close_connections_for_domain(&ctrl, &domain).await;
     }
@@ -1903,6 +1943,13 @@ pub fn set_sub_update_interval_hours_impl(
     save_state(&shared.paths, &s)
 }
 
+pub fn set_allow_insecure_tls_impl(shared: &SharedApp, enabled: bool) -> Result<(), String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.allow_insecure_tls = enabled;
+    save_state(&shared.paths, &s)
+}
+
 pub async fn auto_refresh_due_subscriptions_impl(shared: Arc<SharedApp>) -> usize {
     if shared
         .auto_sub_updating
@@ -1989,6 +2036,11 @@ pub fn export_backup_to_file_impl(
 pub fn load_and_validate_backup_file(
     source_path: &Path,
 ) -> Result<(AmbiBackupV1, BackupImportSummary), String> {
+    let meta = fs::metadata(source_path)
+        .map_err(|e| format!("Не удалось открыть файл {}: {e}", source_path.display()))?;
+    if meta.len() > 8 * 1024 * 1024 {
+        return Err("Файл резервной копии слишком большой (максимум 8 МБ)".to_string());
+    }
     let raw = fs::read_to_string(source_path)
         .map_err(|e| format!("Не удалось прочитать файл {}: {e}", source_path.display()))?;
     let backup = parse_and_validate_backup(&raw)?;
@@ -2149,171 +2201,13 @@ pub fn validate_device_hwid(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn read_sanitized_log_tail(path: &Path, max_lines: usize) -> String {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return String::new();
-    };
-    let lines: Vec<&str> = raw.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..]
-        .iter()
-        .map(|l| sanitize_log_line(l))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn strip_ansi_csi(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for n in chars.by_ref() {
-                    if n.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn looks_like_uuid(slice: &str) -> bool {
-    if slice.len() < 36 {
-        return false;
-    }
-    let bytes = slice.as_bytes();
-    for (idx, &b) in bytes[..36].iter().enumerate() {
-        if matches!(idx, 8 | 13 | 18 | 23) {
-            if b != b'-' {
-                return false;
-            }
-        } else if !b.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    slice
-        .as_bytes()
-        .get(36)
-        .map(|b| !b.is_ascii_hexdigit())
-        .unwrap_or(true)
-}
-
-pub fn sanitize_log_line(line: &str) -> String {
-    let plain = strip_ansi_csi(line);
-    let mut out = String::with_capacity(plain.len());
-    let mut i = 0usize;
-    let bytes = plain.as_bytes();
-
-    while i < bytes.len() {
-        let rest = &plain[i..];
-        let rest_low = rest.to_ascii_lowercase();
-
-        if rest_low.starts_with("bearer ") {
-            out.push_str("Bearer [REDACTED]");
-            i += 7;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            continue;
-        }
-
-        let matched_proxy_scheme = [
-            "vless://",
-            "vmess://",
-            "trojan://",
-            "hysteria2://",
-            "hy2://",
-            "shadowsocks://",
-            "ss://",
-            "socks5://",
-            "socks://",
-        ]
-        .iter()
-        .find(|&&sch| rest_low.starts_with(sch));
-
-        if let Some(&sch) = matched_proxy_scheme {
-            out.push_str(sch);
-            out.push_str("[REDACTED]");
-            i += sch.len();
-            while i < bytes.len()
-                && bytes[i].is_ascii()
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b'"' | b'\'' | b',' | b')' | b']' | b'}')
-            {
-                i += 1;
-            }
-            continue;
-        }
-
-        if rest_low.starts_with("https://") || rest_low.starts_with("http://") {
-            let is_local = rest_low.starts_with("http://127.0.0.1")
-                || rest_low.starts_with("http://localhost");
-            let mut end = i;
-            while end < bytes.len()
-                && bytes[end].is_ascii()
-                && !bytes[end].is_ascii_whitespace()
-                && !matches!(bytes[end], b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b'}')
-            {
-                end += 1;
-            }
-            if is_local {
-                let uri = &plain[i..end];
-                if let Some((before_q, _)) = uri.split_once('?') {
-                    out.push_str(before_q);
-                    out.push_str("?[REDACTED]");
-                } else {
-                    out.push_str(uri);
-                }
-            } else {
-                out.push_str("[REDACTED_URL]");
-            }
-            i = end;
-            continue;
-        }
-
-        if rest_low.starts_with("secret=") || rest_low.starts_with("token=") {
-            let eq = rest.find('=').unwrap_or(0) + 1;
-            out.push_str(&rest[..eq]);
-            out.push_str("[REDACTED]");
-            i += eq;
-            while i < bytes.len()
-                && bytes[i].is_ascii()
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b'&' | b'"' | b'\'' | b',' | b')')
-            {
-                i += 1;
-            }
-            continue;
-        }
-
-        if looks_like_uuid(rest) {
-            out.push_str("[REDACTED_UUID]");
-            i += 36;
-            continue;
-        }
-
-        if let Some(ch) = rest.chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-
-    out
-}
-
 pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
     let paths = &shared.paths;
-    let runner_log = read_sanitized_log_tail(&paths.runner_log, 120);
-    let singbox_log = read_sanitized_log_tail(&paths.singbox_log, 120);
-    let xray_log = read_sanitized_log_tail(&paths.xray_log, 80);
-    let tray_log = read_sanitized_log_tail(&paths.tray_log, 60);
+    const LOG_TAIL_MAX_BYTES: usize = 256 * 1024;
+    let runner_log = read_sanitized_log_tail(&paths.runner_log, 120, LOG_TAIL_MAX_BYTES);
+    let singbox_log = read_sanitized_log_tail(&paths.singbox_log, 120, LOG_TAIL_MAX_BYTES);
+    let xray_log = read_sanitized_log_tail(&paths.xray_log, 80, LOG_TAIL_MAX_BYTES);
+    let tray_log = read_sanitized_log_tail(&paths.tray_log, 60, LOG_TAIL_MAX_BYTES);
 
     let st = {
         let _g = shared.lock_state();
@@ -2350,7 +2244,11 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
         unsupported_reasons.len()
     ));
     if !unsupported_reasons.is_empty() {
-        let preview: Vec<&str> = unsupported_reasons.iter().take(4).map(String::as_str).collect();
+        let preview: Vec<String> = unsupported_reasons
+            .iter()
+            .take(4)
+            .map(|s| sanitize_log_line(s))
+            .collect();
         live_lines.push(format!("Пропущено при парсинге: {}", preview.join("; ")));
     }
     if let (Some(ref c), Ok(handle)) = (&ctrl, tokio::runtime::Handle::try_current()) {
@@ -2518,6 +2416,16 @@ pub async fn download_and_launch_desktop_update(
     shared: Arc<SharedApp>,
     info: UpdateInfo,
 ) -> Result<(), String> {
+    if !rf_vpn_core::updater::is_safe_asset_name(&info.asset_name) {
+        return Err("Недопустимое имя файла обновления".to_string());
+    }
+    let expected_sha = info
+        .expected_sha256
+        .clone()
+        .filter(|s| s.trim().len() == 64)
+        .ok_or_else(|| {
+            "Отсутствует контрольная сумма SHA-256 обновления — установка заблокирована".to_string()
+        })?;
     let mixed = check_live_control(&shared.paths).map(|c| c.mixed_port);
     let updates_dir = shared.paths.runtime_dir.join("updates");
     let dest = updates_dir.join(&info.asset_name);
@@ -2525,7 +2433,7 @@ pub async fn download_and_launch_desktop_update(
     let paths = shared.paths.clone();
     let kind = info.kind;
     tokio::task::spawn_blocking(move || {
-        launch_windows_update_and_prepare_exit(&paths, &downloaded, kind)
+        launch_windows_update_and_prepare_exit(&paths, &downloaded, &expected_sha, kind)
     })
     .await
     .map_err(|e| format!("Ошибка потока установки обновления: {e}"))?
