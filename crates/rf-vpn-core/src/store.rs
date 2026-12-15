@@ -55,6 +55,35 @@ fn generate_device_hwid() -> String {
     random_hex(16)
 }
 
+fn random_alnum(len: usize, mixed_case: bool) -> String {
+    use rand::Rng;
+    const LOWER: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    const MIXED: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let alphabet = if mixed_case { MIXED } else { LOWER };
+    let mut rng = rand::thread_rng();
+    (0..len)
+        .map(|_| {
+            let idx = rng.gen_range(0..alphabet.len());
+            alphabet[idx] as char
+        })
+        .collect()
+}
+
+/// Generates a random, URL-safe ASCII username and password for the shared local proxy.
+pub fn generate_local_proxy_credentials() -> (String, String) {
+    let user = format!("u{}", random_alnum(9, false));
+    let pass = random_alnum(16, true);
+    (user, pass)
+}
+
+pub fn is_valid_local_proxy_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 const DEFAULT_DIRECT_DOMAINS: &[&str] = &[
     ".ru",
     ".su",
@@ -290,6 +319,7 @@ pub fn reset_user_rule_files_to_defaults(paths: &Paths) -> Result<(), String> {
 
 impl Default for AppState {
     fn default() -> Self {
+        let (local_proxy_user, local_proxy_password) = generate_local_proxy_credentials();
         Self {
             mode: AppMode::Tun,
             stack: TunStack::Gvisor,
@@ -299,6 +329,8 @@ impl Default for AppState {
             route_policy: RoutePolicy::VariantA,
             direct_dns: "77.88.8.8".to_string(),
             device_hwid: generate_device_hwid(),
+            local_proxy_user,
+            local_proxy_password,
             gemini_domains_migrated_v1: true,
             us_cleaned_2ip_v1: true,
             google_ai_migrated_v1: true,
@@ -359,6 +391,14 @@ pub fn load_state(paths: &Paths) -> AppState {
                 let mut dirty = false;
                 if st.device_hwid.trim().is_empty() {
                     st.device_hwid = generate_device_hwid();
+                    dirty = true;
+                }
+                if !is_valid_local_proxy_token(&st.local_proxy_user)
+                    || !is_valid_local_proxy_token(&st.local_proxy_password)
+                {
+                    let (user, pass) = generate_local_proxy_credentials();
+                    st.local_proxy_user = user;
+                    st.local_proxy_password = pass;
                     dirty = true;
                 }
                 if !st.gemini_domains_migrated_v1 && ensure_user_us_domains_migrated(paths) {
@@ -1010,6 +1050,9 @@ fn match_secret_kv_prefix(rest: &str) -> Option<(&str, usize)> {
     const SECRET_KEYS: &[&str] = &[
         "x-hwid",
         "device_hwid",
+        "local_proxy_user",
+        "local_proxy_password",
+        "username",
         "password",
         "secret",
         "clash_secret",
@@ -1267,7 +1310,7 @@ mod tests {
 
     #[test]
     fn sanitize_log_line_masks_secrets_with_cyrillic_and_windows_paths() {
-        let dirty = "\x1b[31mОшибка\x1b[0m: C:\\Users\\Иван\\AppData Bearer jwt123 token=tok_abc https://sub.secret.invalid/path?k=1 http://127.0.0.1:19097/ui?secret=xyz vless://11111111-1111-4111-8111-111111111111@host:443#Тест uuid=22222222-2222-4222-8222-222222222222";
+        let dirty = "\x1b[31mОшибка\x1b[0m: C:\\Users\\Иван\\AppData Bearer jwt123 token=tok_abc username=u12345 password=Secret https://sub.secret.invalid/path?k=1 http://127.0.0.1:19097/ui?secret=xyz vless://11111111-1111-4111-8111-111111111111@host:443#Тест uuid=22222222-2222-4222-8222-222222222222";
         let clean = sanitize_log_line(dirty);
         assert!(clean.contains("Ошибка:"));
         assert!(!clean.contains("\x1b["));
@@ -1275,6 +1318,8 @@ mod tests {
         assert!(clean.contains("C:\\Users\\<USER>\\AppData"));
         assert!(!clean.contains("jwt123"));
         assert!(!clean.contains("tok_abc"));
+        assert!(!clean.contains("u12345"));
+        assert!(!clean.contains("Secret"));
         assert!(!clean.contains("sub.secret.invalid"));
         assert!(clean.contains("[REDACTED_URL]"));
         assert!(clean.contains("http://127.0.0.1:19097/ui?[REDACTED]"));
@@ -1308,6 +1353,32 @@ mod tests {
             fs::read_to_string(backups[0].path()).unwrap(),
             corrupt_payload
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_state_migrates_missing_local_proxy_credentials_and_persists() {
+        let tmp = std::env::temp_dir().join(format!("rf-vpn-proxy-creds-{}", random_hex(4)));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = Paths::resolve_with_data_dir(Some(&tmp)).expect("paths");
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let legacy = AppState {
+            local_proxy_user: String::new(),
+            local_proxy_password: String::new(),
+            ..Default::default()
+        };
+        save_state(&paths, &legacy).unwrap();
+
+        let loaded1 = load_state(&paths);
+        assert!(is_valid_local_proxy_token(&loaded1.local_proxy_user));
+        assert!(is_valid_local_proxy_token(&loaded1.local_proxy_password));
+        assert!(loaded1.local_proxy_user.len() >= 8);
+        assert!(loaded1.local_proxy_password.len() >= 12);
+
+        // Second load must return the exact persisted credentials rather than rotating every boot.
+        let loaded2 = load_state(&paths);
+        assert_eq!(loaded1.local_proxy_user, loaded2.local_proxy_user);
+        assert_eq!(loaded1.local_proxy_password, loaded2.local_proxy_password);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

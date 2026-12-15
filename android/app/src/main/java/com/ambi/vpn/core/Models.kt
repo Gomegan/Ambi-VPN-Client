@@ -157,6 +157,9 @@ data class AppSnapshot(
     val activeScenario: String = TrafficScenarios.NORMAL,
     val directDns: String = "77.88.8.8",
     val deviceHwid: String = "",
+    val localProxyUser: String = "",
+    val localProxyPassword: String = "",
+    val localProxyDirty: Boolean = false,
     val autoConnectOnLaunch: Boolean = false,
     val autoUpdateSubscriptions: Boolean = true,
     val subUpdateIntervalHours: Int = 24,
@@ -234,6 +237,21 @@ data class BackupImportResult(
     val domainsCount: Int = 0,
     val overridesCount: Int = 0,
     val subscriptionsImported: Int = 0,
+)
+
+@Serializable
+data class UpdaterResolveResult(
+    val finalUrl: String,
+)
+
+@Serializable
+data class UpdaterFetchTextResult(
+    val text: String,
+)
+
+@Serializable
+data class UpdaterDownloadResult(
+    val sha256: String,
 )
 
 @Serializable

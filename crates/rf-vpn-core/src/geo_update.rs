@@ -158,7 +158,10 @@ pub fn read_geo_rules_updated_at(paths: &Paths) -> Option<u64> {
 
 const ALLOWED_GEO_HOSTS: &[&str] = &["raw.githubusercontent.com", "cdn.jsdelivr.net"];
 
-async fn download_srs_once(url: &str, socks_port: Option<u16>) -> Result<Vec<u8>, String> {
+async fn download_srs_once(
+    url: &str,
+    socks_proxy: Option<&crate::models::LocalProxyAuth>,
+) -> Result<Vec<u8>, String> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(6))
@@ -169,9 +172,8 @@ async fn download_srs_once(url: &str, socks_port: Option<u16>) -> Result<Vec<u8>
         ))
         .user_agent("Ambi/1.0");
 
-    if let Some(port) = socks_port {
-        let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))
-            .map_err(|_| "Ошибка настройки локального прокси".to_string())?;
+    if let Some(auth) = socks_proxy {
+        let proxy = crate::http_safe::build_local_socks_proxy(auth)?;
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();
@@ -196,7 +198,7 @@ async fn download_srs_once(url: &str, socks_port: Option<u16>) -> Result<Vec<u8>
 
 async fn download_srs_with_mirrors(
     urls: &[&str],
-    active_mixed_port: Option<u16>,
+    active_proxy: Option<&crate::models::LocalProxyAuth>,
 ) -> Result<(Vec<u8>, &'static str), String> {
     let mut last_err = String::new();
     for &url in urls {
@@ -206,8 +208,8 @@ async fn download_srs_with_mirrors(
                 last_err = e;
             }
         }
-        if let Some(port) = active_mixed_port {
-            match download_srs_once(url, Some(port)).await {
+        if let Some(auth) = active_proxy.filter(|p| p.port > 0) {
+            match download_srs_once(url, Some(auth)).await {
                 Ok(bytes) => return Ok((bytes, "proxy-fallback")),
                 Err(e) => {
                     last_err = e;
@@ -226,12 +228,11 @@ async fn download_srs_with_mirrors(
 /// and extra Russian category `.srs` rule-sets.
 pub async fn update_rf_geo_databases(
     paths: &Paths,
-    active_mixed_port: Option<u16>,
+    active_proxy: Option<&crate::models::LocalProxyAuth>,
 ) -> Result<GeoUpdateSummary, String> {
-    let (geoip_bytes, via_ip) =
-        download_srs_with_mirrors(GEOIP_RU_URLS, active_mixed_port).await?;
+    let (geoip_bytes, via_ip) = download_srs_with_mirrors(GEOIP_RU_URLS, active_proxy).await?;
     let (geosite_bytes, via_site) =
-        download_srs_with_mirrors(GEOSITE_RU_URLS, active_mixed_port).await?;
+        download_srs_with_mirrors(GEOSITE_RU_URLS, active_proxy).await?;
 
     let rules_dir = paths.root.join("rules");
     write_validated_srs_atomic(&rules_dir.join("geoip-ru.srs"), &geoip_bytes)?;
@@ -239,7 +240,7 @@ pub async fn update_rf_geo_databases(
 
     let mut total_geosite_bytes = geosite_bytes.len();
     for (file_name, urls) in EXTRA_RU_GEOSITE_FILES {
-        if let Ok((extra_bytes, _)) = download_srs_with_mirrors(urls, active_mixed_port).await {
+        if let Ok((extra_bytes, _)) = download_srs_with_mirrors(urls, active_proxy).await {
             if write_validated_srs_atomic(&rules_dir.join(file_name), &extra_bytes).is_ok() {
                 total_geosite_bytes += extra_bytes.len();
             }

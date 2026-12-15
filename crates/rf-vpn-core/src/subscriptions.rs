@@ -837,7 +837,7 @@ async fn resolve_ipv4_via_doh(host: &str) -> Vec<std::net::Ipv4Addr> {
 /// Never logs the subscription URL or keys.
 pub async fn fetch_subscription_with_fallback(
     sub_url: &str,
-    active_mixed_port: Option<u16>,
+    active_proxy: Option<&crate::models::LocalProxyAuth>,
     opts: SubscriptionFetchOptions<'_>,
 ) -> Result<FetchedSubscription, String> {
     let parsed_url = validate_http_url(sub_url)?;
@@ -950,11 +950,11 @@ pub async fn fetch_subscription_with_fallback(
         }
     }
 
-    // Attempt 2: Fallback via active local mixed proxy
-    if let Some(mixed_port) = active_mixed_port {
+    // Attempt 2: Fallback via active authenticated local mixed proxy
+    if let Some(proxy_auth) = active_proxy.filter(|p| p.port > 0) {
         match fetch_once(
             sub_url.trim(),
-            Some(mixed_port),
+            Some(proxy_auth),
             12,
             &user_agent,
             opts.device_hwid,
@@ -966,7 +966,7 @@ pub async fn fetch_subscription_with_fallback(
                 return Ok(FetchedSubscription {
                     raw_content: body,
                     node_count: count,
-                    via: format!("proxy-fallback (127.0.0.1:{mixed_port})"),
+                    via: format!("proxy-fallback (127.0.0.1:{})", proxy_auth.port),
                     updated_at: unix_now(),
                     userinfo,
                     profile_title,
@@ -1036,7 +1036,7 @@ fn header_utf8<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 async fn fetch_once(
     sub_url: &str,
-    socks_port: Option<u16>,
+    socks_proxy: Option<&crate::models::LocalProxyAuth>,
     timeout_secs: u64,
     user_agent: &str,
     device_hwid: &str,
@@ -1100,9 +1100,8 @@ async fn fetch_once(
         builder = builder.resolve_to_addrs(host, addrs);
     }
 
-    if let Some(port) = socks_port {
-        let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))
-            .map_err(|_| "Ошибка настройки локального прокси".to_string())?;
+    if let Some(auth) = socks_proxy {
+        let proxy = crate::http_safe::build_local_socks_proxy(auth)?;
         builder = builder.proxy(proxy);
     } else {
         builder = builder.no_proxy();

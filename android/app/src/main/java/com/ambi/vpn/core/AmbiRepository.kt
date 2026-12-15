@@ -607,6 +607,12 @@ class AmbiRepository private constructor(private val appContext: Context) {
         return res
     }
 
+    suspend fun regenLocalProxy(): AppSnapshot {
+        val snap = AmbiCoreBridge.regenLocalProxy()
+        _snapshot.value = snap
+        return snap
+    }
+
     private suspend fun resolveActiveVpnMixedPort(): Int? {
         val liveSnap = runCatching { AmbiCoreBridge.getSnapshot(false) }.getOrNull()
         if (liveSnap != null) {

@@ -37,9 +37,10 @@ use rf_vpn_core::service_ipc::{
 };
 use rf_vpn_core::singbox_gen::{build_selector_plan_for_paths, random_hex, SelectorPlan};
 use rf_vpn_core::store::{
-    add_user_rule_domain, build_node_public_views, load_state, read_sanitized_log_tail,
-    read_user_rule_domains, remove_user_rule_domain, reset_user_rule_files_to_defaults,
-    resolve_nodes_and_report_from_state, resolve_nodes_from_state, sanitize_log_line, save_state,
+    add_user_rule_domain, build_node_public_views, generate_local_proxy_credentials, load_state,
+    read_sanitized_log_tail, read_user_rule_domains, remove_user_rule_domain,
+    reset_user_rule_files_to_defaults, resolve_nodes_and_report_from_state,
+    resolve_nodes_from_state, sanitize_log_line, save_state,
 };
 use rf_vpn_core::subscriptions::{
     apply_fetched_userinfo, apply_refreshed_userinfo, clean_host_fallback,
@@ -168,6 +169,9 @@ pub struct AppSnapshot {
     pub elevated_runner: bool,
     pub runner_pid: Option<u32>,
     pub mixed_port: Option<u16>,
+    pub local_proxy_user: String,
+    pub local_proxy_password: String,
+    pub local_proxy_dirty: bool,
     pub clash_port: Option<u16>,
     pub has_xray_bridge: bool,
     pub adapter_summary: String,
@@ -308,6 +312,12 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
                     .unwrap_or(false)
         })
         .unwrap_or(false);
+    let local_proxy_dirty = ctrl.as_ref().is_some_and(|c| {
+        !c.local_proxy_user.is_empty()
+            && !c.local_proxy_password.is_empty()
+            && (c.local_proxy_user != st.local_proxy_user
+                || c.local_proxy_password != st.local_proxy_password)
+    });
     let domain_rules = DomainRulesView {
         direct: read_user_rule_domains(&shared.paths, "direct").unwrap_or_default(),
         eu: read_user_rule_domains(&shared.paths, "eu").unwrap_or_default(),
@@ -369,6 +379,9 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
         elevated_runner: ctrl.as_ref().map(|c| c.elevated).unwrap_or(false),
         runner_pid: ctrl.as_ref().map(|c| c.pid),
         mixed_port: ctrl.as_ref().map(|c| c.mixed_port),
+        local_proxy_user: st.local_proxy_user.clone(),
+        local_proxy_password: st.local_proxy_password.clone(),
+        local_proxy_dirty,
         clash_port: ctrl.as_ref().map(|c| c.clash_port),
         has_xray_bridge: ctrl.as_ref().map(|c| c.has_xray_bridge).unwrap_or(false),
         adapter_summary: {
@@ -1388,7 +1401,7 @@ pub async fn add_subscription_impl(
         let _g = shared.lock_state();
         load_state(&shared.paths).device_hwid
     };
-    let active_mixed = check_live_control(&shared.paths).map(|c| c.mixed_port);
+    let active_proxy = check_live_control(&shared.paths).and_then(|c| c.local_proxy_auth());
 
     let entry = if source_type == "raw" {
         let parsed = parse_subscription_text(&clean_input)?;
@@ -1445,7 +1458,8 @@ pub async fn add_subscription_impl(
             device_hwid: &hwid,
         };
         let fetched =
-            fetch_subscription_with_fallback(&resolved.fetch_url, active_mixed, opts).await?;
+            fetch_subscription_with_fallback(&resolved.fetch_url, active_proxy.as_ref(), opts)
+                .await?;
         let derived_name = if !clean_name.is_empty() {
             clean_name
         } else {
@@ -1516,13 +1530,14 @@ pub async fn refresh_subscription_impl(
     } else {
         ua_profile
     };
-    let active_mixed = check_live_control(&shared.paths).map(|c| c.mixed_port);
+    let active_proxy = check_live_control(&shared.paths).and_then(|c| c.local_proxy_auth());
     let opts = SubscriptionFetchOptions {
         ua_profile: &effective_ua,
         custom_ua: &custom_ua,
         device_hwid: &hwid,
     };
-    let res = fetch_subscription_with_fallback(&resolved.fetch_url, active_mixed, opts).await;
+    let res =
+        fetch_subscription_with_fallback(&resolved.fetch_url, active_proxy.as_ref(), opts).await;
 
     let _g = shared.lock_state();
     let mut s = load_state(&shared.paths);
@@ -2003,8 +2018,8 @@ pub async fn update_rf_geo_databases_impl(shared: Arc<SharedApp>) -> Result<Stri
     }
     let _guard = BusyGuard(&shared.geo_updating);
 
-    let active_mixed = check_live_control(&shared.paths).map(|c| c.mixed_port);
-    let summary = update_rf_geo_databases(&shared.paths, active_mixed).await?;
+    let active_proxy = check_live_control(&shared.paths).and_then(|c| c.local_proxy_auth());
+    let summary = update_rf_geo_databases(&shared.paths, active_proxy.as_ref()).await?;
     Ok(format!(
         "Базы РФ обновлены (geoip: {} КБ, geosite: {} КБ)",
         summary.geoip_bytes / 1024,
@@ -2140,6 +2155,18 @@ pub fn reset_device_hwid_impl(shared: &SharedApp) -> Result<String, String> {
     s.device_hwid = random_hex(16);
     save_state(&shared.paths, &s)?;
     Ok(s.device_hwid)
+}
+
+pub fn regenerate_local_proxy_credentials_impl(
+    shared: &SharedApp,
+) -> Result<(String, String), String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    let (user, pass) = generate_local_proxy_credentials();
+    s.local_proxy_user = user.clone();
+    s.local_proxy_password = pass.clone();
+    save_state(&shared.paths, &s)?;
+    Ok((user, pass))
 }
 
 pub fn set_device_hwid_impl(shared: &SharedApp, hwid: &str) -> Result<String, String> {
@@ -2408,8 +2435,8 @@ pub async fn check_desktop_update_async(
     } else {
         ReleaseAssetKind::WindowsSetup
     };
-    let mixed = check_live_control(&shared.paths).map(|c| c.mixed_port);
-    check_for_update(APP_VERSION, kind, mixed).await
+    let proxy_auth = check_live_control(&shared.paths).and_then(|c| c.local_proxy_auth());
+    check_for_update(APP_VERSION, kind, proxy_auth.as_ref()).await
 }
 
 pub async fn download_and_launch_desktop_update(
@@ -2426,10 +2453,10 @@ pub async fn download_and_launch_desktop_update(
         .ok_or_else(|| {
             "Отсутствует контрольная сумма SHA-256 обновления — установка заблокирована".to_string()
         })?;
-    let mixed = check_live_control(&shared.paths).map(|c| c.mixed_port);
+    let proxy_auth = check_live_control(&shared.paths).and_then(|c| c.local_proxy_auth());
     let updates_dir = shared.paths.runtime_dir.join("updates");
     let dest = updates_dir.join(&info.asset_name);
-    let downloaded = download_update_asset(&info, &dest, mixed).await?;
+    let downloaded = download_update_asset(&info, &dest, proxy_auth.as_ref()).await?;
     let paths = shared.paths.clone();
     let kind = info.kind;
     tokio::task::spawn_blocking(move || {

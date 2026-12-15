@@ -2,7 +2,7 @@
   "use strict";
 
   let snap = null;
-  let appVersion = "1.0.12";
+  let appVersion = "1.0.13";
   let lastScanRunning = false;
   let activeTab = "connect";
   let appsSubTab = "apps";
@@ -993,10 +993,15 @@
     if (!snap) return;
     const el = $("tab-settings");
     const mixedPort = snap.mixed_port || 17808;
+    const lpUser = snap.local_proxy_user || "";
+    const lpPass = snap.local_proxy_password || "";
     const addr = `127.0.0.1:${mixedPort}`;
+    const authAddr = lpUser && lpPass ? `${lpUser}:${lpPass}@${addr}` : addr;
+    const socksUrl = `socks5://${authAddr}`;
+    const httpUrl = `http://${authAddr}`;
     const proxySub = snap.connected && snap.mixed_port
-      ? "Активен сейчас (HTTP и SOCKS5 на одном mixed-порту)"
-      : "Порт по умолчанию (активируется при подключении)";
+      ? "Активен сейчас · общий HTTP и SOCKS5 со случайными логином и паролем"
+      : "Активируется при подключении · случайные логин и пароль сохраняются";
     const geoDate = snap.geo_rules_updated_at
       ? `Обновлены: ${formatDateShort(snap.geo_rules_updated_at)}`
       : "Файлы не найдены";
@@ -1082,7 +1087,7 @@
       <details id="adv-settings-details" class="adv-details" ${advancedExpanded ? "open" : ""}>
         <summary class="adv-summary">
           <span>Расширенные настройки</span>
-          <span class="adv-summary-hint">Сеть, DNS, HWID, Zashboard и логи</span>
+          <span class="adv-summary-hint">Сеть, локальный прокси, DNS, HWID и логи</span>
         </summary>
         <div class="adv-content">
           <div class="panel-list">
@@ -1128,23 +1133,60 @@
               </div>
               <input id="sw-allow-insecure" type="checkbox" class="switch-input" ${snap.allow_insecure_tls ? "checked" : ""}>
             </div>
-            <div class="panel-row" style="flex-direction:column;align-items:stretch;gap:8px">
-              <div class="row-meta">
-                <div class="row-title">Локальные прокси-порты</div>
-                <div class="row-sub">${esc(proxySub)}</div>
+            <div class="panel-row" style="flex-direction:column;align-items:stretch;gap:10px">
+              <div class="flex-row" style="justify-content:space-between;align-items:flex-start">
+                <div class="row-meta">
+                  <div class="row-title">Локальный прокси для программ (HTTP / SOCKS5)</div>
+                  <div class="row-sub">${esc(proxySub)}</div>
+                </div>
+                <button id="btn-regen-proxy" type="button" class="btn btn-sm">Сгенерировать заново</button>
               </div>
-              <div class="flex-row" style="justify-content:space-between">
-                <span style="color:var(--text-secondary)">HTTP прокси</span>
-                <div class="flex-row">
-                  <span class="mono num">${addr}</span>
-                  <button type="button" class="btn btn-sm" data-copy="http://${addr}" data-copy-lbl="HTTP-прокси скопирован">Копировать</button>
+              ${snap.local_proxy_dirty ? `
+              <div class="proxy-dirty-banner">
+                <span>Новые логин и пароль сохранены. Переподключите VPN, чтобы они начали действовать.</span>
+                <button id="btn-reconnect-proxy" type="button" class="btn btn-sm">Переподключить</button>
+              </div>
+              ` : ""}
+              <div class="proxy-field-row">
+                <span style="color:var(--text-secondary)">Адрес (Hostname)</span>
+                <div class="flex-row" style="flex-wrap:nowrap;min-width:0">
+                  <span class="mono proxy-field-val selectable">127.0.0.1</span>
+                  <button type="button" class="btn btn-sm" data-copy="127.0.0.1" data-copy-lbl="Адрес скопирован">Копировать</button>
                 </div>
               </div>
-              <div class="flex-row" style="justify-content:space-between">
+              <div class="proxy-field-row">
+                <span style="color:var(--text-secondary)">Порт (Port)</span>
+                <div class="flex-row" style="flex-wrap:nowrap;min-width:0">
+                  <span class="mono proxy-field-val selectable">${mixedPort}</span>
+                  <button type="button" class="btn btn-sm" data-copy="${mixedPort}" data-copy-lbl="Порт скопирован">Копировать</button>
+                </div>
+              </div>
+              <div class="proxy-field-row">
+                <span style="color:var(--text-secondary)">Логин (Username)</span>
+                <div class="flex-row" style="flex-wrap:nowrap;min-width:0">
+                  <span class="mono proxy-field-val selectable">${esc(lpUser || "—")}</span>
+                  <button type="button" class="btn btn-sm" data-copy="${esc(lpUser)}" data-copy-lbl="Логин скопирован" ${lpUser ? "" : "disabled"}>Копировать</button>
+                </div>
+              </div>
+              <div class="proxy-field-row">
+                <span style="color:var(--text-secondary)">Пароль (Password)</span>
+                <div class="flex-row" style="flex-wrap:nowrap;min-width:0">
+                  <span class="mono proxy-field-val selectable">${esc(lpPass || "—")}</span>
+                  <button type="button" class="btn btn-sm" data-copy="${esc(lpPass)}" data-copy-lbl="Пароль скопирован" ${lpPass ? "" : "disabled"}>Копировать</button>
+                </div>
+              </div>
+              <div class="proxy-field-row">
                 <span style="color:var(--text-secondary)">SOCKS5 прокси</span>
-                <div class="flex-row">
-                  <span class="mono num">${addr}</span>
-                  <button type="button" class="btn btn-sm" data-copy="socks5://${addr}" data-copy-lbl="SOCKS5-прокси скопирован">Копировать</button>
+                <div class="flex-row" style="flex-wrap:nowrap;min-width:0;max-width:70%">
+                  <span class="mono proxy-field-val selectable" title="${esc(socksUrl)}">${esc(socksUrl)}</span>
+                  <button type="button" class="btn btn-sm" data-copy="${esc(socksUrl)}" data-copy-lbl="SOCKS5-прокси скопирован">Копировать</button>
+                </div>
+              </div>
+              <div class="proxy-field-row">
+                <span style="color:var(--text-secondary)">HTTP прокси</span>
+                <div class="flex-row" style="flex-wrap:nowrap;min-width:0;max-width:70%">
+                  <span class="mono proxy-field-val selectable" title="${esc(httpUrl)}">${esc(httpUrl)}</span>
+                  <button type="button" class="btn btn-sm" data-copy="${esc(httpUrl)}" data-copy-lbl="HTTP-прокси скопирован">Копировать</button>
                 </div>
               </div>
             </div>
@@ -1241,6 +1283,14 @@
     $("btn-save-dns")?.addEventListener("click", () => runAction("set_direct_dns", { dns: $("inp-dns").value }, "Прямой DNS сохранён"));
     $("btn-save-hwid")?.addEventListener("click", () => runAction("set_hwid", { hwid: $("inp-hwid").value }, "Device HWID сохранён"));
     $("btn-reset-hwid")?.addEventListener("click", () => runAction("reset_hwid", {}, "Device HWID сброшен"));
+    $("btn-regen-proxy")?.addEventListener("click", () => runAction(
+      "regen_local_proxy",
+      {},
+      snap?.connected
+        ? "Новые логин и пароль сохранены — переподключите VPN"
+        : "Новые логин и пароль сгенерированы"
+    ));
+    $("btn-reconnect-proxy")?.addEventListener("click", () => runAction("reconnect_tun"));
     $("sw-allow-insecure")?.addEventListener("change", (e) => {
       if (e.target.checked) {
         e.target.checked = false;

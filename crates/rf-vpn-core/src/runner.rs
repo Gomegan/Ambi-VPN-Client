@@ -2,8 +2,8 @@ use crate::ipc::{send_control_request, ControlServer};
 use crate::models::{AppMode, AppState, ControlInfo, RoutePolicy, TunStack};
 use crate::parser::parse_subscription_text;
 use crate::singbox_gen::{
-    allocate_runtime_ports, generate_singbox_config_desktop_with_rules, load_or_create_clash_secret,
-    random_hex, RuntimePorts, DEFAULT_MIXED_INBOUND_PORT,
+    generate_singbox_config_desktop_with_rules, load_or_create_clash_secret, random_hex,
+    RuntimePorts, DEFAULT_MIXED_INBOUND_PORT,
 };
 use crate::store::{load_state, resolve_nodes_from_state};
 use crate::win_net::{
@@ -395,6 +395,10 @@ pub struct GeneratedMeta {
     pub node_count: usize,
     pub has_xray_bridge: bool,
     pub clash_secret: String,
+    #[serde(default)]
+    pub local_proxy_user: String,
+    #[serde(default)]
+    pub local_proxy_password: String,
     pub test_socks_password: String,
     #[serde(default)]
     pub telemetry_socks_user: String,
@@ -413,9 +417,18 @@ pub fn generate_from_state_and_validate(
     state: &AppState,
     mode_override: Option<AppMode>,
 ) -> Result<GeneratedMeta, String> {
+    generate_from_state_with_sysproxy(paths, state, mode_override, false)
+}
+
+pub fn generate_from_state_with_sysproxy(
+    paths: &Paths,
+    state: &AppState,
+    mode_override: Option<AppMode>,
+    need_sysproxy: bool,
+) -> Result<GeneratedMeta, String> {
     let (nodes, _) = resolve_nodes_from_state(paths, state)?;
     let mode = mode_override.unwrap_or(state.mode);
-    generate_for_nodes(paths, &nodes, state, mode)
+    generate_for_nodes_inner(paths, &nodes, state, mode, need_sysproxy)
 }
 
 pub fn generate_and_validate(
@@ -424,6 +437,17 @@ pub fn generate_and_validate(
     mode: AppMode,
     stack: TunStack,
     direct_dns_ip: &str,
+) -> Result<GeneratedMeta, String> {
+    generate_and_validate_with_sysproxy(paths, input_path, mode, stack, direct_dns_ip, false)
+}
+
+pub fn generate_and_validate_with_sysproxy(
+    paths: &Paths,
+    input_path: Option<&Path>,
+    mode: AppMode,
+    stack: TunStack,
+    direct_dns_ip: &str,
+    need_sysproxy: bool,
 ) -> Result<GeneratedMeta, String> {
     let mut state = load_state(paths);
     state.stack = stack;
@@ -437,7 +461,7 @@ pub fn generate_and_validate(
         let (n, _) = resolve_nodes_from_state(paths, &state)?;
         n
     };
-    generate_for_nodes(paths, &nodes, &state, mode)
+    generate_for_nodes_inner(paths, &nodes, &state, mode, need_sysproxy)
 }
 
 pub fn generate_for_nodes(
@@ -446,7 +470,19 @@ pub fn generate_for_nodes(
     state: &AppState,
     mode: AppMode,
 ) -> Result<GeneratedMeta, String> {
-    let ports = allocate_runtime_ports()?;
+    generate_for_nodes_inner(paths, nodes, state, mode, false)
+}
+
+fn generate_for_nodes_inner(
+    paths: &Paths,
+    nodes: &[crate::models::Node],
+    state: &AppState,
+    mode: AppMode,
+    need_sysproxy: bool,
+) -> Result<GeneratedMeta, String> {
+    let ports = crate::singbox_gen::allocate_runtime_ports_with_sysproxy(
+        need_sysproxy && mode == AppMode::Proxy,
+    )?;
     let clash_secret = load_or_create_clash_secret(&paths.runtime_dir)?;
     let direct_dns_ip = if state.direct_dns.trim().is_empty() {
         "77.88.8.8"
@@ -511,6 +547,8 @@ pub fn generate_for_nodes(
         node_count: nodes.len(),
         has_xray_bridge,
         clash_secret: sb_gen.clash_secret,
+        local_proxy_user: sb_gen.local_proxy_user,
+        local_proxy_password: sb_gen.local_proxy_password,
         test_socks_password: sb_gen.test_socks_password,
         telemetry_socks_user: sb_gen.telemetry_socks_user,
         telemetry_socks_password: sb_gen.telemetry_socks_password,
@@ -763,13 +801,14 @@ fn start_background_inner(
     let gui_pid = std::process::id();
     if !scan_only && mode == AppMode::Tun && resolve_plan_file.is_none() {
         match crate::service_ipc::try_service_start_tun_with_owner(paths, state, Some(gui_pid)) {
-            crate::service_ipc::ServiceStartOutcome::Started(ctrl) => return Ok(ctrl),
+            crate::service_ipc::ServiceStartOutcome::Started(ctrl) => return Ok(*ctrl),
             crate::service_ipc::ServiceStartOutcome::Failed(err) => return Err(err),
             crate::service_ipc::ServiceStartOutcome::Unavailable => {}
         }
     }
 
-    let _ = generate_from_state_and_validate(paths, state, Some(mode))?;
+    let set_sysproxy = mode == AppMode::Proxy && apply_system_proxy && !scan_only;
+    let _ = generate_from_state_with_sysproxy(paths, state, Some(mode), set_sysproxy)?;
     let _ = fs::remove_file(&paths.runner_log);
 
     let runner_exe = resolve_runner_exe(paths)?;
@@ -1366,6 +1405,7 @@ fn run_runner_inner(
         ),
     );
 
+    let set_sysproxy = mode == AppMode::Proxy && apply_system_proxy && !scan_only;
     let meta = if skip_gen && paths.pending_meta.exists() {
         let raw = fs::read_to_string(&paths.pending_meta)
             .map_err(|e| format!("Не удалось прочитать pending-meta.json: {e}"))?;
@@ -1374,7 +1414,14 @@ fn run_runner_inner(
         let _ = fs::remove_file(&paths.pending_meta);
         parsed
     } else {
-        let m = generate_and_validate(paths, input_path, mode, stack, direct_dns_ip)?;
+        let m = generate_and_validate_with_sysproxy(
+            paths,
+            input_path,
+            mode,
+            stack,
+            direct_dns_ip,
+            set_sysproxy,
+        )?;
         let _ = fs::remove_file(&paths.pending_meta);
         m
     };
@@ -1382,7 +1429,6 @@ fn run_runner_inner(
     let job = JobGuard::new()?;
     let mut children = spawn_core_children(paths, meta.has_xray_bridge, &job)?;
 
-    let set_sysproxy = mode == AppMode::Proxy && apply_system_proxy;
     let stop_flag = Arc::new(AtomicBool::new(false));
     CONSOLE_STOP.store(false, Ordering::SeqCst);
     CLEANUP_DONE.store(false, Ordering::SeqCst);
@@ -1413,6 +1459,9 @@ fn run_runner_inner(
         port: ctrl_srv.port,
         token,
         mixed_port: meta.ports.mixed_port,
+        local_proxy_user: meta.local_proxy_user.clone(),
+        local_proxy_password: meta.local_proxy_password.clone(),
+        sysproxy_port: meta.ports.sysproxy_port,
         test_socks_port: meta.ports.test_socks_port,
         test_socks_password: meta.test_socks_password.clone(),
         telemetry_socks_port: meta.ports.telemetry_socks_port,
@@ -1437,10 +1486,11 @@ fn run_runner_inner(
         return Err(format!("Не удалось записать control.json: {e}"));
     }
 
+    let sysproxy_listen_port = meta.ports.sysproxy_port.unwrap_or(meta.ports.mixed_port);
     if set_sysproxy {
         if let Err(e) = set_system_proxy_with_backup(
             &paths.runtime_dir,
-            &format!("127.0.0.1:{}", meta.ports.mixed_port),
+            &format!("127.0.0.1:{sysproxy_listen_port}"),
         ) {
             ctrl_srv.request_stop();
             shutdown_core_children(children);
@@ -1467,7 +1517,7 @@ fn run_runner_inner(
     );
     println!("Zashboard UI: {ui_url}");
     if set_sysproxy {
-        println!("Системный прокси включён: 127.0.0.1:{}", meta.ports.mixed_port);
+        println!("Системный прокси включён: 127.0.0.1:{sysproxy_listen_port}");
     }
 
     if open_ui && !is_elevated() {
@@ -1561,6 +1611,9 @@ pub fn spawn_tunnel_for_service(
         port: ctrl_srv.port,
         token,
         mixed_port: meta.ports.mixed_port,
+        local_proxy_user: meta.local_proxy_user.clone(),
+        local_proxy_password: meta.local_proxy_password.clone(),
+        sysproxy_port: meta.ports.sysproxy_port,
         test_socks_port: meta.ports.test_socks_port,
         test_socks_password: meta.test_socks_password.clone(),
         telemetry_socks_port: meta.ports.telemetry_socks_port,

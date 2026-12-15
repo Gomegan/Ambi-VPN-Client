@@ -10,13 +10,10 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.ambi.vpn.BuildConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.InetSocketAddress
-import java.net.Proxy
 import java.net.URL
 import java.security.MessageDigest
 
@@ -36,8 +33,6 @@ object AppUpdater {
     private const val LATEST_WEB_URL =
         "https://github.com/$OWNER/$REPO/releases/latest"
 
-    private const val MAX_TEXT_BYTES = 2 * 1024 * 1024
-    private const val MAX_APK_BYTES = 256L * 1024L * 1024L
     private const val PREFS_NAME = "ambi_updater_prefs"
     private const val KEY_PENDING_APK = "pending_apk_path"
 
@@ -48,13 +43,8 @@ object AppUpdater {
         "github-releases.githubusercontent.com",
     )
 
-    private val ALLOWED_METADATA_HOSTS = ALLOWED_HOSTS + "api.github.com"
-
     private val SAFE_ASSET_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{1,150}$")
     private val SAFE_TAG_REGEX = Regex("^[vV]?[0-9]+\\.[0-9]+(\\.[0-9]+)?$")
-
-    internal fun proxyAttemptOrder(mixedPort: Int?): List<Int?> =
-        if (mixedPort != null && mixedPort > 0) listOf(mixedPort, null) else listOf(null)
 
     fun isSafeAssetName(name: String): Boolean {
         val trimmed = name.trim()
@@ -277,92 +267,15 @@ object AppUpdater {
         return out
     }
 
-    private fun openRawConnection(url: URL, proxyPort: Int?): HttpURLConnection {
-        return if (proxyPort != null) {
-            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort))
-            url.openConnection(proxy) as HttpURLConnection
-        } else {
-            url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
-        }
-    }
-
-    private fun openFollowingAllowedRedirects(
-        urlStr: String,
-        proxyPort: Int?,
-        connectTimeoutMs: Int,
-        readTimeoutMs: Int,
-        accept: String?,
-        allowedHosts: Set<String>,
-    ): Pair<String, HttpURLConnection> {
-        var currentUrl = urlStr
-        repeat(8) {
-            val url = URL(currentUrl)
-            if (!url.protocol.equals("https", ignoreCase = true) ||
-                !url.userInfo.isNullOrEmpty() ||
-                (url.port != -1 && url.port != 443) ||
-                url.host.lowercase() !in allowedHosts
-            ) {
-                error("Недопустимый URL обновления")
-            }
-            var conn: HttpURLConnection? = null
-            var keepOpen = false
-            try {
-                conn = openRawConnection(url, proxyPort)
-                conn.instanceFollowRedirects = false
-                conn.connectTimeout = connectTimeoutMs
-                conn.readTimeout = readTimeoutMs
-                conn.setRequestProperty("User-Agent", "Ambi-Android/${BuildConfig.VERSION_NAME}")
-                if (accept != null) {
-                    conn.setRequestProperty("Accept", accept)
-                }
-                val code = conn.responseCode
-                if (code in 300..399) {
-                    val loc = conn.getHeaderField("Location")?.trim().orEmpty()
-                    if (loc.isEmpty()) error("HTTP $code")
-                    val resolved = URL(url, loc)
-                    val hostLow = resolved.host?.lowercase().orEmpty()
-                    if (!resolved.protocol.equals("https", ignoreCase = true) ||
-                        !resolved.userInfo.isNullOrEmpty() ||
-                        (resolved.port != -1 && resolved.port != 443) ||
-                        hostLow !in allowedHosts
-                    ) {
-                        error("Недопустимый redirect URL")
-                    }
-                    currentUrl = resolved.toString()
-                } else if (code in 200..299) {
-                    keepOpen = true
-                    return currentUrl to conn
-                } else {
-                    error("HTTP $code")
-                }
-            } finally {
-                if (!keepOpen) {
-                    runCatching { conn?.disconnect() }
-                }
-            }
-        }
-        error("Слишком много перенаправлений")
-    }
-
     private fun resolveFinalUrlWithFallback(urlStr: String, mixedPort: Int?): String {
-        var lastErr: Throwable? = null
-        for (port in proxyAttemptOrder(mixedPort)) {
-            try {
-                val (finalUrl, conn) = openFollowingAllowedRedirects(
-                    urlStr = urlStr,
-                    proxyPort = port,
-                    connectTimeoutMs = 10_000,
-                    readTimeoutMs = 15_000,
-                    accept = "text/html",
-                    allowedHosts = setOf("github.com"),
-                )
-                runCatching { conn.disconnect() }
-                return finalUrl
-            } catch (t: Throwable) {
-                lastErr = t
-            }
+        val useActiveProxy = mixedPort != null && mixedPort > 0
+        return runBlocking {
+            AmbiCoreBridge.updaterResolveLatestUrl(
+                url = urlStr,
+                currentVersion = BuildConfig.VERSION_NAME,
+                useActiveProxy = useActiveProxy,
+            )
         }
-        throw lastErr ?: IllegalStateException("Не удалось подключиться к GitHub")
     }
 
     private fun extractCertSha256Set(pkgInfo: PackageInfo): Set<String> {
@@ -448,21 +361,17 @@ object AppUpdater {
                 "Недопустимый путь сохранения обновления"
             }
             val tmp = File(dir, "${info.assetName}.tmp")
-
-            var actualSha: String? = null
-            var lastErr: Throwable? = null
-            for (port in proxyAttemptOrder(mixedPort)) {
+            val useActiveProxy = mixedPort != null && mixedPort > 0
+            val actualSha = try {
+                AmbiCoreBridge.updaterDownloadFile(
+                    url = info.downloadUrl,
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    destPath = tmp.absolutePath,
+                    useActiveProxy = useActiveProxy,
+                )
+            } catch (t: Throwable) {
                 tmp.delete()
-                try {
-                    actualSha = downloadStream(info.downloadUrl, tmp, port)
-                    break
-                } catch (t: Throwable) {
-                    lastErr = t
-                }
-            }
-            if (actualSha == null) {
-                tmp.delete()
-                throw lastErr ?: IllegalStateException("Не удалось загрузить обновление")
+                throw t
             }
 
             if (!actualSha.equals(expectedSha, ignoreCase = true)) {
@@ -539,82 +448,14 @@ object AppUpdater {
     }
 
     private fun fetchTextWithFallback(urlStr: String, mixedPort: Int?, accept: String?): String {
-        var lastErr: Throwable? = null
-        for (port in proxyAttemptOrder(mixedPort)) {
-            var conn: HttpURLConnection? = null
-            try {
-                conn = openFollowingAllowedRedirects(
-                    urlStr = urlStr,
-                    proxyPort = port,
-                    connectTimeoutMs = 10_000,
-                    readTimeoutMs = 15_000,
-                    accept = accept,
-                    allowedHosts = ALLOWED_METADATA_HOSTS,
-                ).second
-                val baos = ByteArrayOutputStream()
-                conn.inputStream.use { input ->
-                    val buf = ByteArray(8192)
-                    var total = 0
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        total += n
-                        if (total > MAX_TEXT_BYTES) {
-                            error("Ответ сервера обновлений превышает допустимый размер")
-                        }
-                        baos.write(buf, 0, n)
-                    }
-                }
-                return baos.toString(Charsets.UTF_8.name())
-            } catch (t: Throwable) {
-                lastErr = t
-            } finally {
-                runCatching { conn?.disconnect() }
-            }
-        }
-        throw lastErr ?: IllegalStateException("Не удалось проверить обновления")
-    }
-
-    private fun downloadStream(urlStr: String, outFile: File, proxyPort: Int?): String {
-        var conn: HttpURLConnection? = null
-        try {
-            conn = openFollowingAllowedRedirects(
-                urlStr = urlStr,
-                proxyPort = proxyPort,
-                connectTimeoutMs = 12_000,
-                readTimeoutMs = 60_000,
-                accept = null,
-                allowedHosts = ALLOWED_HOSTS,
-            ).second
-            val contentLen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                conn.contentLengthLong
-            } else {
-                conn.contentLength.toLong()
-            }
-            if (contentLen > MAX_APK_BYTES) {
-                error("Файл обновления превышает допустимый размер")
-            }
-            val digest = MessageDigest.getInstance("SHA-256")
-            var totalBytes = 0L
-            conn.inputStream.use { input ->
-                outFile.outputStream().use { output ->
-                    val buf = ByteArray(16 * 1024)
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read < 0) break
-                        if (read == 0) continue
-                        totalBytes += read
-                        if (totalBytes > MAX_APK_BYTES) {
-                            error("Файл обновления превысил допустимый лимит размера")
-                        }
-                        digest.update(buf, 0, read)
-                        output.write(buf, 0, read)
-                    }
-                }
-            }
-            return digest.digest().joinToString("") { "%02x".format(it) }
-        } finally {
-            runCatching { conn?.disconnect() }
+        val useActiveProxy = mixedPort != null && mixedPort > 0
+        return runBlocking {
+            AmbiCoreBridge.updaterFetchText(
+                url = urlStr,
+                currentVersion = BuildConfig.VERSION_NAME,
+                accept = accept,
+                useActiveProxy = useActiveProxy,
+            )
         }
     }
 }

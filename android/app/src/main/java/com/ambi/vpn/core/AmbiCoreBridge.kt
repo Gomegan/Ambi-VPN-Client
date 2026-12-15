@@ -144,6 +144,32 @@ private data class CmdReadDiagnostics(
     val max_lines: Int = 120,
 )
 
+@Serializable
+private data class CmdUpdaterResolveLatestUrl(
+    val cmd: String = "updater_resolve_latest_url",
+    val url: String,
+    val current_version: String,
+    val use_active_proxy: Boolean = false,
+)
+
+@Serializable
+private data class CmdUpdaterFetchText(
+    val cmd: String = "updater_fetch_text",
+    val url: String,
+    val current_version: String,
+    val accept: String? = null,
+    val use_active_proxy: Boolean = false,
+)
+
+@Serializable
+private data class CmdUpdaterDownloadFile(
+    val cmd: String = "updater_download_file",
+    val url: String,
+    val current_version: String,
+    val dest_path: String,
+    val use_active_proxy: Boolean = false,
+)
+
 /**
  * JNI bridge to the Rust `libambi_core.so` (`crates/ambi-android-ffi`) library.
  * Must only be used in the main application process so `:vpn` and `:xray` remain lightweight.
@@ -314,6 +340,49 @@ object AmbiCoreBridge {
 
     suspend fun importBackup(rawJson: String): BackupImportResult =
         invokeTyped(CmdImportBackup(raw_json = rawJson))
+
+    suspend fun regenLocalProxy(): AppSnapshot =
+        invokeTyped(CmdSimple("regen_local_proxy"))
+
+    suspend fun updaterResolveLatestUrl(
+        url: String,
+        currentVersion: String,
+        useActiveProxy: Boolean,
+    ): String = invokeTyped<CmdUpdaterResolveLatestUrl, UpdaterResolveResult>(
+        CmdUpdaterResolveLatestUrl(
+            url = url,
+            current_version = currentVersion,
+            use_active_proxy = useActiveProxy,
+        ),
+    ).finalUrl
+
+    suspend fun updaterFetchText(
+        url: String,
+        currentVersion: String,
+        accept: String?,
+        useActiveProxy: Boolean,
+    ): String = invokeTyped<CmdUpdaterFetchText, UpdaterFetchTextResult>(
+        CmdUpdaterFetchText(
+            url = url,
+            current_version = currentVersion,
+            accept = accept,
+            use_active_proxy = useActiveProxy,
+        ),
+    ).text
+
+    suspend fun updaterDownloadFile(
+        url: String,
+        currentVersion: String,
+        destPath: String,
+        useActiveProxy: Boolean,
+    ): String = invokeTyped<CmdUpdaterDownloadFile, UpdaterDownloadResult>(
+        CmdUpdaterDownloadFile(
+            url = url,
+            current_version = currentVersion,
+            dest_path = destPath,
+            use_active_proxy = useActiveProxy,
+        ),
+    ).sha256
 
     suspend fun readDiagnostics(maxLines: Int = 120): DiagnosticsReport =
         invokeTyped(CmdReadDiagnostics(max_lines = maxLines))

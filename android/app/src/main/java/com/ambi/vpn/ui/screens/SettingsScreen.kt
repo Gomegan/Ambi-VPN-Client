@@ -33,6 +33,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ambi.vpn.BuildConfig
@@ -72,6 +73,8 @@ fun SettingsScreen(
     updateInstalling: Boolean,
     onSaveDirectDns: (String) -> Unit,
     onSaveHwid: (String) -> Unit,
+    onRegenLocalProxy: () -> Unit,
+    onReconnectTunnel: () -> Unit,
     onSetAutoConnect: (Boolean) -> Unit,
     onSetAutoUpdateSubs: (Boolean) -> Unit,
     onSetSubIntervalHours: (Int) -> Unit,
@@ -250,7 +253,7 @@ fun SettingsScreen(
                         color = AmbiColors.TextPrimary,
                     )
                     Text(
-                        text = "Стек TUN, DNS, HWID, прокси-порты и логи ядер",
+                        text = "Стек TUN, локальный прокси, DNS, HWID и логи",
                         fontSize = 12.sp,
                         color = AmbiColors.TextSecondary,
                     )
@@ -391,81 +394,108 @@ fun SettingsScreen(
                 AmbiPanelDivider()
 
                 val mixedPort = snapshot.mixedPort ?: 17808
+                val lpUser = snapshot.localProxyUser
+                val lpPass = snapshot.localProxyPassword
                 val proxyAddr = "127.0.0.1:$mixedPort"
+                val authPrefix = if (lpUser.isNotEmpty() && lpPass.isNotEmpty()) "$lpUser:$lpPass@" else ""
+                val httpUrl = "http://$authPrefix$proxyAddr"
+                val socksUrl = "socks5://$authPrefix$proxyAddr"
                 Column(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("Локальные прокси-порты", fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
-                    Text(
-                        text = if (snapshot.tunnelRunning && snapshot.mixedPort != null) {
-                            "Активен сейчас (HTTP и SOCKS5 на одном mixed-порту)"
-                        } else {
-                            "Порт по умолчанию (активируется при запуске VPN)"
-                        },
-                        fontSize = 12.sp,
-                        color = AmbiColors.TextSecondary,
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Локальный прокси (HTTP / SOCKS5)", fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
+                            Text(
+                                text = if (snapshot.tunnelRunning && snapshot.mixedPort != null) {
+                                    "Активен сейчас · один общий прокси со случайными логином и паролем"
+                                } else {
+                                    "Активируется при запуске VPN · случайные логин и пароль сохраняются"
+                                },
+                                fontSize = 12.sp,
+                                color = AmbiColors.TextSecondary,
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AmbiButton(
+                            text = "Сгенерировать заново",
+                            onClick = onRegenLocalProxy,
+                            compact = true,
+                        )
+                    }
+                    if (snapshot.localProxyDirty) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(AmbiColors.AmberBg, RoundedCornerShape(AmbiDimens.RadiusControl))
+                                .border(1.dp, AmbiColors.AmberBorder, RoundedCornerShape(AmbiDimens.RadiusControl))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Новые логин и пароль вступят в силу после переподключения.",
+                                fontSize = 11.5.sp,
+                                color = AmbiColors.AmberText,
+                                modifier = Modifier.weight(1f),
+                            )
+                            AmbiButton(
+                                text = "Переподключить",
+                                onClick = onReconnectTunnel,
+                                compact = true,
+                            )
+                        }
+                    }
+                    ProxyCopyRow(
+                        label = "Адрес",
+                        value = "127.0.0.1",
+                        clipLabel = "Ambi Proxy Host",
+                        toastText = "Адрес 127.0.0.1 скопирован",
+                        onToastMessage = onToastMessage,
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = "HTTP прокси",
-                            fontSize = 12.5.sp,
-                            color = AmbiColors.TextSecondary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = proxyAddr,
-                            style = TextStyle(
-                                fontSize = 12.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontFeatureSettings = "tnum, zero 0",
-                            ),
-                            color = AmbiColors.TextPrimary,
-                        )
-                        AmbiButton(
-                            text = "Копировать",
-                            onClick = {
-                                val cm = context.getSystemService(ClipboardManager::class.java)
-                                cm?.setPrimaryClip(ClipData.newPlainText("Ambi HTTP Proxy", "http://$proxyAddr"))
-                                onToastMessage("HTTP-прокси http://$proxyAddr скопирован")
-                            },
-                            compact = true,
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = "SOCKS5 прокси",
-                            fontSize = 12.5.sp,
-                            color = AmbiColors.TextSecondary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = proxyAddr,
-                            style = TextStyle(
-                                fontSize = 12.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontFeatureSettings = "tnum, zero 0",
-                            ),
-                            color = AmbiColors.TextPrimary,
-                        )
-                        AmbiButton(
-                            text = "Копировать",
-                            onClick = {
-                                val cm = context.getSystemService(ClipboardManager::class.java)
-                                cm?.setPrimaryClip(ClipData.newPlainText("Ambi SOCKS5 Proxy", "socks5://$proxyAddr"))
-                                onToastMessage("SOCKS5-прокси socks5://$proxyAddr скопирован")
-                            },
-                            compact = true,
-                        )
-                    }
+                    ProxyCopyRow(
+                        label = "Порт",
+                        value = mixedPort.toString(),
+                        clipLabel = "Ambi Proxy Port",
+                        toastText = "Порт $mixedPort скопирован",
+                        onToastMessage = onToastMessage,
+                    )
+                    ProxyCopyRow(
+                        label = "Логин",
+                        value = lpUser.ifEmpty { "—" },
+                        copyValue = lpUser,
+                        clipLabel = "Ambi Proxy Username",
+                        toastText = "Логин скопирован",
+                        onToastMessage = onToastMessage,
+                    )
+                    ProxyCopyRow(
+                        label = "Пароль",
+                        value = lpPass.ifEmpty { "—" },
+                        copyValue = lpPass,
+                        clipLabel = "Ambi Proxy Password",
+                        toastText = "Пароль скопирован",
+                        onToastMessage = onToastMessage,
+                    )
+                    ProxyCopyRow(
+                        label = "SOCKS5",
+                        value = socksUrl,
+                        clipLabel = "Ambi SOCKS5 Proxy",
+                        toastText = "SOCKS5-прокси скопирован",
+                        onToastMessage = onToastMessage,
+                    )
+                    ProxyCopyRow(
+                        label = "HTTP",
+                        value = httpUrl,
+                        clipLabel = "Ambi HTTP Proxy",
+                        toastText = "HTTP-прокси скопирован",
+                        onToastMessage = onToastMessage,
+                    )
                 }
             }
 
@@ -642,6 +672,52 @@ private fun SettingsToggleRow(
         AmbiSwitch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+        )
+    }
+}
+
+@Composable
+private fun ProxyCopyRow(
+    label: String,
+    value: String,
+    clipLabel: String,
+    toastText: String,
+    onToastMessage: (String) -> Unit,
+    copyValue: String = value,
+) {
+    val context = LocalContext.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.5.sp,
+            color = AmbiColors.TextSecondary,
+            modifier = Modifier.width(64.dp),
+        )
+        Text(
+            text = value,
+            style = TextStyle(
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
+                fontFeatureSettings = "tnum, zero 0",
+            ),
+            color = AmbiColors.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        AmbiButton(
+            text = "Копировать",
+            onClick = {
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText(clipLabel, copyValue))
+                onToastMessage(toastText)
+            },
+            enabled = copyValue.isNotEmpty(),
+            compact = true,
         )
     }
 }

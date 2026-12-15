@@ -242,12 +242,25 @@ pub struct XrayBridgeRoute {
     pub port: u16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalProxyAuth {
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlInfo {
     pub pid: u32,
     pub port: u16,
     pub token: String,
     pub mixed_port: u16,
+    #[serde(default)]
+    pub local_proxy_user: String,
+    #[serde(default)]
+    pub local_proxy_password: String,
+    #[serde(default)]
+    pub sysproxy_port: Option<u16>,
     pub test_socks_port: u16,
     pub test_socks_password: String,
     #[serde(default)]
@@ -271,6 +284,24 @@ pub struct ControlInfo {
     pub managed_by_service: bool,
     #[serde(default)]
     pub scan_only: bool,
+}
+
+impl ControlInfo {
+    /// Returns the authenticated local mixed proxy endpoint for internal Rust/Android HTTP callers.
+    pub fn local_proxy_auth(&self) -> Option<LocalProxyAuth> {
+        if self.mixed_port > 0
+            && !self.local_proxy_user.is_empty()
+            && !self.local_proxy_password.is_empty()
+        {
+            Some(LocalProxyAuth {
+                port: self.mixed_port,
+                username: self.local_proxy_user.clone(),
+                password: self.local_proxy_password.clone(),
+            })
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +328,10 @@ pub struct AppState {
     pub direct_dns: String,
     #[serde(default)]
     pub device_hwid: String,
+    #[serde(default)]
+    pub local_proxy_user: String,
+    #[serde(default)]
+    pub local_proxy_password: String,
     #[serde(default)]
     pub gemini_domains_migrated_v1: bool,
     #[serde(default)]

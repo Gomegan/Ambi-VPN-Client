@@ -782,6 +782,27 @@ private fun AmbiAppShell(
                                 .onFailure { showToast(it.message ?: "Некорректный HWID") }
                         }
                     },
+                    onRegenLocalProxy = {
+                        scope.launch {
+                            runCatching { repository.regenLocalProxy() }
+                                .onSuccess { updated ->
+                                    showToast(
+                                        if (updated.localProxyDirty) {
+                                            "Новые логин и пароль сохранены — переподключите VPN"
+                                        } else {
+                                            "Новые логин и пароль сгенерированы"
+                                        },
+                                    )
+                                }
+                                .onFailure { showToast(it.message ?: "Не удалось обновить прокси") }
+                        }
+                    },
+                    onReconnectTunnel = {
+                        scope.launch {
+                            runCatching { repository.reconnectVpn() }
+                                .onFailure { showToast(it.message ?: "Ошибка переподключения") }
+                        }
+                    },
                     onSetAutoConnect = { enabled ->
                         repository.setAutoConnectOnLaunch(enabled)
                     },

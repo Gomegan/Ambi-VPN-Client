@@ -87,7 +87,7 @@
 | Порт / интерфейс по умолчанию | Платформа | Назначение |
 | --- | --- | --- |
 | `rfvpn-tun` (`gVisor`/`Mixed`, IPv4+IPv6 на Windows; `gVisor`, IPv4 на Android) | Windows / Android | Виртуальный TUN-интерфейс (исключает утечки IPv6 мимо туннеля) |
-| `127.0.0.1:17808` | Windows / Android | Локальный `mixed`-прокси (HTTP + SOCKS5; блокирует loopback/TUN-подсети от SSRF) |
+| `127.0.0.1:17808` | Windows / Android | Локальный `mixed`-прокси (HTTP + SOCKS5 с сохраняемыми случайными логином и паролем; блокирует loopback/TUN-подсети от SSRF) |
 | `127.0.0.1:17899` | Windows / Android | Тестовый SOCKS5-инбаунд с per-node авторизацией для сканера |
 | `127.0.0.1:<ephemeral>` (`socks-telemetry`) | Windows / Android | Изолированный SOCKS5-вход телеметрии с per-run логином/паролем |
 | `127.0.0.1:19097` | Windows / Android | Внутренний Clash API `sing-box` (с секретом в `clash-secret.txt`) |
@@ -112,12 +112,12 @@
 
 Скачайте пакеты со страницы [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.12-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
+1. **`Ambi-1.0.13-win64-setup.exe`** — установщик для Windows (`Program Files\Ambi`):
    - устанавливает службу `AmbiService` (запуск TUN без повторного UAC);
    - хранит данные и подписки в `%LOCALAPPDATA%\Ambi`, регистрирует `incy://` и `ambi://`.
-2. **`Ambi-1.0.12-win64-portable.zip`** — портативная версия для Windows:
+2. **`Ambi-1.0.13-win64-portable.zip`** — портативная версия для Windows:
    - содержит `portable.flag`, хранит `data/`, `rules/` и `runtime/` рядом с `Ambi.exe`.
-3. **`Ambi-1.0.12-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
+3. **`Ambi-1.0.13-android-arm64-v8a.apk`** — клиент для Android 8.0+ (`arm64-v8a`).
 
 > **Предупреждение Windows SmartScreen:** бинарные файлы Windows не подписаны коммерческим сертификатом EV Code Signing. При первом запуске выберите **«Подробнее» → «Выполнить в любом случае»** и при желании сверьте SHA-256 с файлом `SHA256SUMS.txt` из релиза.
 
@@ -211,7 +211,7 @@ When **Auto** is active in Normal mode, the background watchdog monitors both re
 | Default port / interface | Platform | Role |
 | --- | --- | --- |
 | `rfvpn-tun` (`gVisor`/`Mixed`, IPv4+IPv6 on Windows; `gVisor`, IPv4 on Android) | Windows / Android | Virtual TUN interface (prevents IPv6 bypass leaks) |
-| `127.0.0.1:17808` | Windows / Android | Local mixed HTTP + SOCKS5 inbound (blocks loopback/TUN SSRF targets) |
+| `127.0.0.1:17808` | Windows / Android | Local `mixed` HTTP + SOCKS5 inbound (persisted random username/password auth; blocks loopback/TUN SSRF targets) |
 | `127.0.0.1:17899` | Windows / Android | Per-node authenticated SOCKS5 test inbound for scanner |
 | `127.0.0.1:<ephemeral>` (`socks-telemetry`) | Windows / Android | Per-launch authenticated SOCKS5 telemetry inbound |
 | `127.0.0.1:19097` | Windows / Android | Local Clash API endpoint (`clash-secret.txt`) |
@@ -226,9 +226,9 @@ When **Auto** is active in Normal mode, the background watchdog monitors both re
 
 Download packages from [**Releases**](https://github.com/Gomegan/Ambi-VPN-Client/releases):
 
-1. **`Ambi-1.0.12-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
-2. **`Ambi-1.0.12-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
-3. **`Ambi-1.0.12-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
+1. **`Ambi-1.0.13-win64-setup.exe`** — Windows installer (`Program Files\Ambi`, `AmbiService` for UAC-free TUN, state in `%LOCALAPPDATA%\Ambi`).
+2. **`Ambi-1.0.13-win64-portable.zip`** — Windows portable archive (`portable.flag`, state in local `data/`, `rules/`, `runtime/`).
+3. **`Ambi-1.0.13-android-arm64-v8a.apk`** — Android 8.0+ APK (`arm64-v8a`).
 
 > **Windows SmartScreen notice:** Windows binaries are not signed with a commercial EV Code Signing certificate. Click **More info → Run anyway** and verify checksums against `SHA256SUMS.txt`.
 

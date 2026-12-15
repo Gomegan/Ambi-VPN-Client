@@ -794,7 +794,7 @@ pub fn detect_tun_conflicts(paths: &Paths) -> ConflictReport {
     let (system_proxy_enabled, system_proxy_server) = get_system_proxy_status();
     let ambi_own_proxy_server = read_active_vpn_control(paths)
         .filter(|c| c.system_proxy_applied)
-        .map(|c| format!("127.0.0.1:{}", c.mixed_port));
+        .map(|c| format!("127.0.0.1:{}", c.sysproxy_port.unwrap_or(c.mixed_port)));
 
     let snapshot = SystemConflictSnapshot {
         adapters,

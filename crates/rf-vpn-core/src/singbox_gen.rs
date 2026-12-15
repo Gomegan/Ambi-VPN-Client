@@ -75,6 +75,8 @@ const RU_DIRECT_DOMAIN_SUFFIXES: &[&str] = &[
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct RuntimePorts {
     pub mixed_port: u16,
+    #[serde(default)]
+    pub sysproxy_port: Option<u16>,
     pub test_socks_port: u16,
     #[serde(default)]
     pub telemetry_socks_port: u16,
@@ -97,10 +99,17 @@ fn pick_free_port(preferred: u16, held: &mut Vec<TcpListener>) -> Result<u16, St
     Ok(port)
 }
 
-/// Allocates five non-overlapping loopback TCP ports for sing-box and Xray bridge.
-pub fn allocate_runtime_ports() -> Result<RuntimePorts, String> {
-    let mut held = Vec::with_capacity(5);
+/// Allocates non-overlapping loopback TCP ports for sing-box and Xray bridge.
+/// When `need_sysproxy` is `true` (Desktop Windows System Proxy mode), allocates a separate
+/// unauthenticated loopback port for WinINET while keeping `mixed-in` authenticated.
+pub fn allocate_runtime_ports_with_sysproxy(need_sysproxy: bool) -> Result<RuntimePorts, String> {
+    let mut held = Vec::with_capacity(6);
     let mixed_port = pick_free_port(DEFAULT_MIXED_INBOUND_PORT, &mut held)?;
+    let sysproxy_port = if need_sysproxy {
+        Some(pick_free_port(0, &mut held)?)
+    } else {
+        None
+    };
     let test_socks_port = pick_free_port(DEFAULT_TEST_SOCKS_PORT, &mut held)?;
     let telemetry_socks_port = pick_free_port(0, &mut held)?;
     let clash_port = pick_free_port(DEFAULT_CLASH_API_PORT, &mut held)?;
@@ -108,11 +117,17 @@ pub fn allocate_runtime_ports() -> Result<RuntimePorts, String> {
     drop(held);
     Ok(RuntimePorts {
         mixed_port,
+        sysproxy_port,
         test_socks_port,
         telemetry_socks_port,
         clash_port,
         xray_bridge_port,
     })
+}
+
+/// Allocates five non-overlapping loopback TCP ports for sing-box and Xray bridge.
+pub fn allocate_runtime_ports() -> Result<RuntimePorts, String> {
+    allocate_runtime_ports_with_sysproxy(false)
 }
 
 pub fn random_hex(len_bytes: usize) -> String {
@@ -139,6 +154,8 @@ pub fn load_or_create_clash_secret(runtime_dir: &Path) -> Result<String, String>
 pub struct GeneratedSingBox {
     pub config: Value,
     pub clash_secret: String,
+    pub local_proxy_user: String,
+    pub local_proxy_password: String,
     pub test_socks_password: String,
     pub telemetry_socks_user: String,
     pub telemetry_socks_password: String,
@@ -1076,6 +1093,17 @@ fn generate_singbox_config_inner(
         ConfigTarget::Android => None,
     };
 
+    let (local_proxy_user, local_proxy_password) = if crate::store::is_valid_local_proxy_token(
+        &state.local_proxy_user,
+    ) && crate::store::is_valid_local_proxy_token(&state.local_proxy_password)
+    {
+        (
+            state.local_proxy_user.clone(),
+            state.local_proxy_password.clone(),
+        )
+    } else {
+        crate::store::generate_local_proxy_credentials()
+    };
     let test_socks_password = random_hex(12);
     let telemetry_socks_user = random_hex(6);
     let telemetry_socks_password = random_hex(12);
@@ -1267,7 +1295,11 @@ fn generate_singbox_config_inner(
             "type": "mixed",
             "tag": "mixed-in",
             "listen": "127.0.0.1",
-            "listen_port": ports.mixed_port
+            "listen_port": ports.mixed_port,
+            "users": [{
+                "username": local_proxy_user,
+                "password": local_proxy_password
+            }]
         }),
         json!({
             "type": "socks",
@@ -1287,6 +1319,21 @@ fn generate_singbox_config_inner(
             }]
         }),
     ];
+
+    let active_sysproxy_port =
+        if matches!(target, ConfigTarget::Desktop { .. }) && mode == AppMode::Proxy {
+            ports.sysproxy_port.filter(|&p| p > 0)
+        } else {
+            None
+        };
+    if let Some(sp) = active_sysproxy_port {
+        inbounds.push(json!({
+            "type": "mixed",
+            "tag": "sysproxy-in",
+            "listen": "127.0.0.1",
+            "listen_port": sp
+        }));
+    }
 
     if mode == AppMode::Tun {
         let stack_str = match state.stack {
@@ -1499,9 +1546,13 @@ fn generate_singbox_config_inner(
             "port": [853],
             "action": "reject"
         }),
-        // Prevent SSRF to loopback / local TUN subnets via unauthenticated local `mixed-in`.
+        // Prevent SSRF to loopback / local TUN subnets via local `mixed-in` (and `sysproxy-in`).
         json!({
-            "inbound": ["mixed-in"],
+            "inbound": if active_sysproxy_port.is_some() {
+                json!(["mixed-in", "sysproxy-in"])
+            } else {
+                json!(["mixed-in"])
+            },
             "ip_cidr": ["127.0.0.0/8", "::1/128", "172.19.10.0/30", "fdfe:dcba:9876::/126"],
             "action": "reject"
         }),
@@ -1766,6 +1817,8 @@ fn generate_singbox_config_inner(
     Ok(GeneratedSingBox {
         config,
         clash_secret,
+        local_proxy_user,
+        local_proxy_password,
         test_socks_password,
         telemetry_socks_user,
         telemetry_socks_password,
@@ -1826,6 +1879,7 @@ mod tests {
             telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
+            sysproxy_port: None,
         };
         let gen = generate_singbox_config(
             Path::new("."),
@@ -1941,6 +1995,7 @@ mod tests {
             telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
+            sysproxy_port: None,
         };
         let gen = generate_singbox_config(
             Path::new("."),
@@ -2005,6 +2060,7 @@ mod tests {
             telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
+            sysproxy_port: None,
         };
 
         let empty_state = AppState {
@@ -2085,6 +2141,7 @@ mod tests {
             telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
+            sysproxy_port: None,
         };
         let gen = generate_singbox_config_android(
             Path::new("/data/user/0/com.ambi.vpn/files"),
@@ -2132,6 +2189,7 @@ mod tests {
             telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
+            sysproxy_port: None,
         };
         let gen = generate_singbox_config_desktop(
             Path::new(r"C:\Ambi"),
@@ -2196,6 +2254,7 @@ mod tests {
             telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
+            sysproxy_port: None,
         };
         let xray_routes = vec![XrayBridgeRoute {
             node_id: "n3".to_string(),
@@ -2461,6 +2520,7 @@ mod tests {
             telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
+            sysproxy_port: None,
         };
         let has_pkg_rule = |rules: &[Value]| {
             rules.iter().any(|r| {
@@ -2579,6 +2639,7 @@ mod tests {
             telemetry_socks_port: 17901,
             clash_port: 19097,
             xray_bridge_port: 20170,
+            sysproxy_port: None,
         };
         let xray_routes = vec![XrayBridgeRoute {
             node_id: "n3".to_string(),
@@ -2732,6 +2793,7 @@ mod tests {
                 telemetry_socks_port: 17901,
                 clash_port: 19097,
                 xray_bridge_port: 20170,
+                sysproxy_port: None,
             },
             "secret1234567890".into(),
         )
@@ -2898,6 +2960,7 @@ mod tests {
             telemetry_socks_port: 17902,
             clash_port: 19097,
             xray_bridge_port: 20170,
+            sysproxy_port: None,
         };
         let gen_strict = generate_singbox_config(
             &tmp,
@@ -3024,6 +3087,66 @@ mod tests {
             .find(|s| s["tag"] == "dns-direct")
             .unwrap();
         assert_eq!(android_dns_direct["type"], "local");
+
+        // mixed-in must always require configured random credentials on Desktop & Android,
+        // and never expose unauthenticated sysproxy-in in TUN mode or on Android.
+        for gen_cfg in [&gen_strict, &gen_android] {
+            let inbounds = gen_cfg.config["inbounds"].as_array().unwrap();
+            let mixed = inbounds.iter().find(|i| i["tag"] == "mixed-in").unwrap();
+            assert_eq!(
+                mixed["users"],
+                json!([{
+                    "username": state_loop.local_proxy_user,
+                    "password": state_loop.local_proxy_password
+                }])
+            );
+            assert!(inbounds.iter().all(|i| i["tag"] != "sysproxy-in"));
+        }
+
+        // Desktop Proxy mode with sysproxy_port keeps mixed-in authenticated and exposes sysproxy-in with SSRF guard.
+        let proxy_ports = RuntimePorts {
+            sysproxy_port: Some(17812),
+            ..ports
+        };
+        let gen_desktop_proxy = generate_singbox_config(
+            &tmp,
+            &nodes,
+            &[],
+            &state_loop,
+            AppMode::Proxy,
+            proxy_ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+        let dp_inbounds = gen_desktop_proxy.config["inbounds"].as_array().unwrap();
+        let dp_mixed = dp_inbounds.iter().find(|i| i["tag"] == "mixed-in").unwrap();
+        assert_eq!(dp_mixed["users"][0]["username"], state_loop.local_proxy_user);
+        let dp_sys = dp_inbounds.iter().find(|i| i["tag"] == "sysproxy-in").unwrap();
+        assert_eq!(dp_sys["listen_port"], 17812);
+        assert!(dp_sys.get("users").is_none());
+        let dp_rules = gen_desktop_proxy.config["route"]["rules"].as_array().unwrap();
+        assert!(dp_rules.iter().any(|r| {
+            r["inbound"] == json!(["mixed-in", "sysproxy-in"]) && r["action"] == "reject"
+        }));
+        if singbox_exe.is_file() {
+            let dp_path = paths.runtime_dir.join("sing-box-proxy-check.json");
+            std::fs::write(
+                &dp_path,
+                serde_json::to_vec_pretty(&gen_desktop_proxy.config).unwrap(),
+            )
+            .unwrap();
+            let sb_out = std::process::Command::new(&singbox_exe)
+                .args(["check", "-c"])
+                .arg(&dp_path)
+                .output()
+                .expect("run sing-box check on Desktop Proxy config");
+            assert!(
+                sb_out.status.success(),
+                "sing-box check failed on Desktop Proxy config: {}{}",
+                String::from_utf8_lossy(&sb_out.stdout),
+                String::from_utf8_lossy(&sb_out.stderr)
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

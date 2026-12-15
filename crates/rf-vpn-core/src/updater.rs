@@ -1,6 +1,8 @@
 use crate::http_safe::{
-    read_response_text_bounded, safe_redirect_policy, sanitize_reqwest_error,
+    build_local_socks_proxy, read_response_text_bounded, safe_redirect_policy,
+    sanitize_reqwest_error, validate_outbound_http_url,
 };
+use crate::models::LocalProxyAuth;
 #[cfg(windows)]
 use crate::paths::Paths;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -330,7 +332,7 @@ pub fn select_release_asset(
 fn build_http_client(
     current_version: &str,
     timeout: Duration,
-    socks_port: Option<u16>,
+    socks_proxy: Option<&LocalProxyAuth>,
     allowed_hosts: &'static [&'static str],
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
@@ -338,10 +340,8 @@ fn build_http_client(
         .connect_timeout(Duration::from_secs(8))
         .redirect(safe_redirect_policy(8, false, Some(allowed_hosts)))
         .user_agent(format!("Ambi/{current_version}"));
-    if let Some(port) = socks_port {
-        let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))
-            .map_err(|_| "Ошибка настройки локального прокси".to_string())?;
-        builder = builder.proxy(proxy);
+    if let Some(auth) = socks_proxy {
+        builder = builder.proxy(build_local_socks_proxy(auth)?);
     } else {
         builder = builder.no_proxy();
     }
@@ -350,9 +350,9 @@ fn build_http_client(
         .map_err(|_| "Не удалось создать HTTP-клиент".to_string())
 }
 
-fn proxy_attempt_order(active_mixed_port: Option<u16>) -> Vec<Option<u16>> {
-    match active_mixed_port.filter(|&port| port > 0) {
-        Some(port) => vec![Some(port), None],
+fn proxy_attempt_order(active_proxy: Option<&LocalProxyAuth>) -> Vec<Option<&LocalProxyAuth>> {
+    match active_proxy.filter(|p| p.port > 0 && !p.username.is_empty() && !p.password.is_empty()) {
+        Some(auth) => vec![Some(auth), None],
         None => vec![None],
     }
 }
@@ -360,15 +360,15 @@ fn proxy_attempt_order(active_mixed_port: Option<u16>) -> Vec<Option<u16>> {
 async fn get_text_with_fallback(
     url: &str,
     current_version: &str,
-    active_mixed_port: Option<u16>,
+    active_proxy: Option<&LocalProxyAuth>,
     accept_header: Option<&str>,
 ) -> Result<String, String> {
     let mut last_err = String::new();
-    for proxy_port in proxy_attempt_order(active_mixed_port) {
+    for proxy_auth in proxy_attempt_order(active_proxy) {
         let Ok(client) = build_http_client(
             current_version,
             Duration::from_secs(10),
-            proxy_port,
+            proxy_auth,
             ALLOWED_METADATA_HOSTS,
         ) else {
             continue;
@@ -399,14 +399,14 @@ async fn get_text_with_fallback(
 async fn resolve_final_url_with_fallback(
     url: &str,
     current_version: &str,
-    active_mixed_port: Option<u16>,
+    active_proxy: Option<&LocalProxyAuth>,
 ) -> Result<String, String> {
     let mut last_err = String::new();
-    for proxy_port in proxy_attempt_order(active_mixed_port) {
+    for proxy_auth in proxy_attempt_order(active_proxy) {
         let Ok(client) = build_http_client(
             current_version,
             Duration::from_secs(10),
-            proxy_port,
+            proxy_auth,
             &["github.com"],
         ) else {
             continue;
@@ -483,7 +483,7 @@ async fn fetch_verified_sha256_for_asset(
     assets: &[GitHubAssetDto],
     asset_name: &str,
     current_version: &str,
-    active_mixed_port: Option<u16>,
+    active_proxy: Option<&LocalProxyAuth>,
 ) -> Result<String, String> {
     let sums_asset = assets
         .iter()
@@ -498,7 +498,7 @@ async fn fetch_verified_sha256_for_asset(
     let sums_txt = get_text_with_fallback(
         &sums_asset.browser_download_url,
         current_version,
-        active_mixed_port,
+        active_proxy,
         None,
     )
     .await
@@ -518,7 +518,7 @@ async fn fetch_verified_sha256_for_asset(
         let sig_txt = get_text_with_fallback(
             &sig_asset.browser_download_url,
             current_version,
-            active_mixed_port,
+            active_proxy,
             None,
         )
         .await
@@ -534,10 +534,10 @@ async fn fetch_verified_sha256_for_asset(
 async fn check_for_update_via_web(
     current_version: &str,
     kind: ReleaseAssetKind,
-    active_mixed_port: Option<u16>,
+    active_proxy: Option<&LocalProxyAuth>,
 ) -> Result<Option<UpdateInfo>, String> {
     let final_url =
-        resolve_final_url_with_fallback(GITHUB_LATEST_RELEASE_WEB, current_version, active_mixed_port)
+        resolve_final_url_with_fallback(GITHUB_LATEST_RELEASE_WEB, current_version, active_proxy)
             .await?;
 
     let Some(tag) = extract_release_tag_from_web_url(&final_url) else {
@@ -557,7 +557,7 @@ async fn check_for_update_via_web(
     let html = get_text_with_fallback(
         &expanded_url,
         current_version,
-        active_mixed_port,
+        active_proxy,
         Some("text/html"),
     )
     .await?;
@@ -570,7 +570,7 @@ async fn check_for_update_via_web(
     }
 
     let expected_sha256 =
-        fetch_verified_sha256_for_asset(&assets, &asset.name, current_version, active_mixed_port)
+        fetch_verified_sha256_for_asset(&assets, &asset.name, current_version, active_proxy)
             .await?;
 
     Ok(Some(UpdateInfo {
@@ -589,12 +589,12 @@ async fn check_for_update_via_web(
 pub async fn check_for_update(
     current_version: &str,
     kind: ReleaseAssetKind,
-    active_mixed_port: Option<u16>,
+    active_proxy: Option<&LocalProxyAuth>,
 ) -> Result<Option<UpdateInfo>, String> {
     let body = match get_text_with_fallback(
         GITHUB_LATEST_RELEASE_API,
         current_version,
-        active_mixed_port,
+        active_proxy,
         Some("application/vnd.github+json"),
     )
     .await
@@ -602,7 +602,7 @@ pub async fn check_for_update(
         Ok(b) => b,
         Err(api_err) => {
             if let Ok(web_res) =
-                check_for_update_via_web(current_version, kind, active_mixed_port).await
+                check_for_update_via_web(current_version, kind, active_proxy).await
             {
                 return Ok(web_res);
             }
@@ -639,7 +639,7 @@ pub async fn check_for_update(
         &release.assets,
         &asset.name,
         current_version,
-        active_mixed_port,
+        active_proxy,
     )
     .await?;
 
@@ -670,12 +670,12 @@ async fn download_stream_once(
     current_version: &str,
     tmp_path: &Path,
     expected_size: u64,
-    socks_port: Option<u16>,
+    socks_proxy: Option<&LocalProxyAuth>,
 ) -> Result<(String, u64), String> {
     let client = build_http_client(
         current_version,
         Duration::from_secs(180),
-        socks_port,
+        socks_proxy,
         ALLOWED_DOWNLOAD_HOSTS,
     )?;
     let resp = client
@@ -741,10 +741,62 @@ pub fn compute_file_sha256_hex(path: &Path) -> Result<String, String> {
     Ok(hex_encode(&hasher.finalize()))
 }
 
+pub async fn updater_resolve_latest_url(
+    url: &str,
+    current_version: &str,
+    active_proxy: Option<&LocalProxyAuth>,
+) -> Result<String, String> {
+    let parsed = Url::parse(url.trim()).map_err(|_| "Недопустимый URL обновления".to_string())?;
+    validate_outbound_http_url(&parsed, false, Some(&["github.com"]))?;
+    resolve_final_url_with_fallback(parsed.as_str(), current_version, active_proxy).await
+}
+
+pub async fn updater_fetch_text(
+    url: &str,
+    current_version: &str,
+    active_proxy: Option<&LocalProxyAuth>,
+    accept_header: Option<&str>,
+) -> Result<String, String> {
+    let parsed = Url::parse(url.trim()).map_err(|_| "Недопустимый URL обновления".to_string())?;
+    validate_outbound_http_url(&parsed, false, Some(ALLOWED_METADATA_HOSTS))?;
+    get_text_with_fallback(parsed.as_str(), current_version, active_proxy, accept_header).await
+}
+
+pub async fn updater_download_file(
+    url: &str,
+    current_version: &str,
+    dest_path: &Path,
+    active_proxy: Option<&LocalProxyAuth>,
+) -> Result<String, String> {
+    if !is_allowed_download_url(url) {
+        return Err("Недопустимый URL загрузки обновления".to_string());
+    }
+    let mut last_err = None;
+    let tmp_path = dest_path.with_extension("download.tmp");
+    for proxy_auth in proxy_attempt_order(active_proxy) {
+        let _ = fs::remove_file(&tmp_path);
+        match download_stream_once(url, current_version, &tmp_path, 0, proxy_auth).await {
+            Ok((sha, _)) => {
+                let _ = fs::remove_file(dest_path);
+                fs::rename(&tmp_path, dest_path).map_err(|_| {
+                    let _ = fs::remove_file(&tmp_path);
+                    "Не удалось сохранить загруженный файл обновления".to_string()
+                })?;
+                return Ok(sha);
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| "Ошибка загрузки обновления".to_string()))
+}
+
 pub async fn download_update_asset(
     info: &UpdateInfo,
     dest_path: &Path,
-    active_mixed_port: Option<u16>,
+    active_proxy: Option<&LocalProxyAuth>,
 ) -> Result<PathBuf, String> {
     if !is_safe_asset_name(&info.asset_name) {
         return Err("Недопустимое имя файла обновления".to_string());
@@ -768,14 +820,14 @@ pub async fn download_update_asset(
 
     let mut last_err = None;
     let mut actual_sha256_opt = None;
-    for port in proxy_attempt_order(active_mixed_port) {
+    for proxy_auth in proxy_attempt_order(active_proxy) {
         let _ = fs::remove_file(&tmp_path);
         match download_stream_once(
             &info.download_url,
             &info.current_version,
             &tmp_path,
             info.asset_size,
-            port,
+            proxy_auth,
         )
         .await
         {
@@ -1077,8 +1129,19 @@ mod tests {
 
     #[test]
     fn proxy_attempt_order_prefers_active_vpn_before_direct() {
-        assert_eq!(proxy_attempt_order(Some(17808)), vec![Some(17808), None]);
-        assert_eq!(proxy_attempt_order(Some(0)), vec![None]);
+        let valid = LocalProxyAuth {
+            port: 17808,
+            username: "u123456789".into(),
+            password: "SecretPassword12".into(),
+        };
+        assert_eq!(proxy_attempt_order(Some(&valid)), vec![Some(&valid), None]);
+        let invalid_port = LocalProxyAuth { port: 0, ..valid.clone() };
+        assert_eq!(proxy_attempt_order(Some(&invalid_port)), vec![None]);
+        let empty_creds = LocalProxyAuth {
+            password: String::new(),
+            ..valid
+        };
+        assert_eq!(proxy_attempt_order(Some(&empty_creds)), vec![None]);
         assert_eq!(proxy_attempt_order(None), vec![None]);
     }
 }

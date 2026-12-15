@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$Version = "1.0.12",
+    [string]$Version = "1.0.13",
     [switch]$SkipCargoBuild,
     [string]$NsisPath = "",
     [string]$SigningKeyPath = ""

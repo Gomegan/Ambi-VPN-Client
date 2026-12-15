@@ -17,8 +17,9 @@ use controller::{
     export_backup_to_file_impl, list_running_processes_async, load_and_validate_backup_file,
     lock_or_recover, open_data_dir_impl, open_third_party_notices_impl, open_zashboard_impl,
     read_diagnostics_logs, refresh_all_subscriptions_impl, refresh_clash_resolved_routes,
-    refresh_subscription_impl, remove_domain_rule_impl, reset_all_settings_impl,
-    reset_device_hwid_impl, reset_network_impl, resolve_conflicts_and_connect_vpn,
+    refresh_subscription_impl, regenerate_local_proxy_credentials_impl, remove_domain_rule_impl,
+    reset_all_settings_impl, reset_device_hwid_impl, reset_network_impl,
+    resolve_conflicts_and_connect_vpn,
     select_ai_node_impl, select_main_node_impl, set_allow_insecure_tls_impl,
     set_auto_connect_on_launch_impl, set_auto_update_subscriptions_impl, set_autostart_impl,
     set_device_hwid_impl, set_direct_dns_impl, set_minimize_to_tray_impl, set_mode_impl,
@@ -787,6 +788,12 @@ async fn dispatch_ipc(
             let r = reset_device_hwid_impl(&shared);
             push_snapshot_bg(shared, proxy.clone());
             r.map(|norm| json!({ "hwid": norm }))
+        }
+
+        "regen_local_proxy" => {
+            let r = regenerate_local_proxy_credentials_impl(&shared);
+            push_snapshot_bg(shared, proxy.clone());
+            r.map(|(username, password)| json!({ "username": username, "password": password }))
         }
 
         "set_minimize_to_tray" => {

@@ -22,10 +22,12 @@ use rf_vpn_core::singbox_gen::{
     load_or_create_clash_secret, random_hex, SelectorPlan,
 };
 use rf_vpn_core::store::{
-    add_user_rule_domain, build_node_public_views, load_state, read_sanitized_log_tail,
-    read_user_rule_domains, remove_user_rule_domain, reset_user_rule_files_to_defaults,
-    resolve_nodes_and_report_from_state, resolve_nodes_from_state, sanitize_log_line, save_state,
+    add_user_rule_domain, build_node_public_views, generate_local_proxy_credentials, load_state,
+    read_sanitized_log_tail, read_user_rule_domains, remove_user_rule_domain,
+    reset_user_rule_files_to_defaults, resolve_nodes_and_report_from_state,
+    resolve_nodes_from_state, sanitize_log_line, save_state,
 };
+use rf_vpn_core::updater::{updater_download_file, updater_fetch_text, updater_resolve_latest_url};
 use rf_vpn_core::subscriptions::{
     apply_fetched_userinfo, apply_refreshed_userinfo, fetch_subscription_with_fallback,
     normalize_ua_profile, percent_decode_raw, resolve_subscription_input, sanitize_header_str,
@@ -197,6 +199,28 @@ enum ApiCommand {
         sub_update_interval_hours: Option<u32>,
         #[serde(default)]
         allow_insecure_tls: Option<bool>,
+    },
+    RegenLocalProxy,
+    UpdaterResolveLatestUrl {
+        url: String,
+        current_version: String,
+        #[serde(default)]
+        use_active_proxy: bool,
+    },
+    UpdaterFetchText {
+        url: String,
+        current_version: String,
+        #[serde(default)]
+        accept: Option<String>,
+        #[serde(default)]
+        use_active_proxy: bool,
+    },
+    UpdaterDownloadFile {
+        url: String,
+        current_version: String,
+        dest_path: String,
+        #[serde(default)]
+        use_active_proxy: bool,
     },
     UpdateGeoRules,
     StartScan {
@@ -472,6 +496,14 @@ impl AndroidCore {
             block: read_user_rule_domains(&self.paths, "block").unwrap_or_default(),
         };
 
+        let local_proxy_dirty = tunnel_running
+            && ctrl.as_ref().is_some_and(|c| {
+                !c.local_proxy_user.is_empty()
+                    && !c.local_proxy_password.is_empty()
+                    && (c.local_proxy_user != state.local_proxy_user
+                        || c.local_proxy_password != state.local_proxy_password)
+            });
+
         Ok(json!({
             "mode": state.mode,
             "stack": state.stack,
@@ -479,6 +511,9 @@ impl AndroidCore {
             "activeScenario": state.active_scenario,
             "directDns": state.direct_dns,
             "deviceHwid": state.device_hwid,
+            "localProxyUser": state.local_proxy_user,
+            "localProxyPassword": state.local_proxy_password,
+            "localProxyDirty": local_proxy_dirty,
             "autoConnectOnLaunch": state.auto_connect_on_launch,
             "autoUpdateSubscriptions": state.auto_update_subscriptions,
             "subUpdateIntervalHours": state.sub_update_interval_hours,
@@ -610,6 +645,8 @@ impl AndroidCore {
                         format!("Ошибка записи {}: {e}", self.paths.singbox_cfg.display())
                     })?;
 
+                    let local_proxy_user = sb_gen.local_proxy_user.clone();
+                    let local_proxy_password = sb_gen.local_proxy_password.clone();
                     let test_socks_password = sb_gen.test_socks_password.clone();
                     let telemetry_socks_user = sb_gen.telemetry_socks_user.clone();
                     let telemetry_socks_password = sb_gen.telemetry_socks_password.clone();
@@ -618,6 +655,9 @@ impl AndroidCore {
                         port: ports.clash_port,
                         token: clash_secret.clone(),
                         mixed_port: ports.mixed_port,
+                        local_proxy_user,
+                        local_proxy_password,
+                        sysproxy_port: ports.sysproxy_port,
                         test_socks_port: ports.test_socks_port,
                         test_socks_password: test_socks_password.clone(),
                         telemetry_socks_port: ports.telemetry_socks_port,
@@ -1063,11 +1103,82 @@ impl AndroidCore {
                 drop(_g);
                 self.build_snapshot(false)
             }
+            ApiCommand::RegenLocalProxy => {
+                {
+                    let _g = lock_or_recover(&self.state_lock);
+                    let mut s = load_state(&self.paths);
+                    let (user, pass) = generate_local_proxy_credentials();
+                    s.local_proxy_user = user;
+                    s.local_proxy_password = pass;
+                    save_state(&self.paths, &s)?;
+                }
+                self.build_snapshot(false)
+            }
+            ApiCommand::UpdaterResolveLatestUrl {
+                url,
+                current_version,
+                use_active_proxy,
+            } => {
+                let proxy = if use_active_proxy {
+                    read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth())
+                } else {
+                    None
+                };
+                let resolved = self.runtime.block_on(updater_resolve_latest_url(
+                    &url,
+                    &current_version,
+                    proxy.as_ref(),
+                ))?;
+                Ok(json!({ "finalUrl": resolved }))
+            }
+            ApiCommand::UpdaterFetchText {
+                url,
+                current_version,
+                accept,
+                use_active_proxy,
+            } => {
+                let proxy = if use_active_proxy {
+                    read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth())
+                } else {
+                    None
+                };
+                let text = self.runtime.block_on(updater_fetch_text(
+                    &url,
+                    &current_version,
+                    proxy.as_ref(),
+                    accept.as_deref(),
+                ))?;
+                Ok(json!({ "text": text }))
+            }
+            ApiCommand::UpdaterDownloadFile {
+                url,
+                current_version,
+                dest_path,
+                use_active_proxy,
+            } => {
+                let dest = dest_path.trim();
+                if dest.is_empty() {
+                    return Err("Путь назначения для загрузки пуст".to_string());
+                }
+                let proxy = if use_active_proxy {
+                    read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth())
+                } else {
+                    None
+                };
+                let sha256 = self.runtime.block_on(updater_download_file(
+                    &url,
+                    &current_version,
+                    Path::new(dest),
+                    proxy.as_ref(),
+                ))?;
+                Ok(json!({ "sha256": sha256 }))
+            }
             ApiCommand::UpdateGeoRules => {
-                let mixed = read_control_file_checked(&self.paths).map(|c| c.mixed_port);
+                let proxy =
+                    read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth());
                 let summary = self
                     .runtime
-                    .block_on(update_rf_geo_databases(&self.paths, mixed))?;
+                    .block_on(update_rf_geo_databases(&self.paths, proxy.as_ref()))?;
                 Ok(json!({
                     "geoipBytes": summary.geoip_bytes,
                     "geositeBytes": summary.geosite_bytes,
@@ -1418,10 +1529,10 @@ impl AndroidCore {
             return Err("Введите ссылку или список узлов".to_string());
         }
 
-        let (hwid, mixed_port) = {
+        let (hwid, active_proxy) = {
             let _g = lock_or_recover(&self.state_lock);
             let s = load_state(&self.paths);
-            let mp = read_control_file_checked(&self.paths).map(|c| c.mixed_port);
+            let mp = read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth());
             (s.device_hwid, mp)
         };
 
@@ -1448,7 +1559,7 @@ impl AndroidCore {
             };
             let fetched = self.runtime.block_on(fetch_subscription_with_fallback(
                 &resolved.fetch_url,
-                mixed_port,
+                active_proxy.as_ref(),
                 SubscriptionFetchOptions {
                     ua_profile: &fetch_ua,
                     custom_ua: &clean_custom_ua,
@@ -1536,7 +1647,7 @@ impl AndroidCore {
     }
 
     fn refresh_subscription_inner(&self, id: &str) -> Result<(), String> {
-        let (url, ua_profile, custom_ua, hwid, mixed_port) = {
+        let (url, ua_profile, custom_ua, hwid, active_proxy) = {
             let _g = lock_or_recover(&self.state_lock);
             let s = load_state(&self.paths);
             let sub = s
@@ -1550,7 +1661,7 @@ impl AndroidCore {
                 .map(|u| u.trim().to_string())
                 .filter(|u| !u.is_empty())
                 .ok_or_else(|| "У этой подписки нет URL для обновления".to_string())?;
-            let mp = read_control_file_checked(&self.paths).map(|c| c.mixed_port);
+            let mp = read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth());
             (
                 url,
                 sub.ua_profile.clone(),
@@ -1562,7 +1673,7 @@ impl AndroidCore {
 
         let fetch_res = self.runtime.block_on(fetch_subscription_with_fallback(
             &url,
-            mixed_port,
+            active_proxy.as_ref(),
             SubscriptionFetchOptions {
                 ua_profile: &ua_profile,
                 custom_ua: &custom_ua,
@@ -1723,6 +1834,18 @@ mod tests {
         let snap = unwrap_ok(&core.handle_command_json(r#"{"cmd":"get_snapshot"}"#));
         assert_eq!(snap["directDns"], "77.88.8.8");
         assert_eq!(snap["activeScenario"], "normal");
+        let init_lp_user = snap["localProxyUser"].as_str().unwrap().to_string();
+        let init_lp_pass = snap["localProxyPassword"].as_str().unwrap().to_string();
+        assert!(init_lp_user.len() >= 8);
+        assert!(init_lp_pass.len() >= 12);
+        assert_eq!(snap["localProxyDirty"], false);
+
+        // Regenerating local proxy credentials updates state cleanly
+        let regen = unwrap_ok(&core.handle_command_json(r#"{"cmd":"regen_local_proxy"}"#));
+        let lp_user = regen["localProxyUser"].as_str().unwrap().to_string();
+        let lp_pass = regen["localProxyPassword"].as_str().unwrap().to_string();
+        assert_ne!((&lp_user, &lp_pass), (&init_lp_user, &init_lp_pass));
+        assert_eq!(regen["localProxyDirty"], false);
 
         // 2. Add raw subscription containing EU, Bypass, and an xhttp node (requires Xray bridge)
         let raw_nodes = concat!(

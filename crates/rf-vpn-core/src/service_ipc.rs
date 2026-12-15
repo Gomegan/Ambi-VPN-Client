@@ -163,7 +163,7 @@ pub enum PipeCallError {
 }
 
 pub enum ServiceStartOutcome {
-    Started(ControlInfo),
+    Started(Box<ControlInfo>),
     Unavailable,
     Failed(String),
 }
@@ -304,7 +304,7 @@ pub fn try_service_start_tun_with_owner(
                 );
             }
             match resp.control {
-                Some(ctrl) => ServiceStartOutcome::Started(ctrl),
+                Some(ctrl) => ServiceStartOutcome::Started(Box::new(ctrl)),
                 None => ServiceStartOutcome::Failed(
                     "AmbiService не вернул ControlInfo после запуска TUN".to_string(),
                 ),
@@ -317,7 +317,7 @@ pub fn try_service_start_tun_with_owner(
 
 pub fn service_start_tun(paths: &Paths, state: &AppState) -> Result<ControlInfo, String> {
     match try_service_start_tun(paths, state) {
-        ServiceStartOutcome::Started(ctrl) => Ok(ctrl),
+        ServiceStartOutcome::Started(ctrl) => Ok(*ctrl),
         ServiceStartOutcome::Unavailable => Err("Служба AmbiService не запущена".to_string()),
         ServiceStartOutcome::Failed(err) => Err(err),
     }

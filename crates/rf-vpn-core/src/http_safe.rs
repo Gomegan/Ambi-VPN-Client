@@ -1,6 +1,19 @@
+use crate::models::LocalProxyAuth;
 use futures_util::StreamExt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use url::Url;
+
+/// Builds a `reqwest::Proxy` targeting Ambi's authenticated loopback `mixed-in` SOCKS5h endpoint.
+pub fn build_local_socks_proxy(auth: &LocalProxyAuth) -> Result<reqwest::Proxy, String> {
+    if auth.port == 0 || auth.username.is_empty() || auth.password.is_empty() {
+        return Err("Локальный прокси не настроен".to_string());
+    }
+    let url = format!(
+        "socks5h://{}:{}@127.0.0.1:{}",
+        auth.username, auth.password, auth.port
+    );
+    reqwest::Proxy::all(url).map_err(|_| "Ошибка настройки локального прокси".to_string())
+}
 
 /// Returns `true` only if `ip` is a globally routable public IP address
 /// (rejecting loopback, RFC1918 private, CGNAT `100.64/10`, link-local, ULA, multicast, broadcast).
@@ -230,5 +243,24 @@ mod tests {
 
         let userinfo = Url::parse("https://user:pass@github.com/x").unwrap();
         assert!(validate_outbound_http_url(&userinfo, false, Some(&["github.com"])).is_err());
+    }
+
+    #[test]
+    fn builds_authenticated_local_socks_proxy_and_rejects_incomplete() {
+        let valid = LocalProxyAuth {
+            port: 17808,
+            username: "u123456789".into(),
+            password: "AbCdEf1234567890".into(),
+        };
+        assert!(build_local_socks_proxy(&valid).is_ok());
+
+        let zero_port = LocalProxyAuth { port: 0, ..valid.clone() };
+        assert!(build_local_socks_proxy(&zero_port).is_err());
+
+        let empty_pass = LocalProxyAuth {
+            password: String::new(),
+            ..valid
+        };
+        assert!(build_local_socks_proxy(&empty_pass).is_err());
     }
 }
