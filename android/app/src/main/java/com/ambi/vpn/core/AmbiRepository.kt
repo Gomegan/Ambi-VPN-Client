@@ -555,6 +555,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
             autoUpdateSubscriptions = true,
             subUpdateIntervalHours = 24,
             allowInsecureTls = false,
+            forceTlsFragment = false,
         )
         prefs.edit().putBoolean(PREF_AUTO_CONNECT, false).apply()
         _autoConnectOnLaunch.value = false
@@ -588,6 +589,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
         autoUpdateSubscriptions: Boolean? = null,
         subUpdateIntervalHours: Int? = null,
         allowInsecureTls: Boolean? = null,
+        forceTlsFragment: Boolean? = null,
     ): AppSnapshot {
         val snap = AmbiCoreBridge.updateSettings(
             directDns = directDns,
@@ -596,6 +598,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
             autoUpdateSubscriptions = autoUpdateSubscriptions,
             subUpdateIntervalHours = subUpdateIntervalHours,
             allowInsecureTls = allowInsecureTls,
+            forceTlsFragment = forceTlsFragment,
         )
         _snapshot.value = snap
         return snap

@@ -82,21 +82,94 @@ fn sanitize_outbound_stream_settings(
             strip_insecure_tls_from_stream(stream_map);
         }
 
-        // Also sanitize nested `downloadSettings.sockopt` and TLS for XHTTP / SplitHTTP XMUX profiles.
+        // Also sanitize nested `downloadSettings.sockopt` and TLS for XHTTP / SplitHTTP XMUX profiles
+        // (both top-level `downloadSettings` and inside `extra.downloadSettings`).
         for key in ["xhttpSettings", "splithttpSettings"] {
-            if let Some(dl_map) = stream_map
-                .get_mut(key)
-                .and_then(|v| v.get_mut("downloadSettings"))
-                .and_then(|v| v.as_object_mut())
-            {
-                let dl_sockopt = dl_map
-                    .entry("sockopt".to_string())
-                    .or_insert_with(|| json!({}));
-                sanitize_xray_sockopt(dl_sockopt, keep_dialer_proxy, is_ipv6_host);
-                if !allow_insecure_tls {
-                    strip_insecure_tls_from_stream(dl_map);
+            if let Some(xhttp_map) = stream_map.get_mut(key).and_then(|v| v.as_object_mut()) {
+                if let Some(dl_map) = xhttp_map
+                    .get_mut("downloadSettings")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    let dl_sockopt = dl_map
+                        .entry("sockopt".to_string())
+                        .or_insert_with(|| json!({}));
+                    sanitize_xray_sockopt(dl_sockopt, keep_dialer_proxy, is_ipv6_host);
+                    if !allow_insecure_tls {
+                        strip_insecure_tls_from_stream(dl_map);
+                    }
+                }
+                if let Some(dl_map) = xhttp_map
+                    .get_mut("extra")
+                    .and_then(|v| v.get_mut("downloadSettings"))
+                    .and_then(|v| v.as_object_mut())
+                {
+                    let dl_sockopt = dl_map
+                        .entry("sockopt".to_string())
+                        .or_insert_with(|| json!({}));
+                    sanitize_xray_sockopt(dl_sockopt, keep_dialer_proxy, is_ipv6_host);
+                    if !allow_insecure_tls {
+                        strip_insecure_tls_from_stream(dl_map);
+                    }
                 }
             }
+        }
+    }
+}
+
+fn maybe_inject_tls_fragment_finalmask(ob: &mut Value, has_dialer_proxy: bool) {
+    if has_dialer_proxy {
+        return;
+    }
+    let proto = ob
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(proto.as_str(), "vless" | "trojan" | "vmess") {
+        return;
+    }
+    let Some(stream_map) = ob.get_mut("streamSettings").and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    let security = stream_map
+        .get("security")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(security.as_str(), "tls" | "reality") {
+        return;
+    }
+    let net = stream_map
+        .get("network")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "tcp".to_string());
+    if !matches!(
+        net.as_str(),
+        "" | "tcp" | "raw" | "ws" | "websocket" | "httpupgrade" | "grpc" | "xhttp" | "splithttp"
+    ) {
+        return;
+    }
+    let fm_val = stream_map
+        .entry("finalmask".to_string())
+        .or_insert_with(|| json!({}));
+    if let Some(fm_map) = fm_val.as_object_mut() {
+        let already_has_tcp = fm_map
+            .get("tcp")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty());
+        if !already_has_tcp {
+            fm_map.insert(
+                "tcp".to_string(),
+                json!([{
+                    "type": "fragment",
+                    "settings": {
+                        "packets": "tlshello",
+                        "length": "10-30",
+                        "interval": "5-15"
+                    }
+                }]),
+            );
         }
     }
 }
@@ -123,6 +196,16 @@ fn is_safe_freedom_dialer_helper(helper: &Value) -> bool {
     !has_redirect
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct XrayGenOptions<'a> {
+    pub allow_insecure_tls: bool,
+    pub force_tls_fragment: bool,
+    /// Optional ordered list of working `https+local://.../dns-query` URLs discovered by startup DoH probe.
+    pub probed_doh_urls: Option<&'a [String]>,
+    /// Optional ordered list of failed `https+local://.../dns-query` URLs placed after UDP fallbacks.
+    pub failed_doh_urls: Option<&'a [String]>,
+}
+
 /// Builds ONE unified xray-core JSON configuration serving all Xray-bridge nodes
 /// simultaneously over a single local 127.0.0.1 SOCKS5 inbound (`udp: true`) using
 /// password authentication + `routing.rules[].user`.
@@ -132,7 +215,7 @@ pub fn generate_xray_config(
     bridge_port: u16,
     direct_dns_ip: &str,
 ) -> Option<(Value, Vec<XrayBridgeRoute>)> {
-    generate_xray_config_with_options(nodes, bridge_port, direct_dns_ip, false)
+    generate_xray_config_ex(nodes, bridge_port, direct_dns_ip, &XrayGenOptions::default())
 }
 
 /// Same as `generate_xray_config`, with explicit opt-in for `tlsSettings.allowInsecure`.
@@ -142,6 +225,26 @@ pub fn generate_xray_config_with_options(
     direct_dns_ip: &str,
     allow_insecure_tls: bool,
 ) -> Option<(Value, Vec<XrayBridgeRoute>)> {
+    generate_xray_config_ex(
+        nodes,
+        bridge_port,
+        direct_dns_ip,
+        &XrayGenOptions {
+            allow_insecure_tls,
+            ..Default::default()
+        },
+    )
+}
+
+/// Full Xray config generator with TLS verification, client-side anti-TSPU TLS fragmentation,
+/// and startup-probed DoH ordering.
+pub fn generate_xray_config_ex(
+    nodes: &[Node],
+    bridge_port: u16,
+    direct_dns_ip: &str,
+    opts: &XrayGenOptions<'_>,
+) -> Option<(Value, Vec<XrayBridgeRoute>)> {
+    let allow_insecure_tls = opts.allow_insecure_tls;
     let xray_nodes: Vec<&Node> = nodes
         .iter()
         .filter(|n| n.needs_xray_bridge && n.role != NodeRole::Direct)
@@ -212,6 +315,9 @@ pub fn generate_xray_config_with_options(
                 is_ipv6_host,
                 allow_insecure_tls,
             );
+            if opts.force_tls_fragment {
+                maybe_inject_tls_fragment_finalmask(&mut ob, resolved_dialer_tag.is_some());
+            }
             outbounds.push(ob);
 
             accounts.push(json!({
@@ -277,36 +383,52 @@ pub fn generate_xray_config_with_options(
         .filter(|ip| crate::http_safe::is_public_routable_ip(*ip))
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "77.88.8.8".to_string());
-    let mut dns_servers = vec![
-        json!({
-            "address": "https+local://1.1.1.1/dns-query",
-            "timeoutMs": 1500,
-            "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
-        }),
-        json!({
-            "address": "https+local://8.8.8.8/dns-query",
-            "timeoutMs": 1500,
-            "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
-        }),
-        json!({
-            "address": "https+local://77.88.8.8/dns-query",
-            "timeoutMs": 1500,
-            "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
-        }),
-        json!({
-            "address": fallback_ip,
-            "port": 53,
-            "timeoutMs": 1500,
-            "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
-        }),
-    ];
+    let mut dns_servers: Vec<Value> = Vec::new();
+    let mut seen_dns: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let push_doh = |servers: &mut Vec<Value>, seen: &mut std::collections::HashSet<String>, url: &str| {
+        if seen.insert(url.to_string()) {
+            servers.push(json!({
+                "address": url,
+                "timeoutMs": 1500,
+                "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
+            }));
+        }
+    };
+
+    if let Some(working) = opts.probed_doh_urls {
+        for url in working {
+            push_doh(&mut dns_servers, &mut seen_dns, url);
+        }
+    } else {
+        for url in [
+            "https+local://1.1.1.1/dns-query",
+            "https+local://8.8.8.8/dns-query",
+            "https+local://77.88.8.8/dns-query",
+        ] {
+            push_doh(&mut dns_servers, &mut seen_dns, url);
+        }
+    }
+
+    let push_udp = |servers: &mut Vec<Value>, seen: &mut std::collections::HashSet<String>, ip: &str| {
+        let key = format!("udp:{ip}:53");
+        if seen.insert(key) {
+            servers.push(json!({
+                "address": ip,
+                "port": 53,
+                "timeoutMs": 1500,
+                "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
+            }));
+        }
+    };
+    push_udp(&mut dns_servers, &mut seen_dns, &fallback_ip);
     if fallback_ip != "77.88.8.8" {
-        dns_servers.push(json!({
-            "address": "77.88.8.8",
-            "port": 53,
-            "timeoutMs": 1500,
-            "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
-        }));
+        push_udp(&mut dns_servers, &mut seen_dns, "77.88.8.8");
+    }
+
+    if let Some(failed) = opts.failed_doh_urls {
+        for url in failed {
+            push_doh(&mut dns_servers, &mut seen_dns, url);
+        }
     }
 
     let config = json!({
@@ -542,5 +664,128 @@ mod tests {
         let rules = cfg["routing"]["rules"].as_array().expect("rules array");
         assert_eq!(rules[0]["outboundTag"], "direct");
         assert_eq!(rules[0]["inboundTag"], json!(["dns-internal"]));
+    }
+
+    #[test]
+    fn injects_force_tls_fragment_sanitizes_extra_download_and_orders_probed_doh() {
+        let profile = json!({
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "xh.example.invalid",
+                    "port": 443,
+                    "users": [{ "id": "11111111-1111-4111-8111-111111111111", "encryption": "none" }]
+                }]
+            },
+            "streamSettings": {
+                "network": "xhttp",
+                "security": "reality",
+                "realitySettings": {
+                    "serverName": "google.com",
+                    "fingerprint": "chrome",
+                    "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    "shortId": "abcd1234"
+                },
+                "xhttpSettings": {
+                    "path": "/xh",
+                    "extra": {
+                        "xPaddingBytes": "100-500",
+                        "xmux": { "maxConcurrency": "16-32" },
+                        "downloadSettings": {
+                            "address": "dl.example.invalid",
+                            "port": 443,
+                            "network": "xhttp",
+                            "security": "tls",
+                            "tlsSettings": { "serverName": "dl.example.invalid", "allowInsecure": true },
+                            "sockopt": { "mark": 255, "interface": "eth0" }
+                        }
+                    }
+                }
+            }
+        });
+        let nodes = vec![Node {
+            id: "x4".into(),
+            key: "DE-xh".into(),
+            tag: "DE-xh".into(),
+            name: "DE-xh".into(),
+            display_name: "Германия".into(),
+            country_code: "DE".into(),
+            country_name_ru: "Германия".into(),
+            subscription_id: "sub1".into(),
+            subscription_name: "sub1".into(),
+            is_reserve: false,
+            server: "xh.example.invalid".into(),
+            port: 443,
+            auto_role: NodeRole::Eu,
+            role: NodeRole::Eu,
+            protocol: "vless".into(),
+            needs_xray_bridge: true,
+            bridge_reason: Some("xhttp_transport".into()),
+            insecure_tls: true,
+            backend: NodeBackend::XrayJson { outbound: profile },
+        }];
+
+        let working = vec![
+            "https+local://8.8.8.8/dns-query".to_string(),
+            "https+local://77.88.8.8/dns-query".to_string(),
+        ];
+        let failed = vec!["https+local://1.1.1.1/dns-query".to_string()];
+        let opts = XrayGenOptions {
+            allow_insecure_tls: false,
+            force_tls_fragment: true,
+            probed_doh_urls: Some(&working),
+            failed_doh_urls: Some(&failed),
+        };
+        let (cfg, _) = generate_xray_config_ex(&nodes, DEFAULT_XRAY_BRIDGE_PORT, "77.88.8.8", &opts)
+            .expect("xray config must generate");
+
+        let primary = cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "xray-DE-xh")
+            .unwrap();
+        assert_eq!(
+            primary["streamSettings"]["finalmask"]["tcp"][0]["type"],
+            "fragment"
+        );
+        let extra_dl = &primary["streamSettings"]["xhttpSettings"]["extra"]["downloadSettings"];
+        assert!(extra_dl["tlsSettings"].get("allowInsecure").is_none());
+        assert!(extra_dl["sockopt"].get("mark").is_none());
+        assert!(extra_dl["sockopt"].get("interface").is_none());
+        assert_eq!(extra_dl["sockopt"]["domainStrategy"], "UseIPv4");
+
+        let dns_servers = cfg["dns"]["servers"].as_array().unwrap();
+        assert_eq!(dns_servers[0]["address"], "https+local://8.8.8.8/dns-query");
+        assert_eq!(dns_servers[1]["address"], "https+local://77.88.8.8/dns-query");
+        assert_eq!(dns_servers[2]["address"], "77.88.8.8");
+        assert_eq!(dns_servers[2]["port"], 53);
+        assert_eq!(
+            dns_servers.last().unwrap()["address"],
+            "https+local://1.1.1.1/dns-query"
+        );
+
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let xray_exe = repo_root.join("bin").join("xray.exe");
+        if xray_exe.is_file() {
+            let tmp = std::env::temp_dir().join(format!("ambi-xray-v2-{}.json", std::process::id()));
+            std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+            let out = std::process::Command::new(&xray_exe)
+                .args(["run", "-test", "-c"])
+                .arg(&tmp)
+                .output()
+                .expect("run xray -test");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "xray run -test failed: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

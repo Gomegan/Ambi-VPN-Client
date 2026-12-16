@@ -91,6 +91,9 @@ var (
 	activeDnsList   = []string{"77.88.8.8", "8.8.8.8", "1.1.1.1"}
 	activeNetHandle uint64
 	lastDohSummary  = "не проверялся"
+	lastRawCfgJson  = ""
+	lastLogPath     = ""
+	handoffGen      uint64
 )
 
 var unexpectedSinkholeCidrs = []string{
@@ -540,9 +543,9 @@ func buildXrayDnsServers(dnsList []string, orderedDoh []dohProbeItem) []map[stri
 	return servers
 }
 
-func injectRuntimeOverrides(cfgJson string, logPath string, dnsList []string, orderedDoh []dohProbeItem) string {
+func injectRuntimeOverrides(cfgJson string, logPath string, dnsList []string, orderedDoh []dohProbeItem, truncateLog bool) string {
 	cleanPath := strings.TrimSpace(logPath)
-	if cleanPath != "" {
+	if cleanPath != "" && truncateLog {
 		if f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
 			_ = f.Close()
 		}
@@ -666,7 +669,7 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeStartBytes(
 	stopActiveXrayLocked()
 	dnsList := applyAndroidResolver(fallbackDns, netHandle)
 	orderedDoh, _ := probeDoH(netHandle)
-	patchedCfg := injectRuntimeOverrides(cfgJson, logPath, dnsList, orderedDoh)
+	patchedCfg := injectRuntimeOverrides(cfgJson, logPath, dnsList, orderedDoh, true)
 
 	cfg, err := coreserial.LoadJSONConfig(strings.NewReader(patchedCfg))
 	if err != nil {
@@ -696,7 +699,83 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeStartBytes(
 	xrayInstance = inst
 	xrayMu.Unlock()
 
+	dnsMu.Lock()
+	lastRawCfgJson = cfgJson
+	lastLogPath = logPath
+	handoffGen++
+	dnsMu.Unlock()
+
 	return jBytesString(env, "")
+}
+
+func reloadXrayForNetworkHandoff(gen uint64, netHandle uint64) {
+	// Debounce rapid Wi-Fi <-> LTE transitions before probing and hot-reloading Xray.
+	time.Sleep(500 * time.Millisecond)
+
+	dnsMu.RLock()
+	if handoffGen != gen || lastRawCfgJson == "" {
+		dnsMu.RUnlock()
+		return
+	}
+	dnsMu.RUnlock()
+
+	orderedDoh, summary := probeDoH(netHandle)
+
+	opMu.Lock()
+	defer opMu.Unlock()
+
+	dnsMu.RLock()
+	if handoffGen != gen || lastRawCfgJson == "" {
+		dnsMu.RUnlock()
+		return
+	}
+	rawCfg := lastRawCfgJson
+	logPath := lastLogPath
+	dnsList := make([]string, len(activeDnsList))
+	copy(dnsList, activeDnsList)
+	dnsMu.RUnlock()
+
+	xrayMu.Lock()
+	running := xrayInstance != nil
+	xrayMu.Unlock()
+	if !running {
+		return
+	}
+
+	patchedCfg := injectRuntimeOverrides(rawCfg, logPath, dnsList, orderedDoh, false)
+	cfg, err := coreserial.LoadJSONConfig(strings.NewReader(patchedCfg))
+	if err != nil {
+		c := C.CString("[Network handoff] LoadJSONConfig failed: " + err.Error())
+		C.log_android(5, c)
+		C.free(unsafe.Pointer(c))
+		return
+	}
+	newInst, err := core.New(cfg)
+	if err != nil {
+		c := C.CString("[Network handoff] core.New failed: " + err.Error())
+		C.log_android(5, c)
+		C.free(unsafe.Pointer(c))
+		return
+	}
+
+	// Stop old instance first so the local SOCKS5 bridge port is released cleanly.
+	stopActiveXrayLocked()
+	if err := newInst.Start(); err != nil {
+		_ = newInst.Close()
+		c := C.CString("[Network handoff] newInst.Start failed: " + err.Error())
+		C.log_android(6, c)
+		C.free(unsafe.Pointer(c))
+		return
+	}
+
+	xrayMu.Lock()
+	xrayInstance = newInst
+	xrayMu.Unlock()
+
+	msg := fmt.Sprintf("[Network handoff] Xray reloaded on netHandle=%d (%s)", netHandle, summary)
+	c := C.CString(msg)
+	C.log_android(4, c)
+	C.free(unsafe.Pointer(c))
 }
 
 //export Java_com_ambi_vpn_engine_NativeXray_nativeUpdateNetworkBytes
@@ -713,9 +792,11 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeUpdateNetworkBytes(
 	prevHandle := getActiveNetHandle()
 	applyAndroidResolver(goBytesString(env, jDnsCsv), netHandle)
 	if netHandle != 0 && netHandle != prevHandle {
-		go func(nh uint64) {
-			probeDoH(nh)
-		}(netHandle)
+		dnsMu.Lock()
+		handoffGen++
+		gen := handoffGen
+		dnsMu.Unlock()
+		go reloadXrayForNetworkHandoff(gen, netHandle)
 	}
 }
 
@@ -723,6 +804,10 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeUpdateNetworkBytes(
 func Java_com_ambi_vpn_engine_NativeXray_nativeStopBytes(env *C.JNIEnv, clazz C.jclass) C.jbyteArray {
 	opMu.Lock()
 	defer opMu.Unlock()
+	dnsMu.Lock()
+	handoffGen++
+	lastRawCfgJson = ""
+	dnsMu.Unlock()
 	return jBytesString(env, stopActiveXrayLocked())
 }
 

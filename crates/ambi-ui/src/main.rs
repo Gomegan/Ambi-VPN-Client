@@ -23,7 +23,8 @@ use controller::{
     resolve_conflicts_and_connect_vpn,
     select_ai_node_impl, select_main_node_impl, set_allow_insecure_tls_impl,
     set_auto_connect_on_launch_impl, set_auto_update_subscriptions_impl, set_autostart_impl,
-    set_device_hwid_impl, set_direct_dns_impl, set_minimize_to_tray_impl, set_mode_impl,
+    set_device_hwid_impl, set_direct_dns_impl, set_force_tls_fragment_impl,
+    set_minimize_to_tray_impl, set_mode_impl,
     set_node_role_impl, set_route_policy_impl, set_stack_impl, set_sub_update_interval_hours_impl,
     start_auto_failover_watcher, start_ping_scan_impl, start_primary_scan_impl,
     start_reserve_scan_impl, start_single_speed_test_impl, start_udp_telemetry_watcher,
@@ -850,6 +851,13 @@ async fn dispatch_ipc(
         "set_allow_insecure_tls" => {
             let val = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
             let r = set_allow_insecure_tls_impl(&shared, val);
+            push_snapshot_bg(shared, proxy.clone());
+            r.map(|_| Value::Null)
+        }
+
+        "set_force_tls_fragment" => {
+            let val = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let r = set_force_tls_fragment_impl(&shared, val);
             push_snapshot_bg(shared, proxy.clone());
             r.map(|_| Value::Null)
         }

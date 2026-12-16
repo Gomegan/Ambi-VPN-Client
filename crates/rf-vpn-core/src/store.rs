@@ -340,6 +340,7 @@ impl Default for AppState {
             minimize_to_tray: true,
             auto_connect_on_launch: false,
             allow_insecure_tls: false,
+            force_tls_fragment: false,
             auto_update_subscriptions: true,
             sub_update_interval_hours: 24,
             active_scenario: TrafficScenario::Normal,

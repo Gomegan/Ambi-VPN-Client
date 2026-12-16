@@ -2,8 +2,8 @@ use crate::ipc::{send_control_request, ControlServer};
 use crate::models::{AppMode, AppState, ControlInfo, RoutePolicy, TunStack};
 use crate::parser::parse_subscription_text;
 use crate::singbox_gen::{
-    generate_singbox_config_desktop_with_rules, load_or_create_clash_secret, random_hex,
-    RuntimePorts, DEFAULT_MIXED_INBOUND_PORT,
+    generate_singbox_config_desktop_ex, load_or_create_clash_secret, random_hex, RuntimePorts,
+    DEFAULT_MIXED_INBOUND_PORT,
 };
 use crate::store::{load_state, resolve_nodes_from_state};
 use crate::win_net::{
@@ -11,7 +11,7 @@ use crate::win_net::{
     is_pid_alive, launch_elevated, open_url_unelevated, restore_or_clear_system_proxy,
     set_system_proxy_with_backup, JobGuard, OwnerProcessWatch, WinInetProxyBackup,
 };
-use crate::xray_gen::generate_xray_config_with_options;
+use crate::xray_gen::{generate_xray_config_ex, XrayGenOptions};
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -490,11 +490,33 @@ fn generate_for_nodes_inner(
         state.direct_dns.trim()
     };
 
-    let (xray_routes, has_xray_bridge) = match generate_xray_config_with_options(
+    let doh_report = crate::doh_probe::probe_bootstrap_doh_blocking();
+    if !doh_report.summary.is_empty() {
+        append_runner_log(
+            paths,
+            &format!("[INFO] DoH-зонд (Windows): {}", doh_report.summary),
+        );
+    }
+
+    let xray_opts = XrayGenOptions {
+        allow_insecure_tls: state.allow_insecure_tls,
+        force_tls_fragment: state.force_tls_fragment,
+        probed_doh_urls: if !doh_report.working_xray_urls.is_empty() {
+            Some(doh_report.working_xray_urls.as_slice())
+        } else {
+            None
+        },
+        failed_doh_urls: if !doh_report.failed_xray_urls.is_empty() {
+            Some(doh_report.failed_xray_urls.as_slice())
+        } else {
+            None
+        },
+    };
+    let (xray_routes, has_xray_bridge) = match generate_xray_config_ex(
         nodes,
         ports.xray_bridge_port,
         direct_dns_ip,
-        state.allow_insecure_tls,
+        &xray_opts,
     ) {
             Some((xray_json, routes)) => {
                 let text = serde_json::to_string_pretty(&xray_json)
@@ -524,7 +546,7 @@ fn generate_for_nodes_inner(
         );
     }
 
-    let sb_gen = generate_singbox_config_desktop_with_rules(
+    let sb_gen = generate_singbox_config_desktop_ex(
         &paths.root,
         &paths.ui_dir,
         Some(&paths.rules_dir),
@@ -535,6 +557,7 @@ fn generate_for_nodes_inner(
         ports,
         clash_secret,
         physical_nic.as_ref().map(|n| n.alias.as_str()),
+        doh_report.best_bootstrap_ip.as_deref(),
     )?;
     let sb_text = serde_json::to_string_pretty(&sb_gen.config)
         .map_err(|e| format!("Ошибка сериализации sing-box.json: {e}"))?;

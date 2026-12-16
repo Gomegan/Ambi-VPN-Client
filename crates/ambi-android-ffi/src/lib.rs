@@ -33,7 +33,7 @@ use rf_vpn_core::subscriptions::{
     normalize_ua_profile, percent_decode_raw, resolve_subscription_input, sanitize_header_str,
     SubscriptionFetchOptions,
 };
-use rf_vpn_core::xray_gen::generate_xray_config_with_options;
+use rf_vpn_core::xray_gen::{generate_xray_config_ex, XrayGenOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -199,6 +199,8 @@ enum ApiCommand {
         sub_update_interval_hours: Option<u32>,
         #[serde(default)]
         allow_insecure_tls: Option<bool>,
+        #[serde(default)]
+        force_tls_fragment: Option<bool>,
     },
     RegenLocalProxy,
     UpdaterResolveLatestUrl {
@@ -518,6 +520,7 @@ impl AndroidCore {
             "autoUpdateSubscriptions": state.auto_update_subscriptions,
             "subUpdateIntervalHours": state.sub_update_interval_hours,
             "allowInsecureTls": state.allow_insecure_tls,
+            "forceTlsFragment": state.force_tls_fragment,
             "hasInsecureNodes": has_insecure_nodes,
             "selectedMainTag": state.selected_main_tag,
             "selectedBypassTag": state.selected_bypass_tag,
@@ -610,11 +613,17 @@ impl AndroidCore {
                         state.direct_dns.trim()
                     };
 
-                    let (xray_routes, has_xray_bridge) = match generate_xray_config_with_options(
+                    let xray_opts = XrayGenOptions {
+                        allow_insecure_tls: state.allow_insecure_tls,
+                        force_tls_fragment: state.force_tls_fragment,
+                        probed_doh_urls: None,
+                        failed_doh_urls: None,
+                    };
+                    let (xray_routes, has_xray_bridge) = match generate_xray_config_ex(
                         &nodes,
                         ports.xray_bridge_port,
                         direct_dns,
-                        state.allow_insecure_tls,
+                        &xray_opts,
                     ) {
                             Some((xray_json, routes)) => {
                                 let text = serde_json::to_string_pretty(&xray_json)
@@ -1072,6 +1081,7 @@ impl AndroidCore {
                 auto_update_subscriptions,
                 sub_update_interval_hours,
                 allow_insecure_tls,
+                force_tls_fragment,
             } => {
                 let valid_dns = validate_ipv4_dns(&direct_dns)?;
                 let valid_hwid = match device_hwid {
@@ -1098,6 +1108,9 @@ impl AndroidCore {
                 }
                 if let Some(allow_insecure) = allow_insecure_tls {
                     s.allow_insecure_tls = allow_insecure;
+                }
+                if let Some(force_frag) = force_tls_fragment {
+                    s.force_tls_fragment = force_frag;
                 }
                 save_state(&self.paths, &s)?;
                 drop(_g);

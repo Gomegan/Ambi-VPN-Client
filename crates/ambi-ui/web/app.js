@@ -2,7 +2,7 @@
   "use strict";
 
   let snap = null;
-  let appVersion = "1.0.14";
+  let appVersion = "1.0.15";
   let lastScanRunning = false;
   let lastMascotState = "";
   let activeTab = "connect";
@@ -1512,6 +1512,13 @@
               </div>
               <input id="sw-allow-insecure" type="checkbox" class="switch-input" aria-label="Разрешить небезопасный TLS" ${snap.allow_insecure_tls ? "checked" : ""}>
             </div>
+            <div class="panel-row">
+              <div class="row-meta">
+                <div class="row-title">Усиленный обход ТСПУ (фрагментация ClientHello)</div>
+                <div class="row-sub">Дробит TLS ClientHello на мелкие фрагменты для серверов без встроенного finalmask (после переподключения)</div>
+              </div>
+              <input id="sw-force-tls-frag" type="checkbox" class="switch-input" aria-label="Усиленный обход ТСПУ" ${snap.force_tls_fragment ? "checked" : ""}>
+            </div>
             <div class="panel-row" style="flex-direction:column;align-items:stretch;gap:10px">
               <div class="flex-row" style="justify-content:space-between;align-items:flex-start">
                 <div class="row-meta">
@@ -1685,6 +1692,14 @@
       } else {
         runAction("set_allow_insecure_tls", { enabled: false }, "Проверка TLS-сертификатов включена");
       }
+    });
+    $("sw-force-tls-frag")?.addEventListener("change", (e) => {
+      const on = !!e.target.checked;
+      runAction(
+        "set_force_tls_fragment",
+        { enabled: on },
+        on ? "Фрагментация ClientHello включена (переподключите VPN)" : "Фрагментация ClientHello отключена"
+      );
     });
     el.querySelectorAll("[data-copy]").forEach((b) => {
       b.addEventListener("click", () => runAction("copy_text", { text: b.dataset.copy }, b.dataset.copyLbl));

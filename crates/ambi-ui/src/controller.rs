@@ -148,6 +148,7 @@ pub struct AppSnapshot {
     pub auto_update_subscriptions: bool,
     pub sub_update_interval_hours: u32,
     pub allow_insecure_tls: bool,
+    pub force_tls_fragment: bool,
     pub has_insecure_nodes: bool,
     pub autostart_enabled: bool,
     pub is_portable: bool,
@@ -358,6 +359,7 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
         auto_update_subscriptions: st.auto_update_subscriptions,
         sub_update_interval_hours: st.sub_update_interval_hours.clamp(1, 168),
         allow_insecure_tls: st.allow_insecure_tls,
+        force_tls_fragment: st.force_tls_fragment,
         has_insecure_nodes,
         autostart_enabled,
         is_portable: shared.paths.is_portable(),
@@ -740,12 +742,15 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
     let ctrl_c = ctrl.clone();
     let sh = Arc::clone(shared);
     tokio::spawn(async move {
-        let describe_nic = || {
-            detect_physical_nic()
-                .ok()
-                .map(|n| format!("{} (#{}, {})", n.alias, n.interface_index, n.description))
+        let detect_nic = || {
+            detect_physical_nic().ok().map(|n| {
+                (
+                    n.interface_index,
+                    format!("{} (#{}, {})", n.alias, n.interface_index, n.description),
+                )
+            })
         };
-        let mut last_nic: Option<String> = describe_nic();
+        let mut last_nic: Option<(u32, String)> = detect_nic();
         let mut last_leaf: Option<String> = None;
         let mut last_bytes: Option<(u64, u64)> = None;
         let mut udp_active = false;
@@ -754,10 +759,38 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
 
         tokio::time::sleep(Duration::from_secs(3)).await;
         while !cancel.load(Ordering::Relaxed) && !sh.exit_requested.load(Ordering::Relaxed) {
-            let cur_nic = describe_nic();
-            if let (Some(prev), Some(cur)) = (last_nic.as_deref(), cur_nic.as_deref()) {
-                if prev != cur {
-                    push_udp_timeline(&sh, format!("NET_CHANGE: {prev} -> {cur}"));
+            let cur_nic = detect_nic();
+            if let (Some((prev_idx, prev_desc)), Some((cur_idx, cur_desc))) =
+                (last_nic.as_ref(), cur_nic.as_ref())
+            {
+                if prev_idx != cur_idx {
+                    push_udp_timeline(&sh, format!("NET_CHANGE: {prev_desc} -> {cur_desc}"));
+                    // Windows TUN pins `bind_interface` to the physical NIC detected at startup.
+                    // If the active adapter actually changed (e.g. Ethernet <-> Wi-Fi) and we can
+                    // reconnect silently (AmbiService or already elevated), rebind cleanly after 2s debounce.
+                    if ctrl_c.mode == AppMode::Tun
+                        && (sh.is_service_available_cached() || is_elevated())
+                        && !sh.busy.load(Ordering::Relaxed)
+                    {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        if !cancel.load(Ordering::Relaxed) && !sh.exit_requested.load(Ordering::Relaxed) {
+                            if let Some((confirm_idx, confirm_desc)) = detect_nic() {
+                                if confirm_idx != *prev_idx {
+                                    push_udp_timeline(
+                                        &sh,
+                                        format!("NET_CHANGE_RECONNECT: переподключение на {confirm_desc}"),
+                                    );
+                                    let sh_reconn = Arc::clone(&sh);
+                                    tokio::spawn(async move {
+                                        let _ = connect_vpn(sh_reconn, None).await;
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else if prev_desc != cur_desc {
+                    push_udp_timeline(&sh, format!("NET_CHANGE: {prev_desc} -> {cur_desc}"));
                 }
             }
             if cur_nic.is_some() {
@@ -899,8 +932,12 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
         let mut conn_progress: std::collections::HashMap<String, (u64, Instant)> =
             std::collections::HashMap::new();
         let mut last_128kb_probe: Option<Instant> = None;
+        let mut last_health_check: Option<Instant> = None;
         tokio::time::sleep(Duration::from_millis(2500)).await;
         while !cancel.load(Ordering::Relaxed) && !sh.exit_requested.load(Ordering::Relaxed) {
+            let now_tick = Instant::now();
+            let do_full_health = last_health_check
+                .is_none_or(|t| now_tick.saturating_duration_since(t) >= Duration::from_secs(60));
             let should_check = {
                 let _g = sh.lock_state();
                 let s = load_state(&sh.paths);
@@ -919,7 +956,10 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                     let has_auto_ai = proxies.contains_key("auto-ai");
                     let has_auto_udp = proxies.contains_key("auto-udp");
                     if let Some(plan) = plan_opt {
-                        if plan.auto_mode_active && has_auto_bypass {
+                        if do_full_health {
+                            last_health_check = Some(now_tick);
+                        }
+                        if do_full_health && plan.auto_mode_active && has_auto_bypass {
                             let in_failover = sh.auto_failover_bypass.load(Ordering::Relaxed);
                             let live_eu_now = proxies
                                 .get("proxy-eu")
@@ -959,15 +999,25 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                                 .await;
                                                 refresh_clash_resolved_routes(&sh, &ctrl_c).await;
                                             }
-                                        } else if select_proxy_group(
+                                        } else if probe_proxy_group_delay(
                                             &ctrl_c,
-                                            "proxy-eu",
                                             "auto-bypass",
+                                            4000,
                                         )
                                         .await
-                                        .is_ok()
+                                            && select_proxy_group(
+                                                &ctrl_c,
+                                                "proxy-eu",
+                                                "auto-bypass",
+                                            )
+                                            .await
+                                            .is_ok()
                                         {
-                                            // Tier 2 -> Tier 3: all regular Top-5 EU failed (BS white-lists) -> auto-bypass
+                                            // Tier 2 -> Tier 3: regular Top-5 EU failed while `auto-bypass` is reachable (BS white-lists)
+                                            push_udp_timeline(
+                                                &sh,
+                                                "FAILOVER_BYPASS: обычные узлы недоступны, включён auto-bypass (БС)".to_string(),
+                                            );
                                             if proxies.contains_key("proxy-ai") {
                                                 let _ = select_proxy_group(
                                                     &ctrl_c,
@@ -1086,7 +1136,7 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                 .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(900));
                             if !trigger_128kb
                                 && last_128kb_probe
-                                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(180))
+                                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(120))
                             {
                                 if let Some(ref conns) = conns_opt {
                                     let mut early_stalls = 0usize;
@@ -1100,7 +1150,7 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                                 .or_insert((c.download, now));
                                             if c.download > entry.0 {
                                                 *entry = (c.download, now);
-                                            } else if now.saturating_duration_since(entry.1) >= Duration::from_secs(5) {
+                                            } else if now.saturating_duration_since(entry.1) >= Duration::from_secs(6) {
                                                 early_stalls += 1;
                                             }
                                         }
@@ -1210,7 +1260,8 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                         }
 
                         // Independent health check for Auto AI (`proxy-ai`) when not in BS failover
-                        if plan.ai_auto_mode_active
+                        if do_full_health
+                            && plan.ai_auto_mode_active
                             && !sh.auto_failover_bypass.load(Ordering::Relaxed)
                         {
                             if let Some(proxy_ai) = proxies.get("proxy-ai") {
@@ -1275,7 +1326,9 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                     }
                 }
             }
-            for _ in 0..90 {
+            // Fast 5-second cadence catches real 16-64 KB TSPU stalls before apps time out;
+            // full upstream health probes still run once per 60s.
+            for _ in 0..5 {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1962,6 +2015,13 @@ pub fn set_allow_insecure_tls_impl(shared: &SharedApp, enabled: bool) -> Result<
     let _g = shared.lock_state();
     let mut s = load_state(&shared.paths);
     s.allow_insecure_tls = enabled;
+    save_state(&shared.paths, &s)
+}
+
+pub fn set_force_tls_fragment_impl(shared: &SharedApp, enabled: bool) -> Result<(), String> {
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.force_tls_fragment = enabled;
     save_state(&shared.paths, &s)
 }
 

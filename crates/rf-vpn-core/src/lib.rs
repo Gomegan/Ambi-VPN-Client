@@ -4,6 +4,7 @@ pub mod backup;
 pub mod clash_api;
 #[cfg(windows)]
 pub mod conflicts;
+pub mod doh_probe;
 pub mod geo_update;
 pub mod http_safe;
 #[cfg(windows)]

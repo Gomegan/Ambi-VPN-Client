@@ -137,6 +137,10 @@ data class NodeScanMetrics(
     @SerialName("openai_status") val openaiStatus: String? = null,
     @SerialName("phase2_mbps") val phase2Mbps: Double? = null,
     @SerialName("measured_via_bridge") val measuredViaBridge: Boolean? = null,
+    @SerialName("udp_ok") val udpOk: Boolean? = null,
+    @SerialName("udp_rtt_ms") val udpRttMs: Long? = null,
+    @SerialName("udp_jitter_ms") val udpJitterMs: Long? = null,
+    @SerialName("udp_loss_pct") val udpLossPct: Int? = null,
 )
 
 @Serializable
@@ -164,6 +168,7 @@ data class AppSnapshot(
     val autoUpdateSubscriptions: Boolean = true,
     val subUpdateIntervalHours: Int = 24,
     val allowInsecureTls: Boolean = false,
+    val forceTlsFragment: Boolean = false,
     val hasInsecureNodes: Boolean = false,
     val selectedMainTag: String? = null,
     val selectedBypassTag: String? = null,

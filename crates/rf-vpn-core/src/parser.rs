@@ -91,15 +91,21 @@ fn node_backend_is_insecure_tls(backend: &NodeBackend) -> bool {
                 return true;
             }
             for key in ["xhttpSettings", "splithttpSettings"] {
-                let dl_insecure = outbound
-                    .get("streamSettings")
-                    .and_then(|s| s.get(key))
+                let xhttp = outbound.get("streamSettings").and_then(|s| s.get(key));
+                let dl_insecure = xhttp
                     .and_then(|x| x.get("downloadSettings"))
                     .and_then(|d| d.get("tlsSettings"))
                     .and_then(|t| t.get("allowInsecure"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if dl_insecure {
+                let extra_dl_insecure = xhttp
+                    .and_then(|x| x.get("extra"))
+                    .and_then(|e| e.get("downloadSettings"))
+                    .and_then(|d| d.get("tlsSettings"))
+                    .and_then(|t| t.get("allowInsecure"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if dl_insecure || extra_dl_insecure {
                     return true;
                 }
             }
@@ -1444,7 +1450,7 @@ fn parse_singbox_outbound_obj(
     let proto_low = raw_type.trim().to_ascii_lowercase();
     if !matches!(
         proto_low.as_str(),
-        "vless" | "vmess" | "trojan" | "hysteria2" | "shadowsocks" | "socks"
+        "vless" | "vmess" | "trojan" | "hysteria2" | "shadowsocks" | "socks" | "anytls" | "tuic"
     ) {
         return None;
     }
@@ -1552,6 +1558,30 @@ fn parse_singbox_outbound_obj(
         "hysteria2" => {
             let password = ob_map.get("password").and_then(|v| v.as_str()).unwrap_or("");
             clean.insert("password".to_string(), json!(password));
+            if let Some(sp) = ob_map.get("server_ports") {
+                let mut ranges = Vec::new();
+                match sp {
+                    Value::String(s) => ranges.extend(parse_hy2_mport_ranges(s)),
+                    Value::Array(arr) => {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                ranges.extend(parse_hy2_mport_ranges(s));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                ranges.truncate(32);
+                if !ranges.is_empty() {
+                    clean.insert("server_ports".to_string(), json!(ranges));
+                    let hop = ob_map
+                        .get("hop_interval")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_hop_interval)
+                        .unwrap_or_else(|| "30s".to_string());
+                    clean.insert("hop_interval".to_string(), json!(hop));
+                }
+            }
             if let Some(obfs) = ob_map.get("obfs").and_then(|v| v.as_object()) {
                 let otype = obfs
                     .get("type")
@@ -1569,6 +1599,67 @@ fn parse_singbox_outbound_obj(
                         json!({ "type": "salamander", "password": opass }),
                     );
                 }
+            }
+        }
+        "anytls" => {
+            let password = ob_map.get("password").and_then(|v| v.as_str())?;
+            if password.is_empty() {
+                return None;
+            }
+            clean.insert("password".to_string(), json!(password));
+            for dur_key in ["idle_session_check_interval", "idle_session_timeout"] {
+                if let Some(d) = ob_map
+                    .get(dur_key)
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_hop_interval)
+                {
+                    clean.insert(dur_key.to_string(), json!(d));
+                }
+            }
+            if let Some(min_idle) = ob_map
+                .get("min_idle_session")
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n <= 64)
+            {
+                clean.insert("min_idle_session".to_string(), json!(min_idle));
+            }
+        }
+        "tuic" => {
+            let uuid = ob_map.get("uuid").and_then(|v| v.as_str())?.trim();
+            if uuid.is_empty() {
+                return None;
+            }
+            clean.insert("uuid".to_string(), json!(uuid));
+            if let Some(pw) = ob_map.get("password").and_then(|v| v.as_str()) {
+                if !pw.is_empty() {
+                    clean.insert("password".to_string(), json!(pw));
+                }
+            }
+            if let Some(cc) = ob_map
+                .get("congestion_control")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "bbr" | "cubic" | "new_reno"))
+            {
+                clean.insert("congestion_control".to_string(), json!(cc));
+            }
+            if let Some(mode) = ob_map
+                .get("udp_relay_mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "native" | "quic"))
+            {
+                clean.insert("udp_relay_mode".to_string(), json!(mode));
+            }
+            if ob_map.get("zero_rtt_handshake").and_then(|v| v.as_bool()) == Some(true) {
+                clean.insert("zero_rtt_handshake".to_string(), json!(true));
+            }
+            if let Some(hb) = ob_map
+                .get("heartbeat")
+                .and_then(|v| v.as_str())
+                .and_then(parse_hop_interval)
+            {
+                clean.insert("heartbeat".to_string(), json!(hb));
             }
         }
         "socks" => {
@@ -2067,6 +2158,70 @@ fn extract_uri_auth(url: &Url) -> String {
     }
 }
 
+fn parse_hy2_mport_ranges(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in raw.split(',') {
+        let t = token.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let parsed = if let Some((a, b)) = t.split_once('-').or_else(|| t.split_once(':')) {
+            match (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+                (Ok(start), Ok(end)) if start >= 1 && start <= end => Some(format!("{start}:{end}")),
+                _ => None,
+            }
+        } else if let Ok(single) = t.parse::<u16>() {
+            if single >= 1 {
+                Some(format!("{single}:{single}"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(range_str) = parsed {
+            if !out.contains(&range_str) {
+                out.push(range_str);
+                if out.len() >= 32 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_hop_interval(raw: &str) -> Option<String> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let secs: u64 = if let Some(s) = t.strip_suffix('s') {
+        s.trim().parse().ok()?
+    } else if let Some(m) = t.strip_suffix('m') {
+        m.trim().parse::<u64>().ok()?.checked_mul(60)?
+    } else {
+        t.parse().ok()?
+    };
+    if (5..=3600).contains(&secs) {
+        Some(format!("{secs}s"))
+    } else {
+        None
+    }
+}
+
+fn parse_alpn_query(query: &HashMap<String, String>) -> Vec<String> {
+    query
+        .get("alpn")
+        .map(|raw| {
+            raw.split(',')
+                .map(sanitize_header_str)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_fragment_param(raw: &str) -> Value {
     let parts: Vec<&str> = raw
         .split(',')
@@ -2102,7 +2257,17 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
     let scheme = url.scheme().to_lowercase();
     let is_proxy_scheme = matches!(
         scheme.as_str(),
-        "vless" | "vmess" | "trojan" | "hy2" | "hysteria2" | "ss" | "shadowsocks" | "socks" | "socks5"
+        "vless"
+            | "vmess"
+            | "trojan"
+            | "hy2"
+            | "hysteria2"
+            | "ss"
+            | "shadowsocks"
+            | "socks"
+            | "socks5"
+            | "anytls"
+            | "tuic"
     );
     if !is_proxy_scheme {
         return None;
@@ -2152,43 +2317,123 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                 .unwrap_or_else(|| "chrome".to_string());
             let allow_insecure =
                 query_is_truthy(&query, "allowInsecure") || query_is_truthy(&query, "insecure");
+            let encryption = query
+                .get("encryption")
+                .map(|s| sanitize_header_str(s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "none".to_string());
+            let pqv = query
+                .get("pqv")
+                .or_else(|| query.get("mldsa65Verify"))
+                .map(|s| sanitize_header_str(s))
+                .filter(|s| !s.is_empty());
+            let ech = query
+                .get("ech")
+                .or_else(|| query.get("echConfigList"))
+                .map(|s| sanitize_header_str(s))
+                .filter(|s| !s.is_empty());
+            let alpn_list = parse_alpn_query(&query);
 
-            if net_type == "xhttp" || net_type == "splithttp" || query.contains_key("fragment") {
+            let needs_xray_uri = net_type == "xhttp"
+                || net_type == "splithttp"
+                || query.contains_key("fragment")
+                || !encryption.eq_ignore_ascii_case("none")
+                || pqv.is_some()
+                || ech.is_some();
+
+            if needs_xray_uri {
                 let mut stream = json!({
                     "network": net_type,
                     "security": security,
                 });
                 if security == "reality" {
-                    stream["realitySettings"] = json!({
+                    let mut reality_s = json!({
                         "serverName": sni,
                         "fingerprint": fp,
                         "publicKey": query.get("pbk").map(|s| sanitize_header_str(s)).unwrap_or_default(),
                         "shortId": query.get("sid").map(|s| sanitize_header_str(s)).unwrap_or_default(),
                         "spiderX": query.get("spx").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "/".to_string()),
                     });
+                    if let Some(ref p) = pqv {
+                        reality_s["mldsa65Verify"] = json!(p);
+                    }
+                    stream["realitySettings"] = reality_s;
                 } else if security == "tls" {
                     let mut tls_s = json!({
                         "serverName": sni,
                         "fingerprint": fp,
                     });
+                    if !alpn_list.is_empty() {
+                        tls_s["alpn"] = json!(alpn_list);
+                    }
+                    if let Some(ref e) = ech {
+                        tls_s["echConfigList"] = json!(e);
+                    }
                     if allow_insecure {
                         tls_s["allowInsecure"] = json!(true);
                     }
                     stream["tlsSettings"] = tls_s;
                 }
-                if net_type == "xhttp" || net_type == "splithttp" {
-                    stream["xhttpSettings"] = json!({
-                        "path": query.get("path").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "/".to_string()),
-                        "host": query.get("host").map(|s| sanitize_header_str(s)).unwrap_or_default(),
-                        "mode": query.get("mode").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "auto".to_string()),
-                    });
+                match net_type.as_str() {
+                    "xhttp" | "splithttp" => {
+                        let mut xhttp_s = json!({
+                            "path": query.get("path").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "/".to_string()),
+                            "host": query.get("host").map(|s| sanitize_header_str(s)).unwrap_or_default(),
+                            "mode": query.get("mode").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "auto".to_string()),
+                        });
+                        if let Some(extra_raw) = query.get("extra") {
+                            let decoded_extra = percent_decode(extra_raw);
+                            if decoded_extra.len() <= 32 * 1024 {
+                                if let Ok(extra_val) = serde_json::from_str::<Value>(&decoded_extra)
+                                {
+                                    if extra_val.is_object() {
+                                        xhttp_s["extra"] = extra_val;
+                                    }
+                                }
+                            }
+                        }
+                        stream["xhttpSettings"] = xhttp_s;
+                    }
+                    "ws" => {
+                        let mut headers = serde_json::Map::new();
+                        if let Some(h) = query
+                            .get("host")
+                            .map(|s| sanitize_header_str(s))
+                            .filter(|s| !s.is_empty())
+                        {
+                            headers.insert("Host".to_string(), json!(h));
+                        }
+                        stream["wsSettings"] = json!({
+                            "path": query.get("path").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "/".to_string()),
+                            "headers": headers
+                        });
+                    }
+                    "httpupgrade" => {
+                        let mut hu = json!({
+                            "path": query.get("path").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "/".to_string()),
+                        });
+                        if let Some(h) = query
+                            .get("host")
+                            .map(|s| sanitize_header_str(s))
+                            .filter(|s| !s.is_empty())
+                        {
+                            hu["host"] = json!(h);
+                        }
+                        stream["httpupgradeSettings"] = hu;
+                    }
+                    "grpc" => {
+                        stream["grpcSettings"] = json!({
+                            "serviceName": query.get("serviceName").map(|s| sanitize_header_str(s)).unwrap_or_default()
+                        });
+                    }
+                    _ => {}
                 }
                 if let Some(frag_raw) = query.get("fragment") {
                     stream["finalmask"] = parse_fragment_param(frag_raw);
                 }
                 let mut user_obj = json!({
                     "id": uuid,
-                    "encryption": query.get("encryption").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "none".to_string()),
+                    "encryption": encryption,
                 });
                 if !flow.is_empty() {
                     user_obj["flow"] = json!(flow);
@@ -2206,6 +2451,12 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                 });
                 let bridge_reason = if net_type == "xhttp" || net_type == "splithttp" {
                     "xhttp_transport".to_string()
+                } else if !encryption.eq_ignore_ascii_case("none") {
+                    "vless_encryption".to_string()
+                } else if pqv.is_some() {
+                    "reality_mldsa65".to_string()
+                } else if ech.is_some() {
+                    "tls_ech".to_string()
                 } else {
                     "uri_fragment".to_string()
                 };
@@ -2253,6 +2504,14 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                         "fingerprint": fp
                     }
                 });
+                let effective_alpn = match net_type.as_str() {
+                    "ws" | "httpupgrade" => vec!["http/1.1".to_string()],
+                    "grpc" => vec!["h2".to_string()],
+                    _ => alpn_list.clone(),
+                };
+                if !effective_alpn.is_empty() {
+                    tls["alpn"] = json!(effective_alpn);
+                }
                 if allow_insecure {
                     tls["insecure"] = json!(true);
                 }
@@ -2415,6 +2674,18 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                 "password": pass,
                 "tls": tls
             });
+            if let Some(mport_raw) = query.get("mport").or_else(|| query.get("ports")) {
+                let ranges = parse_hy2_mport_ranges(mport_raw);
+                if !ranges.is_empty() {
+                    sb["server_ports"] = json!(ranges);
+                    let hop = query
+                        .get("hop_interval")
+                        .or_else(|| query.get("hop-interval"))
+                        .and_then(|s| parse_hop_interval(s))
+                        .unwrap_or_else(|| "30s".to_string());
+                    sb["hop_interval"] = json!(hop);
+                }
+            }
             if let Some(obfs) = query.get("obfs") {
                 let obfs_low = obfs.trim().to_ascii_lowercase();
                 let obfs_pwd = query
@@ -2434,6 +2705,135 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                 host,
                 port,
                 "hysteria2".to_string(),
+                None,
+                NodeBackend::SingBox(sb),
+            )))
+        }
+        "anytls" => {
+            let pass = extract_uri_auth(&url);
+            if pass.is_empty() {
+                return None;
+            }
+            let sni = query
+                .get("sni")
+                .map(|s| sanitize_header_str(s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| host.clone());
+            let fp = query
+                .get("fp")
+                .map(|s| normalize_utls_fp(s))
+                .unwrap_or_else(|| "chrome".to_string());
+            let mut tls = json!({
+                "enabled": true,
+                "server_name": sni,
+                "utls": {
+                    "enabled": true,
+                    "fingerprint": fp
+                }
+            });
+            let alpn = parse_alpn_query(&query);
+            if !alpn.is_empty() {
+                tls["alpn"] = json!(alpn);
+            }
+            if query_is_truthy(&query, "insecure") || query_is_truthy(&query, "allowInsecure") {
+                tls["insecure"] = json!(true);
+            }
+            let mut sb = json!({
+                "type": "anytls",
+                "tag": format!("node-{index}"),
+                "server": host,
+                "server_port": port,
+                "password": pass,
+                "tls": tls
+            });
+            if let Some(chk) = query
+                .get("idle_session_check_interval")
+                .and_then(|s| parse_hop_interval(s))
+            {
+                sb["idle_session_check_interval"] = json!(chk);
+            }
+            if let Some(tout) = query
+                .get("idle_session_timeout")
+                .and_then(|s| parse_hop_interval(s))
+            {
+                sb["idle_session_timeout"] = json!(tout);
+            }
+            if let Some(min_idle) = query
+                .get("min_idle_session")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&n| n <= 64)
+            {
+                sb["min_idle_session"] = json!(min_idle);
+            }
+            Some(ParsedItem::Node(make_parsed_node(
+                index,
+                name,
+                host,
+                port,
+                "anytls".to_string(),
+                None,
+                NodeBackend::SingBox(sb),
+            )))
+        }
+        "tuic" => {
+            let uuid = percent_decode(url.username()).trim().to_string();
+            if uuid.is_empty() {
+                return None;
+            }
+            let pass = url.password().map(percent_decode).unwrap_or_default();
+            let sni = query
+                .get("sni")
+                .map(|s| sanitize_header_str(s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| host.clone());
+            let mut tls = json!({
+                "enabled": true,
+                "server_name": sni,
+            });
+            let alpn = parse_alpn_query(&query);
+            if !alpn.is_empty() {
+                tls["alpn"] = json!(alpn);
+            } else {
+                tls["alpn"] = json!(["h3"]);
+            }
+            if query_is_truthy(&query, "insecure")
+                || query_is_truthy(&query, "allowInsecure")
+                || query_is_truthy(&query, "allow_insecure")
+            {
+                tls["insecure"] = json!(true);
+            }
+            let cc = query
+                .get("congestion_control")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "bbr" | "cubic" | "new_reno"))
+                .unwrap_or_else(|| "bbr".to_string());
+            let udp_mode = query
+                .get("udp_relay_mode")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "native" | "quic"))
+                .unwrap_or_else(|| "native".to_string());
+            let mut sb = json!({
+                "type": "tuic",
+                "tag": format!("node-{index}"),
+                "server": host,
+                "server_port": port,
+                "uuid": uuid,
+                "congestion_control": cc,
+                "udp_relay_mode": udp_mode,
+                "tls": tls
+            });
+            if !pass.is_empty() {
+                sb["password"] = json!(pass);
+            }
+            if query_is_truthy(&query, "zero_rtt_handshake") || query_is_truthy(&query, "reduce_rtt") {
+                sb["zero_rtt_handshake"] = json!(true);
+            }
+            Some(ParsedItem::Node(make_parsed_node(
+                index,
+                name,
+                host,
+                port,
+                "tuic".to_string(),
                 None,
                 NodeBackend::SingBox(sb),
             )))
@@ -2848,6 +3248,90 @@ vless://66666666-6666-4666-8666-666666666666@192.168.1.50:443?security=tls#EvilP
             assert!(v.get("inet4_bind_address").is_none());
         } else {
             panic!("expected sing-box backend");
+        }
+    }
+
+    #[test]
+    fn parses_anti_tspu_v2_uris_hy2_mport_xhttp_extra_anytls_tuic_and_vless_adv() {
+        let extra_json = r#"{"xPaddingBytes":"100-500","xmux":{"maxConcurrency":"16-32"},"downloadSettings":{"address":"dl.example.invalid","port":443,"network":"xhttp","security":"tls","tlsSettings":{"serverName":"dl.example.invalid","allowInsecure":true}}}"#;
+        let extra_enc = extra_json
+            .replace('{', "%7B")
+            .replace('}', "%7D")
+            .replace('"', "%22")
+            .replace(':', "%3A")
+            .replace(',', "%2C");
+
+        let sub = format!(
+            "hy2://secret@hy.example.invalid:443?sni=cdn.example.invalid&obfs=salamander&obfs-password=obfspw&mport=20000-30000,8443&hop_interval=25s#DE-HY2-Hop\n\
+             anytls://anypw@any.example.invalid:443?sni=any.example.invalid&fp=firefox&alpn=h2,http/1.1#NL-AnyTLS\n\
+             tuic://11111111-1111-4111-8111-111111111111:tuicpw@tuic.example.invalid:8443?sni=tuic.example.invalid&congestion_control=bbr&udp_relay_mode=native&zero_rtt_handshake=1#FI-TUIC\n\
+             vless://22222222-2222-4222-8222-222222222222@xh.example.invalid:443?type=xhttp&security=reality&pbk=PUBKEY&sid=abcd&sni=google.com&path=%2Fxh&mode=packet-up&extra={extra_enc}#DE-XHTTP-Extra\n\
+             vless://33333333-3333-4333-8333-333333333333@enc.example.invalid:443?type=tcp&security=reality&pbk=PUBKEY&encryption=mlkem768x25519plus.native.0rtt.TEST#US-VLESS-PQ\n"
+        );
+        let nodes = parse_subscription_text(&sub).expect("v2 anti-tspu URIs must parse");
+        assert_eq!(nodes.len(), 5);
+
+        // 1. Hysteria2 port hopping
+        assert_eq!(nodes[0].protocol, "hysteria2");
+        assert!(!nodes[0].needs_xray_bridge);
+        if let NodeBackend::SingBox(v) = &nodes[0].backend {
+            assert_eq!(v["server_ports"], json!(["20000:30000", "8443:8443"]));
+            assert_eq!(v["hop_interval"], "25s");
+            assert_eq!(v["obfs"]["type"], "salamander");
+        } else {
+            panic!("expected native sing-box hy2");
+        }
+
+        // 2. AnyTLS native
+        assert_eq!(nodes[1].protocol, "anytls");
+        assert!(!nodes[1].needs_xray_bridge);
+        if let NodeBackend::SingBox(v) = &nodes[1].backend {
+            assert_eq!(v["type"], "anytls");
+            assert_eq!(v["password"], "anypw");
+            assert_eq!(v["tls"]["utls"]["fingerprint"], "firefox");
+            assert_eq!(v["tls"]["alpn"], json!(["h2", "http/1.1"]));
+        } else {
+            panic!("expected native sing-box anytls");
+        }
+
+        // 3. TUIC native
+        assert_eq!(nodes[2].protocol, "tuic");
+        assert!(!nodes[2].needs_xray_bridge);
+        if let NodeBackend::SingBox(v) = &nodes[2].backend {
+            assert_eq!(v["type"], "tuic");
+            assert_eq!(v["congestion_control"], "bbr");
+            assert_eq!(v["udp_relay_mode"], "native");
+            assert_eq!(v["zero_rtt_handshake"], true);
+        } else {
+            panic!("expected native sing-box tuic");
+        }
+
+        // 4. XHTTP with `extra` + nested allowInsecure flagged
+        assert!(nodes[3].needs_xray_bridge);
+        assert!(nodes[3].insecure_tls, "extra.downloadSettings allowInsecure must be detected");
+        if let NodeBackend::XrayJson { outbound } = &nodes[3].backend {
+            assert_eq!(
+                outbound["streamSettings"]["xhttpSettings"]["extra"]["xPaddingBytes"],
+                "100-500"
+            );
+            assert_eq!(
+                outbound["streamSettings"]["xhttpSettings"]["extra"]["xmux"]["maxConcurrency"],
+                "16-32"
+            );
+        } else {
+            panic!("expected xray xhttp backend");
+        }
+
+        // 5. VLESS with non-"none" encryption routed to Xray bridge (not dropped to broken sing-box)
+        assert!(nodes[4].needs_xray_bridge);
+        assert_eq!(nodes[4].bridge_reason.as_deref(), Some("vless_encryption"));
+        if let NodeBackend::XrayJson { outbound } = &nodes[4].backend {
+            assert_eq!(
+                outbound["settings"]["vnext"][0]["users"][0]["encryption"],
+                "mlkem768x25519plus.native.0rtt.TEST"
+            );
+        } else {
+            panic!("expected xray backend for vless encryption");
         }
     }
 }

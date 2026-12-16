@@ -684,7 +684,7 @@ pub fn build_selector_plan_with_cache(
                 .is_some_and(|m| m.anti_tspu_ok == Some(true))
         })
     });
-    let mut udp_ranked: Vec<(u8, u8, u64, usize, String)> = udp_base_pool
+    let mut udp_ranked: Vec<(bool, u8, u8, u64, usize, String)> = udp_base_pool
         .iter()
         .enumerate()
         .filter_map(|(idx, tag)| {
@@ -708,8 +708,30 @@ pub fn build_selector_plan_with_cache(
                     2u8
                 }
             };
+            let udp_broken = metric.and_then(|m| m.udp_ok) == Some(false);
+            let udp_health_rank = match metric.and_then(|m| m.udp_ok) {
+                Some(true) => 0u8,
+                None => alive_rank + 1,
+                Some(false) => 4u8,
+            };
             let ttfb = metric.and_then(|m| m.ttfb_ms).unwrap_or(u64::MAX);
-            Some((udp_protocol_tier(node), alive_rank, ttfb, idx, tag.clone()))
+            let udp_score_ms = if metric.and_then(|m| m.udp_ok) == Some(true) {
+                let rtt = metric.and_then(|m| m.udp_rtt_ms).unwrap_or(ttfb);
+                let jitter = metric.and_then(|m| m.udp_jitter_ms).unwrap_or(0);
+                let loss = metric.and_then(|m| m.udp_loss_pct).unwrap_or(0) as u64;
+                rtt.saturating_add(jitter.saturating_mul(3))
+                    .saturating_add(loss.saturating_mul(25))
+            } else {
+                ttfb
+            };
+            Some((
+                udp_broken,
+                udp_protocol_tier(node),
+                udp_health_rank,
+                udp_score_ms,
+                idx,
+                tag.clone(),
+            ))
         })
         .collect();
     udp_ranked.sort_by(|a, b| {
@@ -717,11 +739,12 @@ pub fn build_selector_plan_with_cache(
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
     });
     let mut auto_udp_tags: Vec<String> = Vec::new();
     let mut non_tier0_udp = 0usize;
-    for (tier, _, _, _, tag) in udp_ranked {
-        if tier == 0 {
+    for (udp_broken, tier, _, _, _, tag) in udp_ranked {
+        if tier == 0 && !udp_broken {
             auto_udp_tags.push(tag);
         } else if non_tier0_udp < TOP5_SPEED_POOL_SIZE {
             auto_udp_tags.push(tag);
@@ -919,6 +942,7 @@ pub fn build_selector_plan_with_cache(
         }
     };
 
+    let sorted_bypass_tags = sort_tags_by_latency(nodes, &bypass_urltest_tags, scan_cache);
     Ok(SelectorPlan {
         auto_mode_active,
         ai_auto_mode_active,
@@ -931,7 +955,7 @@ pub fn build_selector_plan_with_cache(
         auto_eu_tags: effective_auto_eu_tags,
         auto_ai_tags: effective_auto_ai_tags,
         auto_udp_tags,
-        auto_bypass_tags: bypass_urltest_tags,
+        auto_bypass_tags: sorted_bypass_tags,
         eu_target,
         ai_target,
         voice_target,
@@ -970,6 +994,7 @@ enum ConfigTarget<'a> {
         ui_dir: &'a Path,
         rules_dir: Option<&'a Path>,
         bind_interface: Option<&'a str>,
+        bootstrap_doh_ip: Option<&'a str>,
     },
     Android,
 }
@@ -1037,12 +1062,42 @@ pub fn generate_singbox_config_desktop_with_rules(
     clash_secret: String,
     bind_interface: Option<&str>,
 ) -> Result<GeneratedSingBox, String> {
+    generate_singbox_config_desktop_ex(
+        project_root,
+        ui_dir,
+        rules_dir_override,
+        nodes,
+        xray_routes,
+        state,
+        mode,
+        ports,
+        clash_secret,
+        bind_interface,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_singbox_config_desktop_ex(
+    project_root: &Path,
+    ui_dir: &Path,
+    rules_dir_override: Option<&Path>,
+    nodes: &[Node],
+    xray_routes: &[XrayBridgeRoute],
+    state: &AppState,
+    mode: AppMode,
+    ports: RuntimePorts,
+    clash_secret: String,
+    bind_interface: Option<&str>,
+    bootstrap_doh_ip: Option<&str>,
+) -> Result<GeneratedSingBox, String> {
     generate_singbox_config_inner(
         project_root,
         ConfigTarget::Desktop {
             ui_dir,
             rules_dir: rules_dir_override,
             bind_interface,
+            bootstrap_doh_ip,
         },
         nodes,
         xray_routes,
@@ -1086,11 +1141,18 @@ fn generate_singbox_config_inner(
     ports: RuntimePorts,
     clash_secret: String,
 ) -> Result<GeneratedSingBox, String> {
-    let desktop_bind_iface: Option<&str> = match target {
-        ConfigTarget::Desktop { bind_interface, .. } => {
-            bind_interface.map(str::trim).filter(|s| !s.is_empty())
-        }
-        ConfigTarget::Android => None,
+    let (desktop_bind_iface, desktop_bootstrap_doh_ip): (Option<&str>, Option<&str>) = match target {
+        ConfigTarget::Desktop {
+            bind_interface,
+            bootstrap_doh_ip,
+            ..
+        } => (
+            bind_interface.map(str::trim).filter(|s| !s.is_empty()),
+            bootstrap_doh_ip
+                .map(str::trim)
+                .filter(|s| s.parse::<IpAddr>().is_ok_and(crate::http_safe::is_public_routable_ip)),
+        ),
+        ConfigTarget::Android => (None, None),
     };
 
     let (local_proxy_user, local_proxy_password) = if crate::store::is_valid_local_proxy_token(
@@ -1144,9 +1206,28 @@ fn generate_singbox_config_inner(
         } else if let NodeBackend::SingBox(val) = &node.backend {
             let mut v = val.clone();
             v["tag"] = json!(sb_tag);
-            if !state.allow_insecure_tls {
-                if let Some(tls_map) = v.get_mut("tls").and_then(|t| t.as_object_mut()) {
+            let ob_type = v
+                .get("type")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if let Some(tls_map) = v.get_mut("tls").and_then(|t| t.as_object_mut()) {
+                if !state.allow_insecure_tls {
                     tls_map.remove("insecure");
+                }
+                if state.force_tls_fragment
+                    && matches!(ob_type.as_str(), "vless" | "trojan" | "vmess" | "anytls")
+                    && tls_map.get("enabled").and_then(|b| b.as_bool()) == Some(true)
+                {
+                    let is_reality = tls_map
+                        .get("reality")
+                        .and_then(|r| r.get("enabled"))
+                        .and_then(|b| b.as_bool())
+                        == Some(true);
+                    if !is_reality {
+                        tls_map.insert("fragment".to_string(), json!(true));
+                        tls_map.insert("record_fragment".to_string(), json!(true));
+                    }
                 }
             }
             if let Some(iface) = desktop_bind_iface {
@@ -1346,7 +1427,7 @@ fn generate_singbox_config_inner(
                 "tag": "tun-in",
                 "interface_name": "rfvpn-tun",
                 "address": ["172.19.10.1/30", "fdfe:dcba:9876::1/126"],
-                "mtu": 1480,
+                "mtu": 1400,
                 "auto_route": true,
                 "strict_route": true,
                 "stack": stack_str,
@@ -1368,7 +1449,7 @@ fn generate_singbox_config_inner(
                 "type": "tun",
                 "tag": "tun-in",
                 "address": ["172.19.10.1/30"],
-                "mtu": 1480,
+                "mtu": 1280,
                 "auto_route": false,
                 "strict_route": false,
                 // Always use gVisor on unprivileged Android VpnService: Mixed/System TCP NAT
@@ -1456,7 +1537,7 @@ fn generate_singbox_config_inner(
     }));
     dns_rules.push(json!({
         "rule_set": ["user-us"],
-        "server": "dns-proxy"
+        "server": "dns-ai"
     }));
     let rules_dir = match target {
         ConfigTarget::Desktop {
@@ -1513,17 +1594,36 @@ fn generate_singbox_config_inner(
         }),
     };
 
+    let mut dns_servers_list = vec![direct_dns_server];
+    if let Some(boot_ip) = desktop_bootstrap_doh_ip {
+        let mut boot_srv = json!({
+            "type": "https",
+            "tag": "dns-bootstrap",
+            "server": boot_ip,
+            "path": "/dns-query"
+        });
+        if let Some(iface) = desktop_bind_iface {
+            boot_srv["bind_interface"] = json!(iface);
+        }
+        dns_servers_list.push(boot_srv);
+    }
+    dns_servers_list.push(json!({
+        "type": "https",
+        "tag": "dns-proxy",
+        "server": "1.1.1.1",
+        "path": "/dns-query",
+        "detour": "proxy-eu"
+    }));
+    dns_servers_list.push(json!({
+        "type": "https",
+        "tag": "dns-ai",
+        "server": "8.8.8.8",
+        "path": "/dns-query",
+        "detour": "proxy-ai"
+    }));
+
     let dns = json!({
-        "servers": [
-            direct_dns_server,
-            {
-                "type": "https",
-                "tag": "dns-proxy",
-                "server": "1.1.1.1",
-                "path": "/dns-query",
-                "detour": "proxy-eu"
-            }
-        ],
+        "servers": dns_servers_list,
         "rules": dns_rules,
         "final": "dns-proxy",
         "strategy": "ipv4_only"
@@ -1773,9 +1873,14 @@ fn generate_singbox_config_inner(
         }));
     }
 
+    let default_resolver_tag = if desktop_bootstrap_doh_ip.is_some() {
+        "dns-bootstrap"
+    } else {
+        "dns-direct"
+    };
     let route = json!({
         "auto_detect_interface": true,
-        "default_domain_resolver": "dns-direct",
+        "default_domain_resolver": default_resolver_tag,
         "rule_set": rule_set_entries,
         "rules": rules,
         "final": "proxy-eu"
@@ -2324,6 +2429,10 @@ mod tests {
             openai_status: None,
             phase2_mbps: Some(mbps),
             measured_via_bridge: Some(false),
+            udp_ok: None,
+            udp_rtt_ms: None,
+            udp_jitter_ms: None,
+            udp_loss_pct: None,
         };
 
         let nodes = vec![
@@ -2470,6 +2579,10 @@ mod tests {
                 openai_status: Some("ОК".into()),
                 phase2_mbps: Some(mbps),
                 measured_via_bridge: Some(false),
+                udp_ok: None,
+                udp_rtt_ms: None,
+                udp_jitter_ms: None,
+                udp_loss_pct: None,
             }
         };
 
@@ -2583,6 +2696,10 @@ mod tests {
             openai_status: None,
             phase2_mbps: Some(mbps),
             measured_via_bridge: Some(tag.contains("xray")),
+            udp_ok: None,
+            udp_rtt_ms: None,
+            udp_jitter_ms: None,
+            udp_loss_pct: None,
         };
 
         // Case 1: Comparable metrics -> direct sing-box beats Xray bridge even when Xray is slightly faster
@@ -3148,6 +3265,184 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn anti_tspu_v2_dns_ai_mtu_udp_ranking_bypass_sort_and_real_core_validation() {
+        let parsed = crate::parser::parse_subscription_text(
+            "hy2://secret@hy.example.invalid:443?sni=cdn.example.invalid&obfs=salamander&obfs-password=obfspw&mport=20000-20010,8443&hop_interval=30s#DE-HY2-Hop\n\
+             anytls://anypw@any.example.invalid:443?sni=any.example.invalid&fp=chrome#NL-AnyTLS\n\
+             tuic://11111111-1111-4111-8111-111111111111:tuicpw@tuic.example.invalid:8443?sni=tuic.example.invalid&congestion_control=bbr&udp_relay_mode=native#FI-TUIC\n\
+             vless://22222222-2222-4222-8222-222222222222@us.example.invalid:443?security=tls&sni=us.example.invalid#US-AI-TLS\n\
+             vless://33333333-3333-4333-8333-333333333333@wl1.example.invalid:443?security=tls&sni=wl1.example.invalid#LTE-Slow\n\
+             vless://44444444-4444-4444-8444-444444444444@wl2.example.invalid:443?security=tls&sni=wl2.example.invalid#LTE-Fast\n"
+        )
+        .expect("v2 nodes must parse");
+
+        // Verify UDP quality ranking + sorted auto-bypass
+        let mut cache = HashMap::new();
+        for n in &parsed {
+            let mut m = NodeScanMetrics {
+                tag: n.tag.clone(),
+                key: n.key.clone(),
+                name: n.display_name.clone(),
+                status_text: "OK".into(),
+                ttfb_ms: Some(120),
+                probe_bytes: 131_072,
+                anti_tspu_ok: Some(true),
+                exit_ip: None,
+                country: None,
+                gemini_status: None,
+                openai_status: None,
+                phase2_mbps: Some(100.0),
+                measured_via_bridge: Some(false),
+                udp_ok: Some(true),
+                udp_rtt_ms: Some(80),
+                udp_jitter_ms: Some(5),
+                udp_loss_pct: Some(0),
+            };
+            if n.protocol == "hysteria2" {
+                // Broken UDP on HY2 must be demoted below working TUIC / VLESS
+                m.udp_ok = Some(false);
+                m.udp_rtt_ms = None;
+                m.udp_loss_pct = Some(100);
+            } else if n.protocol == "tuic" {
+                m.udp_rtt_ms = Some(60);
+                m.udp_jitter_ms = Some(3);
+                m.udp_loss_pct = Some(0);
+            } else if n.name.contains("LTE-Slow") {
+                m.ttfb_ms = Some(420);
+            } else if n.name.contains("LTE-Fast") {
+                m.ttfb_ms = Some(95);
+            }
+            cache.insert(n.key.clone(), m);
+        }
+
+        let state = AppState {
+            force_tls_fragment: true,
+            ..AppState::default()
+        };
+        let plan = build_selector_plan_with_cache(&parsed, &state, Some(&cache)).unwrap();
+        assert!(
+            plan.auto_udp_tags.first().is_some_and(|t| t.contains("TUIC")),
+            "Working TUIC must beat broken-UDP HY2 in auto-udp: {:?}",
+            plan.auto_udp_tags
+        );
+        assert!(
+            plan.auto_bypass_tags
+                .first()
+                .is_some_and(|t| t.contains("Fast")),
+            "auto-bypass must be sorted by scan latency: {:?}",
+            plan.auto_bypass_tags
+        );
+
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            sysproxy_port: None,
+            test_socks_port: 17899,
+            telemetry_socks_port: 17901,
+            clash_port: 19097,
+            xray_bridge_port: 20170,
+        };
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!("ambi-v2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("runtime")).unwrap();
+        std::fs::create_dir_all(tmp.join("rules")).unwrap();
+        for f in ["geosite-category-ru.srs", "geoip-ru.srs"] {
+            let src = repo_root.join("rules").join(f);
+            if src.is_file() {
+                std::fs::copy(&src, tmp.join("rules").join(f)).unwrap();
+            }
+        }
+        for name in ["user-direct.json", "user-eu.json", "user-us.json", "user-block.json"] {
+            std::fs::write(
+                tmp.join("rules").join(name),
+                r#"{"version":2,"rules":[{"domain_suffix":["example.invalid"]}]}"#,
+            )
+            .unwrap();
+        }
+
+        // Desktop config: MTU 1400, dns-ai, dns-bootstrap, force_tls_fragment on TLS outbounds
+        let gen_desk = generate_singbox_config_desktop_ex(
+            &tmp,
+            &repo_root.join("ui"),
+            Some(&tmp.join("rules")),
+            &parsed,
+            &[],
+            &state,
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+            None,
+            Some("1.1.1.1"),
+        )
+        .unwrap();
+        let desk_tun = gen_desk.config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == "tun-in")
+            .unwrap();
+        assert_eq!(desk_tun["mtu"], 1400);
+        assert_eq!(gen_desk.config["route"]["default_domain_resolver"], "dns-bootstrap");
+        let dns_srvs = gen_desk.config["dns"]["servers"].as_array().unwrap();
+        assert!(dns_srvs.iter().any(|s| s["tag"] == "dns-ai" && s["detour"] == "proxy-ai"));
+        assert!(dns_srvs.iter().any(|s| s["tag"] == "dns-bootstrap" && s["server"] == "1.1.1.1"));
+        let dns_rules = gen_desk.config["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules.iter().any(|r| r["rule_set"] == json!(["user-us"]) && r["server"] == "dns-ai"));
+
+        let anytls_ob = gen_desk.config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["type"] == "anytls")
+            .unwrap();
+        assert_eq!(anytls_ob["tls"]["fragment"], true);
+        assert_eq!(anytls_ob["tls"]["record_fragment"], true);
+
+        // Android config: MTU 1280, default_domain_resolver = dns-direct
+        let gen_and = generate_singbox_config_android(
+            &tmp,
+            &parsed,
+            &[],
+            &state,
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+        )
+        .unwrap();
+        let and_tun = gen_and.config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == "tun-in")
+            .unwrap();
+        assert_eq!(and_tun["mtu"], 1280);
+        assert_eq!(gen_and.config["route"]["default_domain_resolver"], "dns-direct");
+
+        // Validate against the real sing-box binary when present
+        let singbox_exe = repo_root.join("bin").join("sing-box.exe");
+        if singbox_exe.is_file() && tmp.join("rules").join("geosite-category-ru.srs").is_file() {
+            let cfg_path = tmp.join("runtime").join("v2-check.json");
+            std::fs::write(&cfg_path, serde_json::to_vec_pretty(&gen_desk.config).unwrap()).unwrap();
+            let sb_out = std::process::Command::new(&singbox_exe)
+                .args(["check", "-c"])
+                .arg(&cfg_path)
+                .output()
+                .expect("run sing-box check");
+            assert!(
+                sb_out.status.success(),
+                "sing-box check failed on v2 config: {}{}",
+                String::from_utf8_lossy(&sb_out.stdout),
+                String::from_utf8_lossy(&sb_out.stderr)
+            );
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

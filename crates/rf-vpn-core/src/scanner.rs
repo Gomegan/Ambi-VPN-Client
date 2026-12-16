@@ -381,6 +381,10 @@ impl ScannerManager {
                         openai_status: None,
                         phase2_mbps: None,
                         measured_via_bridge: None,
+                        udp_ok: None,
+                        udp_rtt_ms: None,
+                        udp_jitter_ms: None,
+                        udp_loss_pct: None,
                     });
                 }
             }
@@ -414,6 +418,10 @@ impl ScannerManager {
                             .as_ref()
                             .and_then(|m| m.measured_via_bridge)
                             .filter(|&b| b == n.needs_xray_bridge),
+                        udp_ok: prev_metrics.as_ref().and_then(|m| m.udp_ok),
+                        udp_rtt_ms: prev_metrics.as_ref().and_then(|m| m.udp_rtt_ms),
+                        udp_jitter_ms: prev_metrics.as_ref().and_then(|m| m.udp_jitter_ms),
+                        udp_loss_pct: prev_metrics.as_ref().and_then(|m| m.udp_loss_pct),
                     },
                 );
             }
@@ -490,6 +498,10 @@ impl ScannerManager {
                         openai_status: None,
                         phase2_mbps: None,
                         measured_via_bridge: Some(node.needs_xray_bridge),
+                        udp_ok: None,
+                        udp_rtt_ms: None,
+                        udp_jitter_ms: None,
+                        udp_loss_pct: None,
                     },
                 };
                 if cancel.load(Ordering::Relaxed) {
@@ -931,6 +943,10 @@ async fn run_phase1_node(
         openai_status: None,
         phase2_mbps: None,
         measured_via_bridge: Some(node.needs_xray_bridge),
+        udp_ok: None,
+        udp_rtt_ms: None,
+        udp_jitter_ms: None,
+        udp_loss_pct: None,
     };
 
     let client = match build_socks_client(&node.tag, password, socks_port, 12) {
@@ -958,19 +974,301 @@ async fn run_phase1_node(
         return out;
     }
 
-    // 2. Exit IP + Country + Gemini + OpenAI concurrently for alive nodes
+    // 2. Exit IP + Country + Gemini + OpenAI + real UDP STUN probe concurrently for alive nodes
     let trace_fut = fetch_trace(&client);
     let gemini_fut = check_gemini(&node.tag, password, socks_port);
     let openai_fut = check_openai(&client);
+    let udp_fut = probe_udp_stun(&node.tag, password, socks_port, cancel);
 
-    let (trace_res, gem_res, oai_res) = tokio::join!(trace_fut, gemini_fut, openai_fut);
+    let (trace_res, gem_res, oai_res, udp_res) =
+        tokio::join!(trace_fut, gemini_fut, openai_fut, udp_fut);
     if let Some((ip, loc)) = trace_res {
         out.exit_ip = Some(ip);
         out.country = Some(loc);
     }
     out.gemini_status = Some(gem_res);
     out.openai_status = Some(oai_res);
+    if let Some(u) = udp_res {
+        out.udp_ok = Some(u.ok);
+        out.udp_rtt_ms = u.rtt_ms;
+        out.udp_jitter_ms = u.jitter_ms;
+        out.udp_loss_pct = u.loss_pct;
+    }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpProbeResult {
+    pub ok: bool,
+    pub rtt_ms: Option<u64>,
+    pub jitter_ms: Option<u64>,
+    pub loss_pct: Option<u8>,
+}
+
+const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
+
+pub fn build_stun_binding_request(tx_id: [u8; 12]) -> [u8; 20] {
+    let mut pkt = [0u8; 20];
+    pkt[0] = 0x00;
+    pkt[1] = 0x01; // Binding Request
+    pkt[2] = 0x00;
+    pkt[3] = 0x00; // Message Length = 0
+    pkt[4..8].copy_from_slice(&STUN_MAGIC_COOKIE);
+    pkt[8..20].copy_from_slice(&tx_id);
+    pkt
+}
+
+pub fn is_valid_stun_binding_response(payload: &[u8], expected_tx_id: &[u8; 12]) -> bool {
+    payload.len() >= 20
+        && payload[0] == 0x01
+        && payload[1] == 0x01
+        && payload[4..8] == STUN_MAGIC_COOKIE
+        && &payload[8..20] == expected_tx_id
+}
+
+pub fn wrap_socks5_udp_domain(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
+    let hb = host.as_bytes();
+    let mut out = Vec::with_capacity(7 + hb.len() + payload.len());
+    out.extend_from_slice(&[0x00, 0x00, 0x00, 0x03, hb.len() as u8]);
+    out.extend_from_slice(hb);
+    out.extend_from_slice(&port.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn unwrap_socks5_udp_payload(datagram: &[u8]) -> Option<&[u8]> {
+    if datagram.len() < 4 || datagram[2] != 0x00 {
+        return None;
+    }
+    let hdr_len = match datagram[3] {
+        0x01 => 4 + 4 + 2,
+        0x04 => 4 + 16 + 2,
+        0x03 => {
+            let dlen = *datagram.get(4)? as usize;
+            5 + dlen + 2
+        }
+        _ => return None,
+    };
+    datagram.get(hdr_len..)
+}
+
+pub fn summarize_udp_rtts(sent: usize, rtts_ms: &[u64]) -> UdpProbeResult {
+    if sent == 0 || rtts_ms.is_empty() {
+        return UdpProbeResult {
+            ok: false,
+            rtt_ms: None,
+            jitter_ms: None,
+            loss_pct: Some(100),
+        };
+    }
+    let received = rtts_ms.len().min(sent);
+    let loss_pct = (((sent - received) * 100) / sent).min(100) as u8;
+    let mut sorted = rtts_ms.to_vec();
+    sorted.sort_unstable();
+    let median = sorted[sorted.len() / 2];
+    let jitter = if rtts_ms.len() >= 2 {
+        let sum_diff: u64 = rtts_ms
+            .windows(2)
+            .map(|w| w[0].abs_diff(w[1]))
+            .sum();
+        sum_diff / ((rtts_ms.len() - 1) as u64)
+    } else {
+        0
+    };
+    UdpProbeResult {
+        ok: true,
+        rtt_ms: Some(median),
+        jitter_ms: Some(jitter),
+        loss_pct: Some(loss_pct),
+    }
+}
+
+async fn open_socks5_udp_associate(
+    tag: &str,
+    password: &str,
+    socks_port: u16,
+) -> Option<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut tcp = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect(("127.0.0.1", socks_port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let _ = tcp.set_nodelay(true);
+
+    // Greeting: SOCKS5 + username/password auth (0x02)
+    tcp.write_all(&[0x05, 0x01, 0x02]).await.ok()?;
+    let mut greet = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut greet))
+        .await
+        .ok()?
+        .ok()?;
+    if greet != [0x05, 0x02] {
+        return None;
+    }
+
+    let ub = tag.as_bytes();
+    let pb = password.as_bytes();
+    if ub.len() > 255 || pb.len() > 255 {
+        return None;
+    }
+    let mut auth = Vec::with_capacity(3 + ub.len() + pb.len());
+    auth.push(0x01);
+    auth.push(ub.len() as u8);
+    auth.extend_from_slice(ub);
+    auth.push(pb.len() as u8);
+    auth.extend_from_slice(pb);
+    tcp.write_all(&auth).await.ok()?;
+    let mut auth_resp = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut auth_resp))
+        .await
+        .ok()?
+        .ok()?;
+    if auth_resp[1] != 0x00 {
+        return None;
+    }
+
+    // UDP ASSOCIATE 0.0.0.0:0
+    tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .ok()?;
+    let mut hdr = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut hdr))
+        .await
+        .ok()?
+        .ok()?;
+    if hdr[0] != 0x05 || hdr[1] != 0x00 {
+        return None;
+    }
+
+    let relay_addr = match hdr[3] {
+        0x01 => {
+            let mut b = [0u8; 6];
+            tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut b))
+                .await
+                .ok()?
+                .ok()?;
+            let mut ip = std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+            if ip.is_unspecified() {
+                ip = std::net::Ipv4Addr::LOCALHOST;
+            }
+            let port = u16::from_be_bytes([b[4], b[5]]);
+            std::net::SocketAddr::new(std::net::IpAddr::V4(ip), port)
+        }
+        0x04 => {
+            let mut b = [0u8; 18];
+            tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut b))
+                .await
+                .ok()?
+                .ok()?;
+            let port = u16::from_be_bytes([b[16], b[17]]);
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port)
+        }
+        0x03 => {
+            let mut len_b = [0u8; 1];
+            tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut len_b))
+                .await
+                .ok()?
+                .ok()?;
+            let mut rest = vec![0u8; len_b[0] as usize + 2];
+            tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut rest))
+                .await
+                .ok()?
+                .ok()?;
+            let port = u16::from_be_bytes([rest[rest.len() - 2], rest[rest.len() - 1]]);
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port)
+        }
+        _ => return None,
+    };
+
+    if relay_addr.port() == 0 {
+        return None;
+    }
+    Some((tcp, relay_addr))
+}
+
+async fn stun_ping_once(
+    udp: &tokio::net::UdpSocket,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Option<u64> {
+    use rand::Rng;
+    let tx_id: [u8; 12] = rand::thread_rng().gen();
+    let stun = build_stun_binding_request(tx_id);
+    let dgram = wrap_socks5_udp_domain(host, port, &stun);
+    let t0 = Instant::now();
+    udp.send(&dgram).await.ok()?;
+
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 512];
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let Ok(Ok(n)) = tokio::time::timeout(rem, udp.recv(&mut buf)).await else {
+            return None;
+        };
+        if let Some(payload) = unwrap_socks5_udp_payload(&buf[..n]) {
+            if is_valid_stun_binding_response(payload, &tx_id) {
+                return Some(t0.elapsed().as_millis().max(1) as u64);
+            }
+        }
+    }
+    None
+}
+
+/// Runs a lightweight real UDP STUN probe (5 packets total) through sing-box `socks-test`
+/// (`UDP ASSOCIATE`) to verify UDP forwarding actually works and measure median RTT, jitter,
+/// and packet loss for `auto-udp` ranking.
+pub async fn probe_udp_stun(
+    tag: &str,
+    password: &str,
+    socks_port: u16,
+    cancel: &AtomicBool,
+) -> Option<UdpProbeResult> {
+    if cancel.load(Ordering::Relaxed) || socks_port == 0 {
+        return None;
+    }
+    let Some((_ctrl_tcp, relay_addr)) = open_socks5_udp_associate(tag, password, socks_port).await
+    else {
+        return Some(summarize_udp_rtts(5, &[]));
+    };
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.ok()?;
+    udp.connect(relay_addr).await.ok()?;
+
+    let targets = [("stun.cloudflare.com", 3478u16), ("stun.l.google.com", 19302u16)];
+    let mut chosen_target: Option<(&str, u16)> = None;
+    let mut rtts: Vec<u64> = Vec::with_capacity(5);
+
+    for &(host, port) in &targets {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(ms) = stun_ping_once(&udp, host, port, Duration::from_millis(850)).await {
+            chosen_target = Some((host, port));
+            rtts.push(ms);
+            break;
+        }
+    }
+
+    let Some((host, port)) = chosen_target else {
+        return Some(summarize_udp_rtts(5, &[]));
+    };
+
+    let mut sent = 1usize;
+    for _ in 0..4 {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        sent += 1;
+        if let Some(ms) = stun_ping_once(&udp, host, port, Duration::from_millis(900)).await {
+            rtts.push(ms);
+        }
+    }
+    Some(summarize_udp_rtts(sent, &rtts))
 }
 
 pub async fn probe_node_128kb(
@@ -1498,6 +1796,10 @@ mod tests {
             openai_status: None,
             phase2_mbps: None,
             measured_via_bridge: Some(false),
+            udp_ok: None,
+            udp_rtt_ms: None,
+            udp_jitter_ms: None,
+            udp_loss_pct: None,
         };
 
         let nodes = vec![
@@ -1575,6 +1877,10 @@ mod tests {
             openai_status: None,
             phase2_mbps: None,
             measured_via_bridge: Some(false),
+            udp_ok: None,
+            udp_rtt_ms: None,
+            udp_jitter_ms: None,
+            udp_loss_pct: None,
         };
 
         let nodes = vec![
@@ -1663,6 +1969,10 @@ mod tests {
             openai_status: None,
             phase2_mbps: None,
             measured_via_bridge: Some(false),
+            udp_ok: None,
+            udp_rtt_ms: None,
+            udp_jitter_ms: None,
+            udp_loss_pct: None,
         };
 
         let nodes = vec![
@@ -1690,5 +2000,43 @@ mod tests {
             tags,
             vec!["EU-1", "EU-2", "EU-3-Gem", "EU-4", "EU-5", "FR-6-Gem", "US-7-Gem"]
         );
+    }
+
+    #[test]
+    fn stun_and_socks5_udp_codec_and_jitter_math_work() {
+        let tx = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let req = build_stun_binding_request(tx);
+        assert_eq!(req.len(), 20);
+        assert_eq!(&req[0..2], &[0x00, 0x01]);
+        assert_eq!(&req[4..8], &STUN_MAGIC_COOKIE);
+        assert_eq!(&req[8..20], &tx);
+
+        let wrapped = wrap_socks5_udp_domain("stun.cloudflare.com", 3478, &req);
+        let unwrapped = unwrap_socks5_udp_payload(&wrapped).expect("domain header unwraps");
+        assert_eq!(unwrapped, &req);
+
+        let mut resp = req;
+        resp[0] = 0x01;
+        resp[1] = 0x01;
+        assert!(is_valid_stun_binding_response(&resp, &tx));
+        let mut wrong_tx = tx;
+        wrong_tx[0] ^= 0xFF;
+        assert!(!is_valid_stun_binding_response(&resp, &wrong_tx));
+
+        let good = summarize_udp_rtts(5, &[40, 44, 42, 46, 40]);
+        assert!(good.ok);
+        assert_eq!(good.loss_pct, Some(0));
+        assert_eq!(good.rtt_ms, Some(42));
+        assert_eq!(good.jitter_ms, Some(4)); // |44-40|+|42-44|+|46-42|+|40-46| = 4+2+4+6 = 16 / 4 = 4
+
+        let partial = summarize_udp_rtts(5, &[50, 70, 60]);
+        assert!(partial.ok);
+        assert_eq!(partial.loss_pct, Some(40));
+        assert_eq!(partial.rtt_ms, Some(60));
+        assert_eq!(partial.jitter_ms, Some(15));
+
+        let dead = summarize_udp_rtts(5, &[]);
+        assert!(!dead.ok);
+        assert_eq!(dead.loss_pct, Some(100));
     }
 }

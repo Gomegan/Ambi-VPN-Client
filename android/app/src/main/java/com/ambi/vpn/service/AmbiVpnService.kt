@@ -672,7 +672,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         // ULA IPv6 address + `::/0` breaks Mixed stack IPv6 NAT and Telegram IPv6 on IPv4-only relays.
         val builder = Builder()
             .setSession("Ambi VPN")
-            .setMtu(1480)
+            .setMtu(1280)
             .addAddress("172.19.10.1", 30)
             .addDnsServer("172.19.10.2")
             .addRoute("0.0.0.0", 0)
@@ -773,7 +773,14 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             lastNetworkKey = netKey
             lastNetworkSnapshotSummary = netDesc
             recordUdpTimelineEvent("NET_CHANGE: $prevDesc -> $netDesc", persistAsync = true)
-            activePlan?.let { triggerFailoverCheckSoon(it, delayMs = 2_000L) }
+            activePlan?.let { plan ->
+                serviceScope.launch(Dispatchers.IO) {
+                    closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, "proxy-eu")
+                    closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, "proxy-udp")
+                    closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, "proxy-ai")
+                }
+                triggerFailoverCheckSoon(plan, delayMs = 2_000L)
+            }
         } else {
             lastNetworkKey = netKey
             lastNetworkSnapshotSummary = netDesc
@@ -949,22 +956,27 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         failoverJob = serviceScope.launch {
             delay(delayMs)
             var lastHealthCheckMs = 0L
+            var lastXrayPingCheckMs = 0L
             while (isActive && activePlan != null && currentPhase == TunnelPhase.CONNECTED) {
                 if (isScreenInteractive) {
-                    if (plan.hasXrayBridge) {
+                    val now = System.currentTimeMillis()
+                    if (plan.hasXrayBridge && (lastXrayPingCheckMs == 0L || (now - lastXrayPingCheckMs) >= 30_000L)) {
+                        lastXrayPingCheckMs = now
                         pingXrayBridge()
                     }
-                    val now = System.currentTimeMillis()
-                    if (lastHealthCheckMs == 0L || (now - lastHealthCheckMs) >= 120_000L) {
+                    if (lastHealthCheckMs == 0L || (now - lastHealthCheckMs) >= 60_000L) {
                         lastHealthCheckMs = now
                         lastFailoverTriggerMs = now
                         evaluateAutoBypassFailover(plan)
                     } else if (plan.autoModeActive && !activeFailoverBypass) {
-                        // Fast reactive check for stalled low-byte streams even between 120s health checks
+                        // Fast 5s reactive check catches 16-64 KB TSPU stalls before apps time out.
                         evaluateReactive128KbWatchdog(plan)
                     }
+                    delay(5_000L)
+                } else {
+                    // Screen off: zero polling/radio wakeups.
+                    delay(60_000L)
                 }
-                delay(if (plan.hasXrayBridge) 30_000L else 120_000L)
             }
         }
     }
@@ -1420,7 +1432,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                 } else {
                     val sampleAge = now - prev.second
                     val openAge = if (startMs != null) now - startMs else sampleAge
-                    if (sampleAge >= 5_000L && openAge >= 5_000L) {
+                    if (sampleAge >= 6_000L && openAge >= 6_000L) {
                         earlyStalls++
                     }
                 }
@@ -1429,7 +1441,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         val staleIds = connProgress.keys.filter { it !in liveIds }
         staleIds.forEach { connProgress.remove(it) }
 
-        if ((now - last128KbProbeMs) < 180_000L) return
+        if ((now - last128KbProbeMs) < 120_000L) return
         if (earlyStalls >= 2) {
             val proxies = fetchClashProxies(plan.clashPort, plan.clashSecret) ?: return
             run128KbWatchdogCheck(plan, proxies)
@@ -1545,8 +1557,12 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                             if (putClashSelector(plan.clashPort, plan.clashSecret, "proxy-eu", "auto-eu")) {
                                 closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, primaryProbe)
                             }
-                        } else {
-                            // Tier 2 -> Tier 3: regular EU nodes unreachable (BS white-lists) -> auto-bypass
+                        } else if (probeClashGroupDelay(plan.clashPort, plan.clashSecret, "auto-bypass")) {
+                            // Tier 2 -> Tier 3: regular EU nodes unreachable while `auto-bypass` IS reachable (BS white-lists)
+                            recordUdpTimelineEvent(
+                                "FAILOVER_BYPASS: обычные узлы недоступны, включён auto-bypass (БС)",
+                                persistAsync = true,
+                            )
                             if (primaryProbe != "auto-bypass") {
                                 lastNonBypassEuTarget = primaryProbe
                             }
@@ -1698,11 +1714,16 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         }
     }
 
-    private fun probeClashGroupDelay(clashPort: Int, secret: String, groupName: String): Boolean {
+    private fun probeClashGroupDelayUrl(
+        clashPort: Int,
+        secret: String,
+        groupName: String,
+        targetUrl: String,
+    ): Boolean {
         var conn: HttpURLConnection? = null
         return try {
             val encodedGroup = URLEncoder.encode(groupName, "UTF-8")
-            val probeUrl = URLEncoder.encode("https://cp.cloudflare.com/generate_204", "UTF-8")
+            val probeUrl = URLEncoder.encode(targetUrl, "UTF-8")
             val fullUrl = "http://127.0.0.1:$clashPort/proxies/$encodedGroup/delay?url=$probeUrl&timeout=4000"
             conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 2_000
@@ -1717,6 +1738,13 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         } finally {
             runCatching { conn?.disconnect() }
         }
+    }
+
+    private fun probeClashGroupDelay(clashPort: Int, secret: String, groupName: String): Boolean {
+        if (probeClashGroupDelayUrl(clashPort, secret, groupName, "https://cp.cloudflare.com/generate_204")) {
+            return true
+        }
+        return probeClashGroupDelayUrl(clashPort, secret, groupName, "https://www.gstatic.com/generate_204")
     }
 
     private fun fetchClashConnections(clashPort: Int, secret: String): JSONArray? {

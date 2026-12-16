@@ -839,6 +839,19 @@ private fun AmbiAppShell(
                             }
                         }
                     },
+                    onSetForceTlsFragment = { enabled ->
+                        val dns = snapshot?.directDns ?: "77.88.8.8"
+                        scope.launch {
+                            runCatching {
+                                repository.updateSettings(directDns = dns, forceTlsFragment = enabled)
+                            }.onSuccess {
+                                showToast(
+                                    if (enabled) "Фрагментация ClientHello включена (переподключите VPN)"
+                                    else "Фрагментация ClientHello отключена",
+                                )
+                            }.onFailure { showToast(it.message ?: "Ошибка сохранения") }
+                        }
+                    },
                     onUpdateGeoRules = {
                         if (!geoUpdating) {
                             geoUpdating = true

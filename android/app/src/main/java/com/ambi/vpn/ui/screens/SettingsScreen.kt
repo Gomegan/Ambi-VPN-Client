@@ -84,6 +84,7 @@ fun SettingsScreen(
     onSetAutoUpdateSubs: (Boolean) -> Unit,
     onSetSubIntervalHours: (Int) -> Unit,
     onRequestAllowInsecureTls: (Boolean) -> Unit,
+    onSetForceTlsFragment: (Boolean) -> Unit,
     onUpdateGeoRules: () -> Unit,
     onOpenExportBackup: () -> Unit,
     onTriggerImportBackup: () -> Unit,
@@ -327,6 +328,15 @@ fun SettingsScreen(
                         subtitle = "Отключает проверку сертификата для узлов с allowInsecure=1",
                         checked = snapshot.allowInsecureTls,
                         onCheckedChange = onRequestAllowInsecureTls,
+                    )
+
+                    AmbiPanelDivider()
+
+                    SettingsToggleRow(
+                        title = "Усиленный обход ТСПУ (ClientHello)",
+                        subtitle = "Дробит TLS ClientHello для серверов без встроенного finalmask (после переподключения)",
+                        checked = snapshot.forceTlsFragment,
+                        onCheckedChange = onSetForceTlsFragment,
                     )
 
                     AmbiPanelDivider()

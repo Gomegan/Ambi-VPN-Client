@@ -350,6 +350,8 @@ pub struct AppState {
     pub auto_connect_on_launch: bool,
     #[serde(default)]
     pub allow_insecure_tls: bool,
+    #[serde(default)]
+    pub force_tls_fragment: bool,
     #[serde(default = "default_true")]
     pub auto_update_subscriptions: bool,
     #[serde(default = "default_sub_update_interval_hours")]
@@ -389,6 +391,14 @@ pub struct NodeScanMetrics {
     pub phase2_mbps: Option<f64>,
     #[serde(default)]
     pub measured_via_bridge: Option<bool>,
+    #[serde(default)]
+    pub udp_ok: Option<bool>,
+    #[serde(default)]
+    pub udp_rtt_ms: Option<u64>,
+    #[serde(default)]
+    pub udp_jitter_ms: Option<u64>,
+    #[serde(default)]
+    pub udp_loss_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

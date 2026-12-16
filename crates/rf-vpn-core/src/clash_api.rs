@@ -423,18 +423,19 @@ struct DelayProbeResponse {
     delay: u64,
 }
 
-/// Probes a Clash proxy group or outbound via `GET /proxies/{group}/delay` and returns `true`
-/// when sing-box reports a positive latency within `timeout_ms`. Reserved for failover/watchdog only.
-pub async fn probe_proxy_group_delay(ctrl: &ControlInfo, group: &str, timeout_ms: u64) -> bool {
-    let client_timeout_secs = ((timeout_ms / 1000) + 2).max(3);
-    let Ok(client) = build_clash_client(Some(client_timeout_secs)) else {
-        return false;
-    };
+async fn probe_proxy_group_delay_url(
+    client: &reqwest::Client,
+    ctrl: &ControlInfo,
+    group: &str,
+    timeout_ms: u64,
+    encoded_probe_url: &str,
+) -> bool {
     let url = format!(
-        "http://127.0.0.1:{}/proxies/{}/delay?timeout={}&url=https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
+        "http://127.0.0.1:{}/proxies/{}/delay?timeout={}&url={}",
         ctrl.clash_port,
         encode_uri_segment(group),
-        timeout_ms
+        timeout_ms,
+        encoded_probe_url
     );
     let Ok(resp) = client
         .get(url)
@@ -451,6 +452,35 @@ pub async fn probe_proxy_group_delay(ctrl: &ControlInfo, group: &str, timeout_ms
         .await
         .map(|d| d.delay > 0)
         .unwrap_or(false)
+}
+
+/// Probes a Clash proxy group or outbound via `GET /proxies/{group}/delay` using two independent
+/// probe targets (`cp.cloudflare.com` with fallback to `www.gstatic.com`) so a single CDN hiccup
+/// does not cause a false failover. Reserved for failover/watchdog only.
+pub async fn probe_proxy_group_delay(ctrl: &ControlInfo, group: &str, timeout_ms: u64) -> bool {
+    let client_timeout_secs = ((timeout_ms / 1000) + 2).max(3);
+    let Ok(client) = build_clash_client(Some(client_timeout_secs)) else {
+        return false;
+    };
+    if probe_proxy_group_delay_url(
+        &client,
+        ctrl,
+        group,
+        timeout_ms,
+        "https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
+    )
+    .await
+    {
+        return true;
+    }
+    probe_proxy_group_delay_url(
+        &client,
+        ctrl,
+        group,
+        timeout_ms,
+        "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
+    )
+    .await
 }
 
 /// Reads newline-delimited JSON ticks (`{"up":u64,"down":u64}`) from sing-box 1.12 Clash API

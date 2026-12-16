@@ -213,12 +213,14 @@ static jbyteArray bytes_to_jbytes(JNIEnv *env, const char *data, int len) {
 import "C"
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"runtime/debug"
@@ -446,6 +448,203 @@ func (l *ambiLocalDNS) Exchange(ctx *libbox.ExchangeContext, message []byte) err
 	return nil
 }
 
+func extractDnsQuestionName(pkt []byte) (string, int, bool) {
+	if len(pkt) < 12 {
+		return "", 0, false
+	}
+	off := 12
+	var labels []string
+	for jumps := 0; jumps < 32; jumps++ {
+		if off >= len(pkt) {
+			return "", 0, false
+		}
+		l := int(pkt[off])
+		if l == 0 {
+			return strings.ToLower(strings.Join(labels, ".")), off + 1, true
+		}
+		if (l & 0xC0) != 0 {
+			return "", 0, false
+		}
+		if off+1+l > len(pkt) {
+			return "", 0, false
+		}
+		labels = append(labels, string(pkt[off+1:off+1+l]))
+		off += 1 + l
+	}
+	return "", 0, false
+}
+
+func skipDnsWireName(pkt []byte, off int) (int, bool) {
+	n := len(pkt)
+	for jumps := 0; jumps < 32; jumps++ {
+		if off >= n {
+			return 0, false
+		}
+		l := int(pkt[off])
+		if l == 0 {
+			return off + 1, true
+		}
+		if (l & 0xC0) == 0xC0 {
+			if off+1 >= n {
+				return 0, false
+			}
+			return off + 2, true
+		}
+		if (l & 0xC0) != 0 {
+			return 0, false
+		}
+		off += 1 + l
+	}
+	return 0, false
+}
+
+func isLocalOrLanQname(qname string) bool {
+	if qname == "" || !strings.Contains(qname, ".") {
+		return true
+	}
+	for _, sfx := range []string{".local", ".lan", ".home", ".internal", ".arpa", ".localhost"} {
+		if strings.HasSuffix(qname, sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSinkholeIPv4Bytes(raw [4]byte) bool {
+	addr := netip.AddrFrom4(raw)
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsMulticast() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() {
+		return true
+	}
+	// CGNAT 100.64.0.0/10 frequently used by ISP/TSPU sinkholes
+	if raw[0] == 100 && raw[1] >= 64 && raw[1] <= 127 {
+		return true
+	}
+	return false
+}
+
+// isSinkholeDnsReply returns true when a public FQDN query receives an A-record answer
+// where all returned IPv4 addresses fall inside sinkhole/private/CGNAT ranges.
+func isSinkholeDnsReply(query, resp []byte) bool {
+	qname, _, ok := extractDnsQuestionName(query)
+	if !ok || isLocalOrLanQname(qname) {
+		return false
+	}
+	if len(resp) < 12 || (resp[3]&0x0F) != 0 {
+		return false
+	}
+	qd := int(binary.BigEndian.Uint16(resp[4:6]))
+	an := int(binary.BigEndian.Uint16(resp[6:8]))
+	if an == 0 {
+		return false
+	}
+	off := 12
+	for i := 0; i < qd; i++ {
+		nextOff, ok := skipDnsWireName(resp, off)
+		if !ok || nextOff+4 > len(resp) {
+			return false
+		}
+		off = nextOff + 4
+	}
+	seenA := 0
+	sinkholedA := 0
+	for i := 0; i < an; i++ {
+		nextOff, ok := skipDnsWireName(resp, off)
+		if !ok || nextOff+10 > len(resp) {
+			break
+		}
+		rrType := binary.BigEndian.Uint16(resp[nextOff : nextOff+2])
+		rrClass := binary.BigEndian.Uint16(resp[nextOff+2 : nextOff+4])
+		rdLen := int(binary.BigEndian.Uint16(resp[nextOff+8 : nextOff+10]))
+		rdataOff := nextOff + 10
+		if rdataOff+rdLen > len(resp) {
+			break
+		}
+		if rrType == 1 && rrClass == 1 && rdLen == 4 {
+			seenA++
+			var ip4 [4]byte
+			copy(ip4[:], resp[rdataOff:rdataOff+4])
+			if isSinkholeIPv4Bytes(ip4) {
+				sinkholedA++
+			}
+		}
+		off = rdataOff + rdLen
+	}
+	return seenA > 0 && sinkholedA == seenA
+}
+
+func exchangeProtectedDoH(
+	ctx context.Context,
+	message []byte,
+	protectFn func(fd int32) error,
+) ([]byte, error) {
+	dialer := &net.Dialer{Timeout: 1600 * time.Millisecond}
+	if protectFn != nil {
+		dialer.Control = func(_, _ string, c syscall.RawConn) error {
+			var innerErr error
+			if err := c.Control(func(fd uintptr) {
+				innerErr = protectFn(int32(fd))
+			}); err != nil {
+				return err
+			}
+			return innerErr
+		}
+	}
+	tr := &http.Transport{
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   1600 * time.Millisecond,
+		ResponseHeaderTimeout: 1800 * time.Millisecond,
+		DisableKeepAlives:     true,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr}
+
+	// Prefer foreign DoH first for anti-censorship integrity, then Yandex DoH for domestic/BS reachability.
+	endpoints := []string{
+		"https://1.1.1.1/dns-query",
+		"https://8.8.8.8/dns-query",
+		"https://77.88.8.8/dns-query",
+	}
+	var lastErr error
+	for _, ep := range endpoints {
+		reqCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ep, bytes.NewReader(message))
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/dns-message")
+		req.Header.Set("Accept", "application/dns-message")
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		cancel()
+		if readErr != nil || resp.StatusCode != http.StatusOK || len(body) < 12 {
+			lastErr = fmt.Errorf("doh %s status=%d", ep, resp.StatusCode)
+			continue
+		}
+		if body[0] != message[0] || body[1] != message[1] {
+			body[0] = message[0]
+			body[1] = message[1]
+		}
+		if isSinkholeDnsReply(message, body) {
+			lastErr = fmt.Errorf("doh %s returned sinkhole", ep)
+			continue
+		}
+		return body, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("all protected DoH fallbacks failed")
+}
+
 func exchangeRawDNS(
 	ctx context.Context,
 	servers []string,
@@ -543,6 +742,11 @@ func exchangeRawDNS(
 		}
 		rcode := resp[3] & 0x0f
 		ancount := binary.BigEndian.Uint16(resp[6:8])
+		if rcode == 0 && ancount > 0 && isSinkholeDnsReply(message, resp) {
+			// ISP/TSPU sinkhole IP returned for public FQDN: discard and try next resolver / DoH.
+			lastErr = fmt.Errorf("dns server %s returned sinkhole IP", server)
+			continue
+		}
 		if rcode == 0 || rcode == 3 {
 			if lastValidResp == nil {
 				lastValidResp = resp
@@ -556,6 +760,11 @@ func exchangeRawDNS(
 		}
 		// SERVFAIL / REFUSED / other error: try next upstream DNS server.
 		lastErr = fmt.Errorf("dns server %s returned rcode %d", server, rcode)
+	}
+	// If plain UDP/TCP DNS failed, returned sinkhole IPs, or only gave NXDOMAIN/empty answers,
+	// try encrypted DoH over the protected physical socket before returning a degraded reply.
+	if dohResp, dohErr := exchangeProtectedDoH(ctx, message, protectFn); dohErr == nil {
+		return dohResp, nil
 	}
 	if lastValidResp != nil {
 		return lastValidResp, nil
@@ -823,9 +1032,14 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeUpdateDefaultInterfaceBytes(
 	}
 
 	svcMu.Lock()
+	prev := cachedIface
 	cachedIface = snap
 	plat := activePlat
+	svc := activeSvc
 	svcMu.Unlock()
+
+	netChanged := (prev.name != "" && snap.name != "" && prev.name != snap.name) ||
+		(prev.netHandle != 0 && snap.netHandle != 0 && prev.netHandle != snap.netHandle)
 
 	if plat != nil {
 		plat.mu.Lock()
@@ -834,6 +1048,18 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeUpdateDefaultInterfaceBytes(
 		plat.mu.Unlock()
 		if listener != nil {
 			listener.UpdateDefaultInterface(ifName, ifIndex, metered, false)
+		}
+		if netChanged && svc != nil {
+			go func(targetSvc *libbox.BoxService) {
+				opMu.Lock()
+				defer opMu.Unlock()
+				svcMu.Lock()
+				stillActive := activeSvc == targetSvc
+				svcMu.Unlock()
+				if stillActive {
+					targetSvc.ResetNetwork()
+				}
+			}(svc)
 		}
 	}
 }
