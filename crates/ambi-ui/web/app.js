@@ -32,8 +32,8 @@
   const SVG_SPEEDOMETER = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/><circle cx="12" cy="14" r="1.4" fill="currentColor" stroke="none"/></svg>`;
   const SVG_REFRESH = `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 4.5v4h-4"/><path d="M3.5 15.5v-4h4"/><path d="M5.1 7.3A6.5 6.5 0 0 1 16 8.5"/><path d="M14.9 12.7A6.5 6.5 0 0 1 4 11.5"/></svg>`;
   const SVG_CLOSE = `<svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>`;
-  const SVG_TOAST_INFO = `<svg width="18" height="18" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="9" fill="#2f8bf0"/><rect x="9.1" y="8.8" width="1.8" height="5.8" rx="0.9" fill="#ffffff"/><circle cx="10" cy="6.1" r="1.05" fill="#ffffff"/></svg>`;
-  const SVG_TOAST_ERR = `<svg width="18" height="18" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="9" fill="#d94b4b"/><rect x="9.1" y="5.4" width="1.8" height="5.8" rx="0.9" fill="#ffffff"/><circle cx="10" cy="13.9" r="1.05" fill="#ffffff"/></svg>`;
+  const SVG_TOAST_INFO = `<svg width="18" height="18" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="9" fill="var(--toast-info-icon)"/><rect x="9.1" y="8.8" width="1.8" height="5.8" rx="0.9" fill="var(--on-filled)"/><circle cx="10" cy="6.1" r="1.05" fill="var(--on-filled)"/></svg>`;
+  const SVG_TOAST_ERR = `<svg width="18" height="18" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="9" fill="var(--toast-err-icon)"/><rect x="9.1" y="5.4" width="1.8" height="5.8" rx="0.9" fill="var(--on-filled)"/><circle cx="10" cy="13.9" r="1.05" fill="var(--on-filled)"/></svg>`;
 
   function esc(s) {
     return String(s ?? "")
@@ -695,7 +695,7 @@
           pingHtml = `<span class="badge is-warn">${esc(st)}</span>`;
         }
         const speedHtml = m && m.phase2_mbps != null
-          ? `<span style="color:var(--text-muted)">·</span><span class="num" style="font-size:12px;font-weight:600;color:#9cc8f5">${m.phase2_mbps.toFixed(1)} Мбит/с</span>`
+          ? `<span style="color:var(--text-muted)">·</span><span class="num" style="font-size:12px;font-weight:600;color:var(--link)">${m.phase2_mbps.toFixed(1)} Мбит/с</span>`
           : "";
         const gLabel = geminiBadgeLabel(m);
 
@@ -877,7 +877,7 @@
         for (const item of list) {
           const isFolder = item.kind === "process_path_regex";
           const iconHtml = isFolder
-            ? `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#9ba1ae" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`
+            ? `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--text-secondary)" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`
             : `<img class="app-icon-img" src="http://ambi.localhost/icon/${encodeURIComponent(item.pattern)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">`;
           const subKind = isFolder ? "Все .exe в папке" : item.pattern;
           html += `
@@ -1450,7 +1450,7 @@
             <div class="flex-row">
               ${n.role === "bypass" ? `<span class="badge">Обход</span>` : ""}
               ${g ? `<span class="badge is-ok">${esc(g)}</span>` : ""}
-              ${m?.phase2_mbps != null ? `<span class="num" style="font-size:12px;color:#9cc8f5">${m.phase2_mbps.toFixed(1)} Мбит/с</span>` : ""}
+              ${m?.phase2_mbps != null ? `<span class="num" style="font-size:12px;color:var(--link)">${m.phase2_mbps.toFixed(1)} Мбит/с</span>` : ""}
               ${m?.ttfb_ms != null ? `<span class="num" style="font-size:12px;color:var(--ok-text)">${m.ttfb_ms} мс</span>` : ""}
               ${n.isReserve ? `<span class="badge is-warn">Резерв</span>` : ""}
             </div>

@@ -1,34 +1,3 @@
-:root {
-  color-scheme: dark;
-  --bg-app: #0d0d0f;
-  --bg-sidebar: #111114;
-  --bg-surface: #151519;
-  --bg-muted: #121216;
-  --bg-elevated: #1c1c22;
-  --bg-hover: #23232b;
-  --border-subtle: #202028;
-  --border-strong: #2d2d38;
-  --text-primary: #f0f2f6;
-  --text-secondary: #9ba1ae;
-  --text-muted: #6c7280;
-  --accent-primary: #3b6fa8;
-  --accent-primary-hover: #487fbc;
-  --accent-connect: #238056;
-  --accent-connect-hover: #299162;
-  --danger: #9e3b3b;
-  --danger-hover: #b24646;
-  --danger-bg: rgba(158, 59, 59, 0.16);
-  --danger-text: #eea8a8;
-  --ok-bg: rgba(35, 128, 86, 0.15);
-  --ok-text: #9dd4b5;
-  --warn-bg: rgba(217, 168, 72, 0.14);
-  --warn-text: #e0b458;
-  --scrollbar-thumb: #2c2c36;
-  --scrollbar-thumb-hover: #3e3e4c;
-  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-mono: "Cascadia Mono", "Cascadia Code", ui-monospace, Consolas, monospace;
-}
-
 *,
 *::before,
 *::after {
@@ -40,12 +9,14 @@ body {
   margin: 0;
   padding: 0;
   height: 100%;
-  background: var(--bg-app);
-  color: var(--text-primary);
+  background: var(--bg);
+  color: var(--text);
   font-family: var(--font-sans);
-  font-size: 13.5px;
+  font-size-adjust: from-font;
+  font-size: 14px;
   line-height: 1.42;
-  -webkit-font-smoothing: subpixel-antialiased;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
   user-select: none;
   overflow: hidden;
 }
@@ -71,7 +42,7 @@ select {
 }
 
 .num {
-  font-family: var(--font-sans);
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-feature-settings: "zero" 0;
 }
@@ -121,7 +92,7 @@ select {
   width: 100%;
   padding: 8px 11px;
   border: none;
-  border-radius: 7px;
+  border-radius: var(--radius-control);
   background: transparent;
   color: var(--text-secondary);
   font-size: 13.5px;
@@ -165,8 +136,8 @@ select {
 .status-dot {
   width: 8px;
   height: 8px;
-  border-radius: 50%;
-  background: #5b606b;
+  border-radius: var(--radius-pill);
+  background: var(--mascot-gill-off);
   flex: 0 0 auto;
 }
 
@@ -210,9 +181,9 @@ select {
 .top-banner {
   margin: 12px 22px 0;
   padding: 9px 14px;
-  border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  border-radius: var(--radius-segment);
+  border: 1px solid var(--border);
+  background: var(--surface);
   display: flex;
   align-items: center;
   gap: 10px;
@@ -227,18 +198,18 @@ select {
 .toast-float {
   position: fixed;
   top: 14px;
-  left: calc(224px + (100vw - 224px) / 2);
+  left: calc(var(--sidebar-w) + (100vw - var(--sidebar-w)) / 2);
   transform: translateX(-50%);
   z-index: 1000;
   display: inline-flex;
   align-items: center;
   gap: 10px;
   padding: 9px 14px;
-  border-radius: 10px;
-  background: #1d1e24;
-  border: 1px solid #2e303b;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.52);
-  color: var(--text-primary);
+  border-radius: var(--radius-segment);
+  background: var(--modal);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-toast);
+  color: var(--text);
   font-size: 13px;
   font-weight: 500;
   max-width: min(440px, calc(100vw - 260px));
@@ -247,7 +218,7 @@ select {
 }
 
 .toast-float.is-err {
-  border-color: rgba(178, 70, 70, 0.55);
+  border-color: var(--danger-border);
 }
 
 .toast-icon {
@@ -297,7 +268,7 @@ select {
   .main-scroll::-webkit-scrollbar-thumb,
   .scroller::-webkit-scrollbar-thumb {
     background: var(--scrollbar-thumb);
-    border-radius: 4px;
+    border-radius: var(--radius-pill);
   }
   .main-scroll::-webkit-scrollbar-track,
   .scroller::-webkit-scrollbar-track {
@@ -346,16 +317,14 @@ select {
 
 /* Surfaces */
 .panel {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  background: var(--surface);
+  border-radius: var(--radius-surface);
   padding: 14px 16px;
 }
 
 .panel-list {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  background: var(--surface);
+  border-radius: var(--radius-surface);
   overflow: hidden;
 }
 
@@ -395,10 +364,10 @@ select {
   justify-content: center;
   gap: 6px;
   padding: 7px 13px;
-  border-radius: 7px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  color: var(--text-primary);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-strong);
+  background: var(--elevated);
+  color: var(--text);
   font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
@@ -422,33 +391,33 @@ select {
 }
 
 .btn-primary {
-  background: var(--accent-primary);
-  border-color: #487cab;
-  color: #f4f7fb;
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-filled);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--accent-primary-hover);
+  background: var(--primary-hover);
 }
 
 .btn-connect {
-  background: var(--accent-connect);
-  border-color: #348a62;
-  color: #f4f7fb;
-  min-width: 210px;
+  background: var(--connect);
+  border-color: var(--connect);
+  color: var(--on-filled);
+  min-width: var(--cta-min-w);
   padding: 10px 22px;
   font-size: 14.5px;
   font-weight: 600;
 }
 
 .btn-connect:hover:not(:disabled) {
-  background: var(--accent-connect-hover);
+  background: var(--connect-hover);
 }
 
 .btn-danger {
   background: var(--danger);
-  border-color: #b34a4a;
-  color: #f4f7fb;
+  border-color: var(--danger);
+  color: var(--on-filled);
 }
 
 .btn-danger:hover:not(:disabled) {
@@ -468,7 +437,7 @@ select {
   width: 28px;
   height: 28px;
   padding: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-control);
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
@@ -483,12 +452,12 @@ select {
 }
 
 .btn-square {
-  width: 30px;
-  height: 30px;
+  width: var(--icon-btn-size);
+  height: var(--icon-btn-size);
   padding: 0;
-  border-radius: 7px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-strong);
+  background: var(--elevated);
   color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
@@ -497,8 +466,8 @@ select {
 }
 
 .btn-square:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+  background: var(--hover);
+  color: var(--text);
   border-color: var(--border-strong);
 }
 
@@ -508,22 +477,22 @@ select {
 
 .btn-square.is-danger:hover:not(:disabled) {
   background: var(--danger-bg);
-  border-color: rgba(178, 70, 70, 0.55);
+  border-color: var(--danger-border);
 }
 
 /* Inputs & Segmented */
 .input {
-  background: var(--bg-muted);
-  border: 1px solid var(--border-subtle);
-  border-radius: 7px;
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
   padding: 7px 11px;
-  color: var(--text-primary);
+  color: var(--text);
   font-size: 13px;
   outline: none;
 }
 
 .input:focus {
-  border-color: #4a4a5a;
+  border-color: var(--focus-ring);
 }
 
 .input::placeholder {
@@ -545,17 +514,17 @@ select.input {
   justify-content: space-between;
   gap: 8px;
   min-width: 138px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
   padding: 6px 11px;
-  color: var(--text-primary);
+  color: var(--text);
   font-size: 12.5px;
   font-weight: 600;
 }
 
 select.input:hover {
-  background: var(--bg-elevated);
+  background: var(--elevated);
   border-color: var(--border-strong);
 }
 
@@ -568,19 +537,19 @@ select.input::picker-icon {
 }
 
 select.input::picker(select) {
-  background: #18181d;
+  background: var(--modal);
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
+  border-radius: var(--radius-segment);
   padding: 4px;
   margin-top: 4px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
-  color: var(--text-primary);
+  box-shadow: var(--shadow-menu);
+  color: var(--text);
 }
 
 select.input option {
   padding: 7px 10px;
-  border-radius: 6px;
-  color: var(--text-primary);
+  border-radius: var(--radius-control);
+  color: var(--text);
   background: transparent;
   cursor: pointer;
   display: flex;
@@ -592,17 +561,17 @@ select.input option {
 
 select.input option:hover,
 select.input option:focus-visible {
-  background: var(--bg-hover);
+  background: var(--hover);
   outline: none;
 }
 
 select.input option:checked {
-  background: #222733;
+  background: var(--elevated);
   font-weight: 600;
 }
 
 select.input option::checkmark {
-  color: var(--accent-primary-hover);
+  color: var(--primary-hover);
   font-size: 12px;
 }
 
@@ -611,14 +580,14 @@ select.input option::checkmark {
   align-items: center;
   gap: 3px;
   padding: 3px;
-  border-radius: 8px;
-  background: var(--bg-muted);
-  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-segment);
+  background: var(--input);
+  border: 1px solid var(--border);
 }
 
 .seg-btn {
   border: none;
-  border-radius: 6px;
+  border-radius: var(--radius-control);
   padding: 6px 12px;
   background: transparent;
   color: var(--text-secondary);
@@ -629,13 +598,13 @@ select.input option::checkmark {
 }
 
 .seg-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+  background: var(--hover);
+  color: var(--text);
 }
 
 .seg-btn.is-active {
-  background: var(--bg-elevated);
-  color: var(--text-primary);
+  background: var(--elevated);
+  color: var(--text);
 }
 
 .pills {
@@ -647,9 +616,9 @@ select.input option::checkmark {
 
 .pill-btn {
   padding: 5px 11px;
-  border-radius: 7px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-muted);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--input);
   color: var(--text-secondary);
   font-size: 12.5px;
   font-weight: 600;
@@ -658,14 +627,14 @@ select.input option::checkmark {
 }
 
 .pill-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+  background: var(--hover);
+  color: var(--text);
 }
 
 .pill-btn.is-active {
-  background: var(--bg-elevated);
+  background: var(--elevated);
   border-color: var(--border-strong);
-  color: var(--text-primary);
+  color: var(--text);
 }
 
 /* Badges */
@@ -673,36 +642,36 @@ select.input option::checkmark {
   display: inline-flex;
   align-items: center;
   padding: 2px 7px;
-  border-radius: 5px;
+  border-radius: var(--radius-control);
   font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
+  background: var(--elevated);
+  border: 1px solid var(--border);
   color: var(--text-secondary);
 }
 
 .badge.is-ok {
   background: var(--ok-bg);
-  border-color: rgba(35, 128, 86, 0.35);
+  border-color: var(--ok-border);
   color: var(--ok-text);
 }
 
 .badge.is-warn {
   background: var(--warn-bg);
-  border-color: rgba(217, 168, 72, 0.35);
-  color: var(--warn-text);
+  border-color: var(--warn-border);
+  color: var(--warning);
 }
 
 /* Switch */
 .switch-input {
   appearance: none;
   position: relative;
-  width: 38px;
-  height: 22px;
-  border-radius: 11px;
-  background: #2b2b34;
-  border: 1px solid var(--border-subtle);
+  width: var(--switch-w);
+  height: var(--switch-h);
+  border-radius: var(--radius-pill);
+  background: var(--switch-off);
+  border: none;
   cursor: pointer;
   flex: 0 0 auto;
   transition: background-color 0.14s ease;
@@ -711,28 +680,27 @@ select.input option::checkmark {
 .switch-input::after {
   content: "";
   position: absolute;
-  top: 2px;
-  left: 2px;
+  top: 3px;
+  left: 3px;
   width: 16px;
   height: 16px;
-  border-radius: 50%;
-  background: #d0d5df;
+  border-radius: var(--radius-pill);
+  background: var(--switch-thumb-off);
   transition: transform 0.14s ease, background-color 0.14s ease;
 }
 
 .switch-input:checked {
-  background: var(--accent-connect);
-  border-color: #348a62;
+  background: var(--switch-on);
 }
 
 .switch-input:checked::after {
   transform: translateX(16px);
-  background: #f4f7fb;
+  background: var(--on-filled);
 }
 
 .switch-input:focus-visible {
-  outline: 2px solid var(--accent-primary);
-  outline-offset: 2px;
+  outline: var(--focus-ring-width) solid var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
 }
 
 /* Connect Tab */
@@ -777,17 +745,16 @@ select.input option::checkmark {
   min-height: 92px;
   height: 100%;
   padding: 13px 15px;
-  border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  border-radius: var(--radius-surface);
+  border: none;
+  background: var(--surface);
   text-align: left;
   cursor: pointer;
-  transition: background-color 0.12s ease, border-color 0.12s ease;
+  transition: background-color 0.12s ease;
 }
 
 .route-card:hover {
-  background: var(--bg-elevated);
-  border-color: var(--border-strong);
+  background: var(--elevated);
 }
 
 .route-label {
@@ -820,15 +787,15 @@ select.input option::checkmark {
   justify-content: space-between;
   gap: 12px;
   padding: 11px 14px;
-  border-radius: 8px;
-  border: 1px solid rgba(217, 168, 72, 0.35);
+  border-radius: var(--radius-surface);
+  border: 1px solid var(--warn-border);
   background: var(--warn-bg);
-  color: var(--warn-text);
+  color: var(--warning);
   font-size: 13px;
 }
 
 .alert-banner.is-err {
-  border-color: rgba(178, 70, 70, 0.45);
+  border-color: var(--danger-border);
   background: var(--danger-bg);
   color: var(--danger-text);
 }
@@ -853,9 +820,8 @@ select.input option::checkmark {
 }
 
 .sub-card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  background: var(--surface);
+  border-radius: var(--radius-surface);
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
@@ -882,22 +848,22 @@ select.input option::checkmark {
   line-height: 1.38;
   color: var(--danger-text);
   padding: 6px 9px;
-  border-radius: 6px;
-  background: rgba(178, 70, 70, 0.1);
-  border: 1px solid rgba(178, 70, 70, 0.25);
+  border-radius: var(--radius-control);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
 }
 
 .progress-track {
   width: 100%;
   height: 4px;
-  border-radius: 2px;
-  background: var(--bg-elevated);
+  border-radius: var(--radius-pill);
+  background: var(--track);
   overflow: hidden;
 }
 
 .progress-fill {
   height: 100%;
-  background: var(--accent-connect);
+  background: var(--success);
 }
 
 .servers-grid {
@@ -914,9 +880,8 @@ select.input option::checkmark {
 }
 
 .server-card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  background: var(--surface);
+  border-radius: var(--radius-surface);
   padding: 11px 13px;
   min-height: 90px;
   height: 100%;
@@ -925,17 +890,15 @@ select.input option::checkmark {
   justify-content: space-between;
   gap: 8px;
   cursor: pointer;
-  transition: background-color 0.12s ease, border-color 0.12s ease;
+  transition: background-color 0.12s ease;
 }
 
 .server-card:hover {
-  background: var(--bg-elevated);
-  border-color: var(--border-strong);
+  background: var(--elevated);
 }
 
 .server-card.is-selected {
-  background: var(--bg-elevated);
-  border-color: var(--accent-primary);
+  background: var(--elevated);
 }
 
 .server-top {
@@ -994,10 +957,10 @@ select.input option::checkmark {
 }
 
 .app-icon-img {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   flex: 0 0 auto;
-  border-radius: 4px;
+  border-radius: var(--radius-control);
 }
 
 .row-actions {
@@ -1031,9 +994,9 @@ select.input option::checkmark {
 }
 
 .log-box {
-  background: var(--bg-muted);
-  border: 1px solid var(--border-subtle);
-  border-radius: 7px;
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
   padding: 10px 12px;
   max-height: 200px;
   overflow: auto;
@@ -1051,13 +1014,13 @@ dialog {
   margin: auto;
   padding: 0;
   border: 1px solid var(--border-strong);
-  border-radius: 10px;
-  background: #18181d;
-  color: var(--text-primary);
-  width: min(540px, calc(100vw - 40px));
+  border-radius: var(--radius-surface);
+  background: var(--modal);
+  color: var(--text);
+  width: min(var(--modal-w), calc(100vw - 40px));
   max-height: calc(100vh - 48px);
   flex-direction: column;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--shadow-modal);
 }
 
 dialog[open] {
@@ -1069,7 +1032,7 @@ dialog:modal {
 }
 
 dialog::backdrop {
-  background: rgba(0, 0, 0, 0.56);
+  background: var(--backdrop);
   overflow: hidden;
   overscroll-behavior: contain;
 }
@@ -1108,24 +1071,23 @@ dialog::backdrop {
 .picker-item {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   width: 100%;
-  padding: 9px 12px;
-  border-radius: 7px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  padding: 9px 14px;
+  border-radius: var(--radius-segment);
+  border: 1px solid transparent;
+  background: var(--surface);
   text-align: left;
   cursor: pointer;
 }
 
 .picker-item:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
+  background: var(--elevated);
 }
 
 .picker-item.is-selected {
-  background: var(--bg-elevated);
-  border-color: var(--accent-primary);
+  background: var(--elevated);
+  border-color: var(--primary);
 }
 
 .dialog-actions {
@@ -1166,24 +1128,22 @@ dialog::backdrop {
   justify-content: space-between;
   width: 100%;
   padding: 11px 14px;
-  border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  border-radius: var(--radius-surface);
+  border: none;
+  background: var(--surface);
   font-size: 13.5px;
   font-weight: 600;
   cursor: pointer;
 }
 
 .collapsible-header:hover {
-  background: var(--bg-elevated);
-  border-color: var(--border-strong);
+  background: var(--elevated);
 }
 
 /* Native <details> accordion for Advanced Settings */
 .adv-details {
-  border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  border-radius: var(--radius-surface);
+  background: var(--surface);
 }
 
 .adv-summary {
@@ -1194,9 +1154,9 @@ dialog::backdrop {
   padding: 12px 14px;
   font-size: 13.5px;
   font-weight: 600;
-  color: var(--text-primary);
+  color: var(--text);
   cursor: pointer;
-  border-radius: 8px;
+  border-radius: var(--radius-surface);
 }
 
 .adv-summary::-webkit-details-marker {
@@ -1288,8 +1248,8 @@ dialog::backdrop {
   justify-content: space-between;
   gap: 10px;
   padding: 8px 10px;
-  border-radius: 7px;
+  border-radius: var(--radius-control);
   background: var(--warn-bg);
-  color: var(--warn-text);
+  color: var(--warning);
   font-size: 12px;
 }

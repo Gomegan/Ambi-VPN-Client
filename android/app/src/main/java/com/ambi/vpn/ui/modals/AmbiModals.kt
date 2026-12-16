@@ -55,7 +55,6 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -83,6 +82,8 @@ import com.ambi.vpn.ui.theme.AmbiSegmentedControl
 import com.ambi.vpn.ui.theme.AmbiSquareIconButton
 import com.ambi.vpn.ui.theme.BadgeTone
 import com.ambi.vpn.ui.theme.CountryCodeFlag
+import com.ambi.vpn.ui.theme.OnestFontFamily
+import com.ambi.vpn.ui.theme.ambiMono
 import com.ambi.vpn.ui.theme.geminiBadgeLabel
 import com.ambi.vpn.ui.theme.isGeminiOk
 import com.ambi.vpn.ui.theme.nodeScanMetrics
@@ -107,7 +108,7 @@ private fun AmbiDialogContainer(
                 .fillMaxWidth()
                 .imePadding()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
-            shape = RoundedCornerShape(AmbiDimens.RadiusDialog),
+            shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
             color = AmbiColors.BgDialog,
             border = BorderStroke(1.dp, AmbiColors.BorderStrong),
         ) {
@@ -240,8 +241,7 @@ fun ServerPickerDialog(
             placeholder = { Text("Поиск по названию или стране…", fontSize = 13.sp) },
             textStyle = TextStyle(
                 fontSize = 13.sp,
-                fontFamily = FontFamily.SansSerif,
-                fontFeatureSettings = "tnum, zero 0",
+                fontFamily = OnestFontFamily,
                 color = AmbiColors.TextPrimary,
             ),
             singleLine = true,
@@ -352,10 +352,8 @@ fun ServerPickerDialog(
                                     text = "$ms мс",
                                     style = TextStyle(
                                         fontSize = 12.sp,
-                                        fontFamily = FontFamily.SansSerif,
                                         fontWeight = FontWeight.Medium,
-                                        fontFeatureSettings = "tnum, zero 0",
-                                    ),
+                                    ).ambiMono(),
                                     color = AmbiColors.OkText,
                                 )
                             }
@@ -470,8 +468,7 @@ fun SubscriptionFormDialog(
                 placeholder = { Text("Из подписки", fontSize = 13.sp) },
                 textStyle = TextStyle(
                     fontSize = 13.sp,
-                    fontFamily = FontFamily.SansSerif,
-                    fontFeatureSettings = "tnum, zero 0",
+                    fontFamily = OnestFontFamily,
                     color = AmbiColors.TextPrimary,
                 ),
                 singleLine = true,
@@ -493,10 +490,8 @@ fun SubscriptionFormDialog(
                     },
                     textStyle = TextStyle(
                         fontSize = 13.sp,
-                        fontFamily = FontFamily.SansSerif,
-                        fontFeatureSettings = "tnum, zero 0",
                         color = AmbiColors.TextPrimary,
-                    ),
+                    ).ambiMono(),
                     maxLines = if (sourceType == "raw") 4 else 2,
                     colors = ambiFieldColors(),
                     shape = RoundedCornerShape(AmbiDimens.RadiusControl),
@@ -550,10 +545,8 @@ fun SubscriptionFormDialog(
                             label = { Text("Свой User-Agent", fontSize = 12.sp) },
                             textStyle = TextStyle(
                                 fontSize = 13.sp,
-                                fontFamily = FontFamily.SansSerif,
-                                fontFeatureSettings = "tnum, zero 0",
                                 color = AmbiColors.TextPrimary,
-                            ),
+                            ).ambiMono(),
                             singleLine = true,
                             colors = ambiFieldColors(),
                             shape = RoundedCornerShape(AmbiDimens.RadiusControl),
@@ -604,14 +597,14 @@ fun SubscriptionFormDialog(
                     },
                     enabled = !isSaving,
                     shape = RoundedCornerShape(AmbiDimens.RadiusControl),
-                    border = BorderStroke(1.dp, AmbiColors.BorderPrimaryBtn),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary),
+                    border = BorderStroke(1.dp, AmbiColors.AccentPrimary),
+                    colors = ButtonDefaults.buttonColors(containerColor = AmbiColors.AccentPrimary, contentColor = AmbiColors.OnFilled),
                 ) {
                     if (isSaving) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
-                            color = Color.White,
+                            color = AmbiColors.OnFilled,
                         )
                         Spacer(Modifier.width(8.dp))
                     }
@@ -723,8 +716,7 @@ fun InstalledAppsPickerDialog(
             placeholder = { Text("Поиск приложения или пакета…", fontSize = 13.sp) },
             textStyle = TextStyle(
                 fontSize = 13.sp,
-                fontFamily = FontFamily.SansSerif,
-                fontFeatureSettings = "tnum, zero 0",
+                fontFamily = OnestFontFamily,
                 color = AmbiColors.TextPrimary,
             ),
             singleLine = true,
@@ -866,11 +858,7 @@ private fun AppPickerRow(
             )
             Text(
                 text = app.packageName,
-                style = TextStyle(
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.SansSerif,
-                    fontFeatureSettings = "tnum, zero 0",
-                ),
+                style = TextStyle(fontSize = 11.5.sp).ambiMono(),
                 color = AmbiColors.TextSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1004,11 +992,7 @@ fun LicensesDialog(
         ) {
             Text(
                 text = contentText,
-                style = TextStyle(
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontFeatureSettings = "zero 0",
-                ),
+                style = TextStyle(fontSize = 11.5.sp).ambiMono(),
                 color = AmbiColors.TextSecondary,
             )
         }

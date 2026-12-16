@@ -31,7 +31,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,6 +53,8 @@ import com.ambi.vpn.ui.theme.AmbiSectionLabel
 import com.ambi.vpn.ui.theme.AmbiSegmentedControl
 import com.ambi.vpn.ui.theme.AmbiSwitch
 import com.ambi.vpn.ui.theme.MascotState
+import com.ambi.vpn.ui.theme.OnestFontFamily
+import com.ambi.vpn.ui.theme.ambiMono
 import com.ambi.vpn.ui.theme.formatDateShort
 
 private enum class DiagLogTab {
@@ -174,11 +175,7 @@ fun SettingsScreen(
                     Text("Базы российских сайтов", fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
                     Text(
                         text = geoDate,
-                        style = TextStyle(
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.SansSerif,
-                            fontFeatureSettings = "tnum, zero 0",
-                        ),
+                        style = TextStyle(fontSize = 12.sp).ambiMono(),
                         color = AmbiColors.TextSecondary,
                     )
                 }
@@ -314,19 +311,13 @@ fun SettingsScreen(
                             placeholder = {
                                 Text(
                                     text = "77.88.8.8",
-                                    style = TextStyle(
-                                        fontSize = 13.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontFeatureSettings = "tnum, zero 0",
-                                    ),
+                                    style = TextStyle(fontSize = 13.sp).ambiMono(),
                                 )
                             },
                             textStyle = TextStyle(
                                 fontSize = 13.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontFeatureSettings = "tnum, zero 0",
                                 color = AmbiColors.TextPrimary,
-                            ),
+                            ).ambiMono(),
                             singleLine = true,
                             colors = ambiFieldColors(),
                             shape = RoundedCornerShape(AmbiDimens.RadiusControl),
@@ -353,10 +344,8 @@ fun SettingsScreen(
                         onValueChange = { hwidInput = it },
                         textStyle = TextStyle(
                             fontSize = 12.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontFeatureSettings = "tnum, zero 0",
                             color = AmbiColors.TextPrimary,
-                        ),
+                        ).ambiMono(),
                         singleLine = true,
                         colors = ambiFieldColors(),
                         shape = RoundedCornerShape(AmbiDimens.RadiusControl),
@@ -570,11 +559,7 @@ fun SettingsScreen(
                         ) {
                             Text(
                                 text = activeLogText,
-                                style = TextStyle(
-                                    fontSize = 11.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontFeatureSettings = "zero 0",
-                                ),
+                                style = TextStyle(fontSize = 11.5.sp).ambiMono(),
                                 color = AmbiColors.TextSecondary,
                             )
                         }
@@ -604,9 +589,7 @@ fun SettingsScreen(
                             style = TextStyle(
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                fontFamily = FontFamily.SansSerif,
-                                fontFeatureSettings = "tnum, zero 0",
-                            ),
+                            ).ambiMono(),
                             color = AmbiColors.TextPrimary,
                         )
                         Text(
@@ -699,11 +682,7 @@ private fun ProxyCopyRow(
         )
         Text(
             text = value,
-            style = TextStyle(
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                fontFeatureSettings = "tnum, zero 0",
-            ),
+            style = TextStyle(fontSize = 12.sp).ambiMono(),
             color = AmbiColors.TextPrimary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,

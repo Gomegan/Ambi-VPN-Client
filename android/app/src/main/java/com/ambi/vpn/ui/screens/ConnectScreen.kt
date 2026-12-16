@@ -28,10 +28,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,6 +54,7 @@ import com.ambi.vpn.ui.theme.AmbiSegmentedControl
 import com.ambi.vpn.ui.theme.BadgeTone
 import com.ambi.vpn.ui.theme.CountryCodeFlag
 import com.ambi.vpn.ui.theme.MascotState
+import com.ambi.vpn.ui.theme.ambiMono
 import com.ambi.vpn.ui.theme.formatSpeed
 import com.ambi.vpn.ui.theme.geminiBadgeLabel
 import com.ambi.vpn.ui.theme.isGeminiOk
@@ -115,7 +114,7 @@ fun ConnectScreen(
     ) {
         if (!initError.isNullOrBlank()) {
             Surface(
-                shape = RoundedCornerShape(AmbiDimens.RadiusCard),
+                shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
                 color = AmbiColors.DangerBg,
                 border = BorderStroke(1.dp, AmbiColors.DangerBorder),
                 modifier = Modifier.fillMaxWidth(),
@@ -164,11 +163,7 @@ fun ConnectScreen(
             if (phase == TunnelPhase.CONNECTED) {
                 Text(
                     text = "↓ ${formatSpeed(tunnelState.downBps)}   ↑ ${formatSpeed(tunnelState.upBps)}",
-                    style = TextStyle(
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.SansSerif,
-                        fontFeatureSettings = "tnum, zero 0",
-                    ),
+                    style = TextStyle(fontSize = 13.sp).ambiMono(),
                     color = AmbiColors.OkText,
                 )
             } else if (!tunnelState.lastError.isNullOrBlank()) {
@@ -185,13 +180,9 @@ fun ConnectScreen(
                 onClick = onToggleConnect,
                 enabled = snapshot != null && phase != TunnelPhase.STOPPING && phase != TunnelPhase.SCAN_ONLY,
                 shape = RoundedCornerShape(AmbiDimens.RadiusControl),
-                border = BorderStroke(
-                    1.dp,
-                    if (isConnectedOrBusy) AmbiColors.BorderDangerBtn else AmbiColors.BorderConnectBtn,
-                ),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (isConnectedOrBusy) AmbiColors.Danger else AmbiColors.AccentConnect,
-                    contentColor = Color.White,
+                    contentColor = AmbiColors.OnFilled,
                 ),
                 modifier = Modifier
                     .widthIn(min = 220.dp, max = 280.dp)
@@ -331,7 +322,7 @@ fun ConnectScreen(
 
             if (hasStaleScanCache && !snapshot.scan.running) {
                 Surface(
-                    shape = RoundedCornerShape(AmbiDimens.RadiusCard),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
                     color = AmbiColors.AmberBg,
                     border = BorderStroke(1.dp, AmbiColors.AmberBorder),
                     modifier = Modifier.fillMaxWidth(),
@@ -347,7 +338,7 @@ fun ConnectScreen(
 
             if (snapshot.subscriptions.isEmpty()) {
                 Surface(
-                    shape = RoundedCornerShape(AmbiDimens.RadiusCard),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
                     color = AmbiColors.AmberBg,
                     border = BorderStroke(1.dp, AmbiColors.AmberBorder),
                     modifier = Modifier.fillMaxWidth(),
@@ -375,7 +366,7 @@ fun ConnectScreen(
 
             if (snapshot.routePolicy == RoutePolicies.VARIANT_A && snapshot.androidSelectedPackages.isEmpty()) {
                 Surface(
-                    shape = RoundedCornerShape(AmbiDimens.RadiusCard),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
                     color = AmbiColors.AmberBg,
                     border = BorderStroke(1.dp, AmbiColors.AmberBorder),
                     modifier = Modifier.fillMaxWidth(),
@@ -400,7 +391,7 @@ fun ConnectScreen(
                 }
             } else if (appRulesDirty) {
                 Surface(
-                    shape = RoundedCornerShape(AmbiDimens.RadiusCard),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
                     color = AmbiColors.AmberBg,
                     border = BorderStroke(1.dp, AmbiColors.AmberBorder),
                     modifier = Modifier.fillMaxWidth(),
@@ -427,7 +418,7 @@ fun ConnectScreen(
 
             if (snapshot.hasInsecureNodes && !snapshot.allowInsecureTls) {
                 Surface(
-                    shape = RoundedCornerShape(AmbiDimens.RadiusCard),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
                     color = AmbiColors.AmberBg,
                     border = BorderStroke(1.dp, AmbiColors.AmberBorder),
                     modifier = Modifier.fillMaxWidth(),
@@ -515,11 +506,7 @@ private fun RouteSelectionCard(
                         val isNumMetric = subtitle.contains("мс") || subtitle.contains("Мбит")
                         Text(
                             text = subtitle,
-                            style = TextStyle(
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.SansSerif,
-                                fontFeatureSettings = "tnum, zero 0",
-                            ),
+                            style = TextStyle(fontSize = 12.sp).ambiMono(),
                             color = if (isNumMetric) AmbiColors.TextSecondary else AmbiColors.TextMuted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,

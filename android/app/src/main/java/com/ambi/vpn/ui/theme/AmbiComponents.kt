@@ -37,7 +37,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -72,7 +71,7 @@ fun AmbiCard(
         else -> AmbiColors.BgSurface
     }
     val border = if (selected) AmbiColors.BorderAccent else AmbiColors.BorderSubtle
-    val shape = RoundedCornerShape(AmbiDimens.RadiusCard)
+    val shape = RoundedCornerShape(AmbiDimens.RadiusSurface)
     Surface(
         modifier = modifier
             .fillMaxWidth()
@@ -92,7 +91,7 @@ fun AmbiPanelList(
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(AmbiDimens.RadiusCard),
+        shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
         color = AmbiColors.BgSurface,
         border = BorderStroke(1.dp, AmbiColors.BorderSubtle),
     ) {
@@ -136,10 +135,10 @@ fun AmbiButton(
     enabled: Boolean = true,
 ) {
     val (bg, border, fg) = when (kind) {
-        AmbiButtonKind.PRIMARY -> Triple(AmbiColors.AccentPrimary, AmbiColors.BorderPrimaryBtn, Color.White)
-        AmbiButtonKind.CONNECT -> Triple(AmbiColors.AccentConnect, AmbiColors.BorderConnectBtn, Color.White)
-        AmbiButtonKind.DANGER -> Triple(AmbiColors.Danger, AmbiColors.BorderDangerBtn, Color.White)
-        AmbiButtonKind.SECONDARY -> Triple(AmbiColors.BgElevated, AmbiColors.BorderSubtle, AmbiColors.TextPrimary)
+        AmbiButtonKind.PRIMARY -> Triple(AmbiColors.AccentPrimary, AmbiColors.AccentPrimary, AmbiColors.OnFilled)
+        AmbiButtonKind.CONNECT -> Triple(AmbiColors.AccentConnect, AmbiColors.AccentConnect, AmbiColors.OnFilled)
+        AmbiButtonKind.DANGER -> Triple(AmbiColors.Danger, AmbiColors.Danger, AmbiColors.OnFilled)
+        AmbiButtonKind.SECONDARY -> Triple(AmbiColors.BgElevated, AmbiColors.BorderStrong, AmbiColors.TextPrimary)
     }
     val shape = RoundedCornerShape(AmbiDimens.RadiusControl)
     val padV = if (compact) 6.dp else 9.dp
@@ -194,7 +193,7 @@ fun AmbiSquareIconButton(
             modifier = Modifier.size(AmbiDimens.SquareBtnSize),
             shape = shape,
             color = AmbiColors.BgElevated,
-            border = BorderStroke(1.dp, if (isDanger) AmbiColors.DangerBorder else AmbiColors.BorderSubtle),
+            border = BorderStroke(1.dp, if (isDanger) AmbiColors.DangerBorder else AmbiColors.BorderStrong),
         ) {
             Box(contentAlignment = Alignment.Center) {
                 icon()
@@ -217,7 +216,7 @@ fun AmbiBadge(
     }
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(AmbiDimens.RadiusBadge),
+        shape = RoundedCornerShape(AmbiDimens.RadiusControl),
         color = bg,
         border = BorderStroke(1.dp, border),
     ) {
@@ -229,7 +228,7 @@ fun AmbiBadge(
             color = fg,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum, zero 0"),
+            style = TextStyle().ambiMono(),
         )
     }
 }
@@ -259,7 +258,7 @@ fun AmbiFilterPill(
             fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
             color = fg,
             maxLines = 1,
-            style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum, zero 0"),
+            style = TextStyle(fontFamily = OnestFontFamily),
         )
     }
 }
@@ -271,8 +270,8 @@ fun <T> AmbiSegmentedControl(
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val trackShape = RoundedCornerShape(AmbiDimens.RadiusSegmentedTrack)
-    val itemShape = RoundedCornerShape(AmbiDimens.RadiusSegmentedItem)
+    val trackShape = RoundedCornerShape(AmbiDimens.RadiusSegment)
+    val itemShape = RoundedCornerShape(AmbiDimens.RadiusControl)
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -295,10 +294,9 @@ fun <T> AmbiSegmentedControl(
                 Text(
                     text = label,
                     style = TextStyle(
-                        fontFamily = FontFamily.SansSerif,
+                        fontFamily = OnestFontFamily,
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.Medium,
-                        fontFeatureSettings = "tnum, zero 0",
                         platformStyle = PlatformTextStyle(includeFontPadding = false),
                     ),
                     color = if (isSelected) AmbiColors.TextPrimary else AmbiColors.TextSecondary,
@@ -317,9 +315,9 @@ fun AmbiSwitch(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
-    val trackBg = if (checked) AmbiColors.AccentConnect else AmbiColors.SwitchOffTrack
-    val trackBorder = if (checked) AmbiColors.AccentConnect else AmbiColors.BorderSubtle
-    val thumbColor = if (checked) Color.White else AmbiColors.TextSecondary
+    val trackBg = if (checked) AmbiColors.AccentSwitchOn else AmbiColors.SwitchOffTrack
+    val thumbColor = if (checked) AmbiColors.OnFilled else AmbiColors.SwitchOffThumb
+    val pillShape = RoundedCornerShape(AmbiDimens.RadiusPill)
     Box(
         modifier = modifier
             .defaultMinSize(minWidth = AmbiDimens.MinTouchTarget, minHeight = AmbiDimens.MinTouchTarget)
@@ -334,18 +332,17 @@ fun AmbiSwitch(
     ) {
         Box(
             modifier = Modifier
-                .size(width = 42.dp, height = 24.dp)
-                .clip(CircleShape)
-                .background(if (enabled) trackBg else trackBg.copy(alpha = 0.5f), CircleShape)
-                .border(1.dp, trackBorder, CircleShape)
+                .size(width = AmbiDimens.SwitchWidth, height = AmbiDimens.SwitchHeight)
+                .clip(pillShape)
+                .background(if (enabled) trackBg else trackBg.copy(alpha = 0.5f), pillShape)
                 .padding(horizontal = 3.dp),
             contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
         ) {
             Box(
                 modifier = Modifier
-                    .size(18.dp)
-                    .clip(CircleShape)
-                    .background(if (enabled) thumbColor else thumbColor.copy(alpha = 0.55f), CircleShape),
+                    .size(AmbiDimens.SwitchThumbSize)
+                    .clip(pillShape)
+                    .background(if (enabled) thumbColor else thumbColor.copy(alpha = 0.55f), pillShape),
             )
         }
     }
@@ -359,22 +356,22 @@ fun AmbiMascotCanvas(
     height: Dp = 54.dp,
 ) {
     val gillColor = when (state) {
-        MascotState.OFF -> Color(0xFF60646E)
-        MascotState.NORMAL -> Color(0xFFD47A74)
-        MascotState.BYPASS -> Color(0xFFD49B54)
+        MascotState.OFF -> AmbiColors.MascotGillOff
+        MascotState.NORMAL -> AmbiColors.MascotGillOn
+        MascotState.BYPASS -> AmbiColors.MascotGillBypass
     }
     val headColor = when (state) {
-        MascotState.OFF -> Color(0xFFC8CCD4)
-        MascotState.NORMAL, MascotState.BYPASS -> Color(0xFFE6E8EC)
+        MascotState.OFF -> AmbiColors.MascotBodyOff
+        MascotState.NORMAL, MascotState.BYPASS -> AmbiColors.MascotBody
     }
 
-    // Exact proportions from crates/ambi-ui/src/icons.rs (viewBox 38 112 436 296)
+    // Exact proportions from crates/ambi-ui/src/icons.rs (viewBox 48 48 416 416)
     Canvas(modifier = modifier.size(width = width, height = height)) {
         val w = size.width
         val h = size.height
-        fun sx(v: Float) = ((v - 38f) / 436f) * w
-        fun sy(v: Float) = ((v - 112f) / 296f) * h
-        val gillStroke = (46f / 436f) * w
+        fun sx(v: Float) = ((v - 48f) / 416f) * w
+        fun sy(v: Float) = ((v - 48f) / 416f) * h
+        val gillStroke = (50f / 416f) * w
 
         fun gill(x1: Float, y1: Float, x2: Float, y2: Float) {
             drawLine(
@@ -403,25 +400,25 @@ fun AmbiMascotCanvas(
         }
         drawPath(path = headPath, color = headColor)
 
-        val eyeColor = Color(0xFF18181C)
+        val eyeColor = AmbiColors.MascotEyes
         if (state == MascotState.OFF) {
-            val sleepStroke = (14f / 436f) * w
+            val sleepStroke = (20f / 416f) * w
             drawLine(
                 color = eyeColor,
-                start = Offset(sx(168f), sy(272f)),
-                end = Offset(sx(208f), sy(272f)),
+                start = Offset(sx(162f), sy(272f)),
+                end = Offset(sx(214f), sy(272f)),
                 strokeWidth = sleepStroke,
                 cap = StrokeCap.Round,
             )
             drawLine(
                 color = eyeColor,
-                start = Offset(sx(304f), sy(272f)),
-                end = Offset(sx(344f), sy(272f)),
+                start = Offset(sx(298f), sy(272f)),
+                end = Offset(sx(350f), sy(272f)),
                 strokeWidth = sleepStroke,
                 cap = StrokeCap.Round,
             )
         } else {
-            val eyeR = (18f / 436f) * w
+            val eyeR = (22f / 416f) * w
             drawCircle(color = eyeColor, radius = eyeR, center = Offset(sx(188f), sy(272f)))
             drawCircle(color = eyeColor, radius = eyeR, center = Offset(sx(324f), sy(272f)))
         }
@@ -499,7 +496,7 @@ fun CountryCodeFlag(
             modifier = modifier
                 .size(size)
                 .clip(CircleShape)
-                .border(0.5.dp, Color(0x14FFFFFF), CircleShape),
+                .border(0.5.dp, AmbiColors.FlagBorder, CircleShape),
         )
         return
     }
@@ -526,10 +523,8 @@ fun CountryCodeFlag(
             style = TextStyle(
                 fontSize = 8.5.sp,
                 fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.SansSerif,
-                fontFeatureSettings = "tnum, zero 0",
                 platformStyle = PlatformTextStyle(includeFontPadding = false),
-            ),
+            ).ambiMono(),
             color = AmbiColors.TextSecondary,
             maxLines = 1,
         )

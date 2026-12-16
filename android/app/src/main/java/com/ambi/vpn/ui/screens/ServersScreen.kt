@@ -39,7 +39,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -62,6 +61,8 @@ import com.ambi.vpn.ui.theme.AmbiFilterPill
 import com.ambi.vpn.ui.theme.AmbiSquareIconButton
 import com.ambi.vpn.ui.theme.BadgeTone
 import com.ambi.vpn.ui.theme.CountryCodeFlag
+import com.ambi.vpn.ui.theme.OnestFontFamily
+import com.ambi.vpn.ui.theme.ambiMono
 import com.ambi.vpn.ui.theme.formatBytes
 import com.ambi.vpn.ui.theme.formatDateShort
 import com.ambi.vpn.ui.theme.geminiBadgeLabel
@@ -241,11 +242,7 @@ fun ServersScreen(
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 text = "${scan.completed}/${scan.total}",
-                                style = TextStyle(
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.SansSerif,
-                                    fontFeatureSettings = "tnum, zero 0",
-                                ),
+                                style = TextStyle(fontSize = 12.sp).ambiMono(),
                                 color = AmbiColors.TextSecondary,
                             )
                         }
@@ -254,7 +251,7 @@ fun ServersScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(4.dp)
-                                .clip(RoundedCornerShape(3.dp)),
+                                .clip(RoundedCornerShape(AmbiDimens.RadiusPill)),
                             color = AmbiColors.AccentConnect,
                             trackColor = AmbiColors.BgElevated,
                         )
@@ -277,8 +274,7 @@ fun ServersScreen(
                         style = TextStyle(
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            fontFamily = FontFamily.SansSerif,
-                            fontFeatureSettings = "tnum, zero 0",
+                            fontFamily = OnestFontFamily,
                         ),
                         color = AmbiColors.TextPrimary,
                         modifier = Modifier.weight(1f),
@@ -333,8 +329,7 @@ fun ServersScreen(
                     placeholder = { Text("Поиск сервера или страны…", fontSize = 13.sp) },
                     textStyle = TextStyle(
                         fontSize = 13.sp,
-                        fontFamily = FontFamily.SansSerif,
-                        fontFeatureSettings = "tnum, zero 0",
+                        fontFamily = OnestFontFamily,
                         color = AmbiColors.TextPrimary,
                     ),
                     singleLine = true,
@@ -537,11 +532,7 @@ private fun SubscriptionCard(
             val updatedSuffix = sub.updatedAt?.let { " · обновлена ${formatDateShort(it)}" }.orEmpty()
             Text(
                 text = "${pluralNodesRu(sub.nodeCount)}$updatedSuffix",
-                style = TextStyle(
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.SansSerif,
-                    fontFeatureSettings = "tnum, zero 0",
-                ),
+                style = TextStyle(fontSize = 12.sp).ambiMono(),
                 color = AmbiColors.TextSecondary,
             )
 
@@ -558,21 +549,13 @@ private fun SubscriptionCard(
                 ) {
                     Text(
                         text = leftTxt,
-                        style = TextStyle(
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.SansSerif,
-                            fontFeatureSettings = "tnum, zero 0",
-                        ),
+                        style = TextStyle(fontSize = 12.sp).ambiMono(),
                         color = AmbiColors.TextSecondary,
                     )
                     q.expireAt?.let { exp ->
                         Text(
                             text = "До ${formatDateShort(exp)}",
-                            style = TextStyle(
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.SansSerif,
-                                fontFeatureSettings = "tnum, zero 0",
-                            ),
+                            style = TextStyle(fontSize = 12.sp).ambiMono(),
                             color = AmbiColors.TextSecondary,
                         )
                     }
@@ -584,7 +567,7 @@ private fun SubscriptionCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(4.dp)
-                            .clip(RoundedCornerShape(3.dp)),
+                            .clip(RoundedCornerShape(AmbiDimens.RadiusPill)),
                         color = AmbiColors.AccentPrimary,
                         trackColor = AmbiColors.BgElevated,
                     )
@@ -594,7 +577,7 @@ private fun SubscriptionCard(
             if (!sub.lastError.isNullOrBlank()) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(6.dp),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusControl),
                     color = AmbiColors.DangerBg,
                     border = BorderStroke(1.dp, AmbiColors.DangerBorder),
                 ) {
@@ -703,10 +686,8 @@ private fun ServerCard(
                             text = "${metrics.ttfbMs} мс",
                             style = TextStyle(
                                 fontSize = 12.sp,
-                                fontFamily = FontFamily.SansSerif,
                                 fontWeight = FontWeight.Medium,
-                                fontFeatureSettings = "tnum, zero 0",
-                            ),
+                            ).ambiMono(),
                             color = AmbiColors.OkText,
                         )
                     }
@@ -719,11 +700,7 @@ private fun ServerCard(
                     else -> {
                         Text(
                             text = "— мс",
-                            style = TextStyle(
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.SansSerif,
-                                fontFeatureSettings = "tnum, zero 0",
-                            ),
+                            style = TextStyle(fontSize = 12.sp).ambiMono(),
                             color = AmbiColors.TextMuted,
                         )
                     }
@@ -734,10 +711,8 @@ private fun ServerCard(
                         text = "· ${String.format(Locale.US, "%.1f", mbps)} Мбит/с",
                         style = TextStyle(
                             fontSize = 12.sp,
-                            fontFamily = FontFamily.SansSerif,
                             fontWeight = FontWeight.Medium,
-                            fontFeatureSettings = "tnum, zero 0",
-                        ),
+                        ).ambiMono(),
                         color = AmbiColors.SpeedBlue,
                     )
                 }

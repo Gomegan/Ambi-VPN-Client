@@ -38,7 +38,6 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -60,6 +59,7 @@ import com.ambi.vpn.ui.theme.AmbiPanelDivider
 import com.ambi.vpn.ui.theme.AmbiPanelList
 import com.ambi.vpn.ui.theme.AmbiSegmentedControl
 import com.ambi.vpn.ui.theme.AmbiSquareIconButton
+import com.ambi.vpn.ui.theme.ambiMono
 
 private enum class AppsSubTab {
     APPS,
@@ -333,7 +333,7 @@ private fun AppsSubTabContent(
         if (appRulesDirty) {
             item {
                 Surface(
-                    shape = RoundedCornerShape(AmbiDimens.RadiusCard),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
                     color = AmbiColors.AmberBg,
                     border = BorderStroke(1.dp, AmbiColors.AmberBorder),
                     modifier = Modifier.fillMaxWidth(),
@@ -467,12 +467,8 @@ private fun SelectedPackageRow(
             }
             Text(
                 text = subtitle,
-                style = TextStyle(
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.SansSerif,
-                    fontFeatureSettings = "tnum, zero 0",
-                ),
-                color = AmbiColors.TextSecondary,
+                style = TextStyle(fontSize = 12.sp).ambiMono(),
+                color = AmbiColors.TextMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -551,10 +547,8 @@ private fun DomainsSubTabContent(
                     placeholder = { Text("Например, chatgpt.com", fontSize = 13.sp) },
                     textStyle = TextStyle(
                         fontSize = 13.sp,
-                        fontFamily = FontFamily.SansSerif,
-                        fontFeatureSettings = "tnum, zero 0",
                         color = AmbiColors.TextPrimary,
-                    ),
+                    ).ambiMono(),
                     singleLine = true,
                     colors = ambiFieldColors(),
                     shape = RoundedCornerShape(AmbiDimens.RadiusControl),
@@ -576,11 +570,7 @@ private fun DomainsSubTabContent(
             ) {
                 Text(
                     text = "Правил в списке: ${domains.size}",
-                    style = TextStyle(
-                        fontSize = 12.5.sp,
-                        fontFamily = FontFamily.SansSerif,
-                        fontFeatureSettings = "tnum, zero 0",
-                    ),
+                    fontSize = 12.5.sp,
                     color = AmbiColors.TextSecondary,
                 )
                 AmbiButton(
@@ -616,11 +606,7 @@ private fun DomainsSubTabContent(
                         ) {
                             Text(
                                 text = domain,
-                                style = TextStyle(
-                                    fontSize = 13.sp,
-                                    fontFamily = FontFamily.SansSerif,
-                                    fontFeatureSettings = "tnum, zero 0",
-                                ),
+                                style = TextStyle(fontSize = 13.sp).ambiMono(),
                                 color = AmbiColors.TextPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,

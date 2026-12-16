@@ -3,6 +3,7 @@
 mod app_icons;
 mod controller;
 mod flags;
+mod fonts;
 mod icons;
 mod platform;
 mod win32_tray;
@@ -32,6 +33,7 @@ use controller::{
     ResolvedRoutesCache, SharedApp, APP_VERSION,
 };
 use flags::flag_svg_bytes;
+use fonts::font_woff2_bytes;
 use icons::{mascot_svg_bytes, MascotState, APP_DEFAULT_SVG};
 use platform::{
     acquire_single_instance, apply_win32_chrome_to_tao_window, extract_deeplink_from_args,
@@ -60,6 +62,7 @@ use wry::http::{header::CONTENT_TYPE, Response, StatusCode};
 use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
+const TOKENS_CSS: &str = include_str!("../web/tokens.css");
 const APP_CSS: &str = include_str!("../web/app.css");
 const APP_JS: &str = include_str!("../web/app.js");
 
@@ -181,7 +184,7 @@ fn build_http_response(
         .header("X-Content-Type-Options", "nosniff")
         .header(
             "Content-Security-Policy",
-            "default-src 'self' http://ambi.localhost; img-src 'self' http://ambi.localhost data:; style-src 'self' http://ambi.localhost 'unsafe-inline'; script-src 'self' http://ambi.localhost; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            "default-src 'self' http://ambi.localhost; font-src 'self' http://ambi.localhost; img-src 'self' http://ambi.localhost data:; style-src 'self' http://ambi.localhost 'unsafe-inline'; script-src 'self' http://ambi.localhost; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
         )
         .body(body)
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"")))
@@ -219,12 +222,25 @@ fn handle_custom_protocol(
             Cow::Borrowed(INDEX_HTML.as_bytes()),
         );
     }
+    if path == "/tokens.css" {
+        return build_http_response(
+            StatusCode::OK,
+            "text/css; charset=utf-8",
+            Cow::Borrowed(TOKENS_CSS.as_bytes()),
+        );
+    }
     if path == "/app.css" {
         return build_http_response(
             StatusCode::OK,
             "text/css; charset=utf-8",
             Cow::Borrowed(APP_CSS.as_bytes()),
         );
+    }
+    if let Some(font_name) = path.strip_prefix("/fonts/") {
+        if let Some(bytes) = font_woff2_bytes(font_name) {
+            return build_http_response(StatusCode::OK, "font/woff2", Cow::Borrowed(bytes));
+        }
+        return build_http_response(StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(b"Not Found"));
     }
     if path == "/app.js" {
         return build_http_response(

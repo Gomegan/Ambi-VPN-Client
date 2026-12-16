@@ -585,7 +585,7 @@ private fun AmbiAppShell(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 6.dp),
-                        shape = RoundedCornerShape(AmbiDimens.RadiusCard),
+                        shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
                         color = AmbiColors.BgSurface,
                         border = BorderStroke(1.dp, AmbiColors.BorderAccent),
                     ) {
@@ -884,7 +884,7 @@ private fun AmbiAppShell(
                             toastTimerJob?.cancel()
                             toastMessage = null
                         },
-                    shape = RoundedCornerShape(AmbiDimens.RadiusToast),
+                    shape = RoundedCornerShape(AmbiDimens.RadiusSegment),
                     color = AmbiColors.BgToast,
                     border = BorderStroke(
                         1.dp,
@@ -1229,27 +1229,28 @@ private fun AmbiToastIcon(isError: Boolean) {
         val h = size.height
         drawCircle(color = if (isError) AmbiColors.ToastErrIcon else AmbiColors.ToastInfoIcon)
         val stroke = w * 0.115f
+        val iconFg = AmbiColors.OnFilled
         if (isError) {
             drawLine(
-                color = Color.White,
+                color = iconFg,
                 start = Offset(w * 0.5f, h * 0.27f),
                 end = Offset(w * 0.5f, h * 0.57f),
                 strokeWidth = stroke,
                 cap = StrokeCap.Round,
             )
             drawCircle(
-                color = Color.White,
+                color = iconFg,
                 radius = w * 0.068f,
                 center = Offset(w * 0.5f, h * 0.72f),
             )
         } else {
             drawCircle(
-                color = Color.White,
+                color = iconFg,
                 radius = w * 0.068f,
                 center = Offset(w * 0.5f, h * 0.28f),
             )
             drawLine(
-                color = Color.White,
+                color = iconFg,
                 start = Offset(w * 0.5f, h * 0.44f),
                 end = Offset(w * 0.5f, h * 0.72f),
                 strokeWidth = stroke,
