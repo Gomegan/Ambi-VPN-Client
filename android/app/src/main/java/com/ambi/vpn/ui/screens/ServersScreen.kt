@@ -171,16 +171,16 @@ fun ServersScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
             Text(
                 text = "Серверы и подписки",
-                fontSize = 24.sp,
-                lineHeight = 30.sp,
+                fontSize = 20.sp,
+                lineHeight = 25.sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.24).sp,
+                letterSpacing = (-0.20).sp,
                 color = AmbiColors.TextPrimary,
             )
         }
@@ -270,7 +270,7 @@ fun ServersScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { subsExpanded = !subsExpanded }
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -280,7 +280,7 @@ fun ServersScreen(
                                 append(snapshot.subscriptions.size.toString())
                             }
                         },
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = AmbiColors.TextPrimary,
                         modifier = Modifier.weight(1f),
@@ -463,8 +463,8 @@ private fun SubscriptionRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -474,11 +474,11 @@ private fun SubscriptionRow(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     Text(
                         text = sub.name,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = AmbiColors.TextPrimary,
                         maxLines = 1,
@@ -487,7 +487,7 @@ private fun SubscriptionRow(
                     if (sub.priority == SubscriptionPriorities.RESERVE) {
                         Text(
                             text = "резерв",
-                            style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium).ambiMono(),
+                            style = TextStyle(fontSize = 11.5.sp, fontWeight = FontWeight.Medium).ambiMono(),
                             color = AmbiColors.AmberText,
                         )
                     }
@@ -495,7 +495,7 @@ private fun SubscriptionRow(
                 val updatedSuffix = sub.updatedAt?.let { " · обновлена ${formatDateShort(it)}" }.orEmpty()
                 Text(
                     text = "${pluralNodesRu(sub.nodeCount)}$updatedSuffix",
-                    fontSize = 12.5.sp,
+                    fontSize = 12.sp,
                     color = AmbiColors.TextMuted,
                 )
             }
@@ -625,24 +625,24 @@ private fun ServerTableRow(
             .defaultMinSize(minHeight = AmbiDimens.RowMinHeight)
             .background(if (active) AmbiColors.BgElevated else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
         CountryCodeFlag(
             countryCode = node.countryCode,
             isAi = (node.role == NodeRoles.AI_US),
-            size = 26.dp,
+            size = 22.dp,
         )
 
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = node.displayName,
-                    fontSize = 14.5.sp,
+                    fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = AmbiColors.TextPrimary,
                     maxLines = 1,
@@ -664,14 +664,14 @@ private fun ServerTableRow(
                     withStyle(
                         SpanStyle(
                             fontFamily = com.ambi.vpn.ui.theme.JetBrainsMonoFontFamily,
-                            fontSize = 11.5.sp,
+                            fontSize = 11.sp,
                         ),
                     ) {
                         append(node.protocol.uppercase())
                     }
                     if (node.needsXrayBridge) append(" · Xray")
                 },
-                fontSize = 12.sp,
+                fontSize = 11.5.sp,
                 color = AmbiColors.TextMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -679,7 +679,7 @@ private fun ServerTableRow(
 
             Text(
                 text = roleOrIssue,
-                fontSize = 12.sp,
+                fontSize = 11.5.sp,
                 color = if (hasProblem) AmbiColors.AmberText else AmbiColors.TextMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -688,17 +688,17 @@ private fun ServerTableRow(
 
         Column(
             horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             Text(
                 text = speedStr,
-                style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium).ambiMono(),
+                style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium).ambiMono(),
                 color = AmbiColors.TextPrimary,
                 textAlign = TextAlign.End,
             )
             Text(
                 text = pingStr,
-                style = TextStyle(fontSize = 12.sp).ambiMono(),
+                style = TextStyle(fontSize = 11.5.sp).ambiMono(),
                 color = AmbiColors.TextSecondary,
                 textAlign = TextAlign.End,
             )

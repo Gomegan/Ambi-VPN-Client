@@ -98,16 +98,16 @@ object AmbiDimens {
     val RadiusSurface = 12.dp
     val RadiusPill = 999.dp
 
-    val SwitchWidth = 38.dp
-    val SwitchHeight = 22.dp
-    val SwitchThumbSize = 16.dp
-    val SquareBtnSize = 36.dp
-    val ButtonHeight = 36.dp
-    val CtaHeight = 52.dp
-    val CtaMinWidth = 220.dp
-    val RowMinHeight = 56.dp
-    val RowLargeHeight = 60.dp
-    val MinTouchTarget = 48.dp
+    val SwitchWidth = 34.dp
+    val SwitchHeight = 20.dp
+    val SwitchThumbSize = 14.dp
+    val SquareBtnSize = 32.dp
+    val ButtonHeight = 32.dp
+    val CtaHeight = 44.dp
+    val CtaMinWidth = 188.dp
+    val RowMinHeight = 46.dp
+    val RowLargeHeight = 50.dp
+    val MinTouchTarget = 44.dp
 }
 
 fun TextStyle.ambiMono(): TextStyle = copy(
@@ -140,59 +140,59 @@ private val AmbiTypography = Typography(
     displaySmall = TextStyle(
         fontFamily = OnestFontFamily,
         fontWeight = FontWeight.Bold,
-        fontSize = 36.sp,
-        lineHeight = 40.sp,
-        letterSpacing = (-0.72).sp,
+        fontSize = 28.sp,
+        lineHeight = 32.sp,
+        letterSpacing = (-0.56).sp,
     ),
     headlineSmall = TextStyle(
         fontFamily = OnestFontFamily,
         fontWeight = FontWeight.Bold,
-        fontSize = 26.sp,
-        lineHeight = 32.sp,
-        letterSpacing = (-0.26).sp,
+        fontSize = 22.sp,
+        lineHeight = 28.sp,
+        letterSpacing = (-0.22).sp,
     ),
     titleLarge = TextStyle(
         fontFamily = OnestFontFamily,
         fontWeight = FontWeight.Bold,
-        fontSize = 24.sp,
-        lineHeight = 30.sp,
-        letterSpacing = (-0.24).sp,
+        fontSize = 20.sp,
+        lineHeight = 25.sp,
+        letterSpacing = (-0.20).sp,
     ),
     titleMedium = TextStyle(
         fontFamily = OnestFontFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 15.sp,
-        lineHeight = 21.sp,
+        fontSize = 14.sp,
+        lineHeight = 19.sp,
     ),
     titleSmall = TextStyle(
         fontFamily = OnestFontFamily,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
-        lineHeight = 19.sp,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
     ),
     bodyLarge = TextStyle(
         fontFamily = OnestFontFamily,
         fontWeight = FontWeight.Normal,
-        fontSize = 15.sp,
-        lineHeight = 21.sp,
-    ),
-    bodyMedium = TextStyle(
-        fontFamily = OnestFontFamily,
-        fontWeight = FontWeight.Normal,
         fontSize = 14.sp,
         lineHeight = 19.sp,
     ),
-    bodySmall = TextStyle(
+    bodyMedium = TextStyle(
         fontFamily = OnestFontFamily,
         fontWeight = FontWeight.Normal,
         fontSize = 13.sp,
         lineHeight = 17.sp,
     ),
+    bodySmall = TextStyle(
+        fontFamily = OnestFontFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+    ),
     labelMedium = TextStyle(
         fontFamily = OnestFontFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
+        fontSize = 11.5.sp,
+        lineHeight = 15.sp,
     ),
 )
 

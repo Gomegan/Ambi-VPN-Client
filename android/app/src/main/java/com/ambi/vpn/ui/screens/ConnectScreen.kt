@@ -119,8 +119,8 @@ fun ConnectScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         if (!initError.isNullOrBlank()) {
             Surface(
@@ -142,23 +142,23 @@ fun ConnectScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 6.dp, bottom = 2.dp),
+                .padding(top = 2.dp, bottom = 0.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             AmbiMascotCanvas(
                 state = mascotState,
-                width = 148.dp,
-                height = 148.dp,
+                width = 116.dp,
+                height = 116.dp,
                 sway = (phase == TunnelPhase.CONNECTED),
             )
 
             Text(
                 text = statusHeadline,
-                fontSize = 34.sp,
-                lineHeight = 38.sp,
+                fontSize = 28.sp,
+                lineHeight = 32.sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.68).sp,
+                letterSpacing = (-0.56).sp,
                 color = AmbiColors.TextPrimary,
             )
 
@@ -169,19 +169,19 @@ fun ConnectScreen(
             if (phase == TunnelPhase.CONNECTED) {
                 Text(
                     text = "↓ ${formatSpeed(tunnelState.downBps)}   ↑ ${formatSpeed(tunnelState.upBps)}",
-                    style = TextStyle(fontSize = 12.5.sp).ambiMono(),
+                    style = TextStyle(fontSize = 11.5.sp).ambiMono(),
                     color = AmbiColors.TextMuted,
                 )
             } else if (!tunnelState.lastError.isNullOrBlank()) {
                 Text(
                     text = tunnelState.lastError,
-                    fontSize = 12.5.sp,
+                    fontSize = 12.sp,
                     color = AmbiColors.DangerText,
                     textAlign = TextAlign.Center,
                 )
             }
 
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(2.dp))
 
             Button(
                 onClick = onToggleConnect,
@@ -192,8 +192,8 @@ fun ConnectScreen(
                     contentColor = AmbiColors.OnFilled,
                 ),
                 modifier = Modifier
-                    .widthIn(min = AmbiDimens.CtaMinWidth, max = 280.dp)
-                    .fillMaxWidth(0.72f)
+                    .widthIn(min = AmbiDimens.CtaMinWidth, max = 250.dp)
+                    .fillMaxWidth(0.66f)
                     .height(AmbiDimens.CtaHeight),
             ) {
                 Text(
@@ -203,7 +203,7 @@ fun ConnectScreen(
                         TunnelPhase.STOPPING -> "Отключение…"
                         else -> "Подключить"
                     },
-                    fontSize = 16.5.sp,
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
@@ -275,7 +275,7 @@ fun ConnectScreen(
             }
 
             // Mode segmented control directly above "Как пойдёт трафик" card
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 AmbiSegmentedControl(
                     items = listOf(
                         RoutePolicies.VARIANT_A to "Только выбранные",
@@ -428,21 +428,21 @@ private fun RouteSelectionRow(
             .fillMaxWidth()
             .defaultMinSize(minHeight = AmbiDimens.RowMinHeight)
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 11.dp),
+            .padding(horizontal = 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        CountryCodeFlag(countryCode = countryCode, isAi = isAi, size = 26.dp)
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        CountryCodeFlag(countryCode = countryCode, isAi = isAi, size = 22.dp)
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
                 text = routeLabel,
-                fontSize = 12.sp,
+                fontSize = 11.5.sp,
                 color = AmbiColors.TextMuted,
                 maxLines = 1,
             )
             Text(
                 text = serverName,
-                fontSize = 15.sp,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = AmbiColors.TextPrimary,
                 maxLines = 1,
@@ -451,7 +451,7 @@ private fun RouteSelectionRow(
         }
         Text(
             text = metricsText,
-            style = if (hasNumericMetrics) TextStyle(fontSize = 12.5.sp).ambiMono() else TextStyle(fontSize = 12.5.sp),
+            style = if (hasNumericMetrics) TextStyle(fontSize = 12.sp).ambiMono() else TextStyle(fontSize = 12.sp),
             color = AmbiColors.TextMuted,
             maxLines = 1,
         )
@@ -459,7 +459,7 @@ private fun RouteSelectionRow(
             painter = painterResource(R.drawable.ic_chevron_right),
             contentDescription = null,
             tint = AmbiColors.TextPrimary,
-            modifier = Modifier.size(16.dp),
+            modifier = Modifier.size(14.dp),
         )
     }
 }
@@ -481,12 +481,12 @@ private fun TrafficSummaryCard(
 
     AmbiCard {
         Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = "Как пойдёт трафик",
-                fontSize = 14.sp,
+                fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = AmbiColors.TextPrimary,
             )
@@ -495,15 +495,15 @@ private fun TrafficSummaryCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(IntrinsicSize.Min),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Column(
                     modifier = Modifier.weight(1.1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = "Через туннель",
-                        fontSize = 12.5.sp,
+                        fontSize = 11.5.sp,
                         color = AmbiColors.TextMuted,
                     )
                     if (isVariantA) {
@@ -517,12 +517,12 @@ private fun TrafficSummaryCard(
                     } else {
                         Text(
                             text = "Всё остальное",
-                            fontSize = 13.5.sp,
+                            fontSize = 12.5.sp,
                             color = AmbiColors.TextPrimary,
                         )
                         Text(
                             text = "кроме исключений",
-                            fontSize = 13.sp,
+                            fontSize = 12.sp,
                             color = AmbiColors.TextMuted,
                         )
                     }
@@ -537,22 +537,22 @@ private fun TrafficSummaryCard(
 
                 Column(
                     modifier = Modifier.weight(0.95f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = if (isVariantA) "Напрямую" else "Напрямую (исключения)",
-                        fontSize = 12.5.sp,
+                        fontSize = 11.5.sp,
                         color = AmbiColors.TextMuted,
                     )
                     if (isVariantA) {
                         Text(
                             text = "Всё остальное",
-                            fontSize = 13.5.sp,
+                            fontSize = 12.5.sp,
                             color = AmbiColors.TextPrimary,
                         )
                         Text(
                             text = if (directSites > 0) "и $directSites сайтов РФ" else "и сайты РФ",
-                            fontSize = 13.sp,
+                            fontSize = 12.sp,
                             color = AmbiColors.TextMuted,
                         )
                     } else {
@@ -586,13 +586,13 @@ private fun SummaryPackageBlock(
     extraSuffix: String?,
 ) {
     if (packages.isEmpty()) {
-        Text(text = emptyTitle, fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
-        Text(text = emptySub, fontSize = 13.sp, color = AmbiColors.TextMuted)
+        Text(text = emptyTitle, fontSize = 12.5.sp, color = AmbiColors.TextPrimary)
+        Text(text = emptySub, fontSize = 12.sp, color = AmbiColors.TextMuted)
         return
     }
 
     val context = LocalContext.current
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         for (pkg in packages.take(3)) {
             var bmp by remember(pkg) { mutableStateOf<ImageBitmap?>(AppIconCache.getCached(pkg)) }
             LaunchedEffect(pkg) {
@@ -602,13 +602,13 @@ private fun SummaryPackageBlock(
             }
             val loaded = bmp
             if (loaded != null) {
-                Image(bitmap = loaded, contentDescription = null, modifier = Modifier.size(20.dp))
+                Image(bitmap = loaded, contentDescription = null, modifier = Modifier.size(18.dp))
             } else {
                 Icon(
                     painter = painterResource(R.drawable.ic_app_default),
                     contentDescription = null,
                     tint = AmbiColors.TextSecondary,
-                    modifier = Modifier.size(20.dp),
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }
@@ -622,7 +622,7 @@ private fun SummaryPackageBlock(
     Column {
         Text(
             text = previewNames.joinToString(", "),
-            fontSize = 13.5.sp,
+            fontSize = 12.5.sp,
             color = AmbiColors.TextPrimary,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
@@ -630,7 +630,7 @@ private fun SummaryPackageBlock(
         if (subParts.isNotEmpty()) {
             Text(
                 text = subParts.joinToString(" · "),
-                fontSize = 12.5.sp,
+                fontSize = 12.sp,
                 color = AmbiColors.TextMuted,
             )
         }

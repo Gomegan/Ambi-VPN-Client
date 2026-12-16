@@ -203,15 +203,15 @@ fun AppsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
             text = "Программы и сайты",
-            fontSize = 24.sp,
-            lineHeight = 30.sp,
+            fontSize = 20.sp,
+            lineHeight = 25.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = (-0.24).sp,
+            letterSpacing = (-0.20).sp,
             color = AmbiColors.TextPrimary,
         )
 
@@ -338,7 +338,7 @@ private fun AppsSubTabContent(
                     } else {
                         "Через туннель пойдут все приложения, кроме исключений"
                     },
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     color = AmbiColors.TextSecondary,
                 )
             }
@@ -375,13 +375,13 @@ private fun AppsSubTabContent(
                             border = BorderStroke(1.dp, AmbiColors.BorderStrong),
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
                                 Text(
                                     text = "Набор",
-                                    fontSize = 13.5.sp,
+                                    fontSize = 12.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = AmbiColors.TextPrimary,
                                 )
@@ -389,7 +389,7 @@ private fun AppsSubTabContent(
                                     painter = painterResource(R.drawable.ic_chevron_down),
                                     contentDescription = null,
                                     tint = AmbiColors.TextPrimary,
-                                    modifier = Modifier.size(13.dp),
+                                    modifier = Modifier.size(12.dp),
                                 )
                             }
                         }
@@ -458,18 +458,18 @@ private fun AppsSubTabContent(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             text = "Выбрано ${currentPackages.size}",
-                            style = TextStyle(fontSize = 12.5.sp).ambiMono(),
+                            style = TextStyle(fontSize = 12.sp).ambiMono(),
                             color = AmbiColors.TextSecondary,
                         )
                         Text(
                             text = if (sortAlpha) "По алфавиту" else "По порядку",
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             color = AmbiColors.TextSecondary,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(AmbiDimens.RadiusControl))
@@ -529,25 +529,25 @@ private fun SelectedPackageRow(
         modifier = Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = AmbiDimens.RowLargeHeight)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         val bmp = icon
         if (bmp != null) {
-            Image(bitmap = bmp, contentDescription = null, modifier = Modifier.size(24.dp))
+            Image(bitmap = bmp, contentDescription = null, modifier = Modifier.size(20.dp))
         } else {
             Icon(
                 painter = painterResource(R.drawable.ic_app_default),
                 contentDescription = null,
                 tint = AmbiColors.TextSecondary,
-                modifier = Modifier.size(24.dp),
+                modifier = Modifier.size(20.dp),
             )
         }
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
                 text = label,
-                fontSize = 14.5.sp,
+                fontSize = 13.5.sp,
                 fontWeight = FontWeight.Medium,
                 color = AmbiColors.TextPrimary,
                 maxLines = 1,
@@ -560,7 +560,7 @@ private fun SelectedPackageRow(
             }
             Text(
                 text = subtitle,
-                style = TextStyle(fontSize = 12.sp).ambiMono(),
+                style = TextStyle(fontSize = 11.5.sp).ambiMono(),
                 color = AmbiColors.TextMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -574,7 +574,7 @@ private fun SelectedPackageRow(
                 painter = painterResource(R.drawable.ic_close_sm),
                 contentDescription = null,
                 tint = AmbiColors.TextPrimary,
-                modifier = Modifier.size(13.dp),
+                modifier = Modifier.size(12.dp),
             )
         }
     }
@@ -692,13 +692,13 @@ private fun DomainsSubTabContent(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 9.dp),
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
                                 text = domain,
-                                style = TextStyle(fontSize = 13.sp).ambiMono(),
+                                style = TextStyle(fontSize = 12.5.sp).ambiMono(),
                                 color = AmbiColors.TextPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -712,7 +712,7 @@ private fun DomainsSubTabContent(
                                     painter = painterResource(R.drawable.ic_close_sm),
                                     contentDescription = null,
                                     tint = AmbiColors.TextPrimary,
-                                    modifier = Modifier.size(13.dp),
+                                    modifier = Modifier.size(12.dp),
                                 )
                             }
                         }

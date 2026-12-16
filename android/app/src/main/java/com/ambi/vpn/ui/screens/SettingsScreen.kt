@@ -118,15 +118,15 @@ fun SettingsScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
             text = "Настройки",
-            fontSize = 24.sp,
-            lineHeight = 30.sp,
+            fontSize = 20.sp,
+            lineHeight = 25.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = (-0.24).sp,
+            letterSpacing = (-0.20).sp,
             color = AmbiColors.TextPrimary,
         )
 
@@ -152,10 +152,10 @@ fun SettingsScreen(
             AmbiPanelDivider()
 
             Column(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                Text("Интервал обновления", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = AmbiColors.TextPrimary)
+                Text("Интервал обновления", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = AmbiColors.TextPrimary)
                 AmbiSegmentedControl(
                     items = listOf(6 to "6 ч", 12 to "12 ч", 24 to "24 ч", 72 to "72 ч"),
                     selected = snapshot.subUpdateIntervalHours,
@@ -172,15 +172,15 @@ fun SettingsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Базы российских сайтов", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = AmbiColors.TextPrimary)
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text("Базы российских сайтов", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = AmbiColors.TextPrimary)
                     Text(
                         text = geoDate,
-                        style = TextStyle(fontSize = 12.5.sp).ambiMono(),
+                        style = TextStyle(fontSize = 12.sp).ambiMono(),
                         color = AmbiColors.TextMuted,
                     )
                 }
@@ -197,13 +197,13 @@ fun SettingsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Резервная копия", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = AmbiColors.TextPrimary)
-                    Text("Программы, домены, роли серверов", fontSize = 12.5.sp, color = AmbiColors.TextMuted)
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text("Резервная копия", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = AmbiColors.TextPrimary)
+                    Text("Программы, домены, роли серверов", fontSize = 12.sp, color = AmbiColors.TextMuted)
                 }
                 AmbiButton(
                     text = "Экспорт",
@@ -457,11 +457,11 @@ fun SettingsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
                         text = buildAnnotatedString {
                             append("Ambi ")
@@ -469,13 +469,13 @@ fun SettingsScreen(
                                 append(BuildConfig.VERSION_NAME)
                             }
                         },
-                        fontSize = 14.5.sp,
+                        fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = AmbiColors.TextPrimary,
                     )
                     Text(
                         text = versionSub,
-                        fontSize = 12.5.sp,
+                        fontSize = 12.sp,
                         color = AmbiColors.TextMuted,
                     )
                 }
@@ -503,13 +503,13 @@ fun SettingsScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable(onClick = onOpenLicenses)
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
                     text = "Лицензии",
-                    fontSize = 14.5.sp,
+                    fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = AmbiColors.TextPrimary,
                     modifier = Modifier.weight(1f),
@@ -518,7 +518,7 @@ fun SettingsScreen(
                     painter = painterResource(R.drawable.ic_chevron_right),
                     contentDescription = null,
                     tint = AmbiColors.TextSecondary,
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(14.dp),
                 )
             }
         }
@@ -529,20 +529,20 @@ fun SettingsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
                         text = "Сбросить настройки",
-                        fontSize = 14.5.sp,
+                        fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = AmbiColors.TextPrimary,
                     )
                     Text(
                         text = "Параметры, приложения и домены вернутся к исходным",
-                        fontSize = 12.5.sp,
+                        fontSize = 12.sp,
                         color = AmbiColors.TextMuted,
                     )
                 }
@@ -568,20 +568,20 @@ private fun SettingsDisclosureRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = AmbiColors.TextPrimary)
-            Text(subtitle, fontSize = 12.5.sp, color = AmbiColors.TextMuted)
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(title, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = AmbiColors.TextPrimary)
+            Text(subtitle, fontSize = 12.sp, color = AmbiColors.TextMuted)
         }
         Icon(
             painter = painterResource(R.drawable.ic_chevron_right),
             contentDescription = null,
             tint = AmbiColors.TextSecondary,
             modifier = Modifier
-                .size(16.dp)
+                .size(14.dp)
                 .rotate(if (expanded) 90f else 0f),
         )
     }
@@ -597,13 +597,13 @@ private fun SettingsToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = AmbiColors.TextPrimary)
-            Text(subtitle, fontSize = 12.5.sp, color = AmbiColors.TextMuted)
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(title, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = AmbiColors.TextPrimary)
+            Text(subtitle, fontSize = 12.sp, color = AmbiColors.TextMuted)
         }
         AmbiSwitch(
             checked = checked,

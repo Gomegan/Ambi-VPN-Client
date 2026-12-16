@@ -297,25 +297,25 @@
   --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, Consolas, monospace;
 
   /* Scale & dimensions */
-  --sidebar-w: 224px;
-  --nav-item-h: 44px;
-  --btn-h: 36px;
-  --icon-btn-size: 34px;
-  --cta-h: 52px;
-  --cta-min-w: 220px;
-  --switch-w: 38px;
-  --switch-h: 22px;
-  --row-h: 56px;
-  --row-lg-h: 60px;
-  --modal-w: 560px;
+  --sidebar-w: 196px;
+  --nav-item-h: 36px;
+  --btn-h: 30px;
+  --icon-btn-size: 28px;
+  --cta-h: 40px;
+  --cta-min-w: 176px;
+  --switch-w: 34px;
+  --switch-h: 19px;
+  --row-h: 44px;
+  --row-lg-h: 46px;
+  --modal-w: 500px;
 
   /* Typography */
-  --text-status-size: 40px;
-  --text-title-size: 26px;
-  --text-body-size: 15px;
-  --text-secondary-size: 13.5px;
-  --text-caption-size: 13px;
-  --text-mono-size: 12px;
+  --text-status-size: 28px;
+  --text-title-size: 20px;
+  --text-body-size: 13.5px;
+  --text-secondary-size: 12.5px;
+  --text-caption-size: 12px;
+  --text-mono-size: 11.5px;
 
   /* Legacy variable aliases during transition */
   --bg-app: var(--bg);

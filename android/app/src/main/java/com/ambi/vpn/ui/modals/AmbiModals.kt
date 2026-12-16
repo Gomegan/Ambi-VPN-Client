@@ -110,7 +110,7 @@ private fun AmbiDialogContainer(
             modifier = Modifier
                 .fillMaxWidth()
                 .imePadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
             color = AmbiColors.BgDialog,
             border = BorderStroke(1.dp, AmbiColors.BorderStrong),
@@ -119,12 +119,12 @@ private fun AmbiDialogContainer(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = title,
-                        fontSize = 15.5.sp,
+                        fontSize = 14.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = AmbiColors.TextPrimary,
                         modifier = Modifier.weight(1f),
@@ -137,14 +137,14 @@ private fun AmbiDialogContainer(
                             painter = painterResource(R.drawable.ic_close_sm),
                             contentDescription = "Закрыть",
                             tint = AmbiColors.TextSecondary,
-                            modifier = Modifier.size(13.dp),
+                            modifier = Modifier.size(12.dp),
                         )
                     }
                 }
                 HorizontalDivider(thickness = 1.dp, color = AmbiColors.BorderSubtle)
                 Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     content = content,
                 )
             }
@@ -288,21 +288,21 @@ fun ServerPickerDialog(
                         .clickable { onSelect(target, null) },
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        CountryCodeFlag(countryCode = "", isAi = isAi, size = 26.dp)
+                        CountryCodeFlag(countryCode = "", isAi = isAi, size = 22.dp)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = if (isAi) "Автовыбор ИИ" else "Автовыбор",
-                                fontSize = 14.5.sp,
+                                fontSize = 13.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = AmbiColors.TextPrimary,
                             )
                             Text(
                                 text = autoSubtitle,
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
                                 color = AmbiColors.TextMuted,
                             )
                         }
@@ -335,15 +335,15 @@ fun ServerPickerDialog(
                         .clickable { onSelect(target, node.tag) },
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        CountryCodeFlag(countryCode = node.countryCode, isAi = isAi, size = 26.dp)
+                        CountryCodeFlag(countryCode = node.countryCode, isAi = isAi, size = 22.dp)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = node.displayName,
-                                fontSize = 14.5.sp,
+                                fontSize = 13.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = AmbiColors.TextPrimary,
                                 maxLines = 1,
@@ -351,7 +351,7 @@ fun ServerPickerDialog(
                             )
                             Text(
                                 text = "${node.subscriptionName} ${node.protocol.uppercase()}",
-                                style = TextStyle(fontSize = 12.sp).ambiMono(),
+                                style = TextStyle(fontSize = 11.5.sp).ambiMono(),
                                 color = AmbiColors.TextMuted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -360,7 +360,7 @@ fun ServerPickerDialog(
                         if (roleHint.isNotBlank()) {
                             Text(
                                 text = roleHint,
-                                fontSize = 12.5.sp,
+                                fontSize = 12.sp,
                                 color = AmbiColors.TextMuted,
                                 maxLines = 1,
                             )
@@ -368,7 +368,7 @@ fun ServerPickerDialog(
                         if (metricsText.isNotEmpty()) {
                             Text(
                                 text = metricsText,
-                                style = TextStyle(fontSize = 12.5.sp).ambiMono(),
+                                style = TextStyle(fontSize = 12.sp).ambiMono(),
                                 color = AmbiColors.TextSecondary,
                                 maxLines = 1,
                             )

@@ -136,8 +136,8 @@ fun AmbiSectionLabel(
 ) {
     Text(
         text = text,
-        modifier = modifier.padding(top = 4.dp, bottom = 2.dp),
-        fontSize = 13.sp,
+        modifier = modifier.padding(top = 2.dp, bottom = 0.dp),
+        fontSize = 12.sp,
         fontWeight = FontWeight.Medium,
         color = AmbiColors.TextMuted,
     )
@@ -168,11 +168,11 @@ fun AmbiButton(
         AmbiButtonKind.SECONDARY -> Triple(AmbiColors.BgElevated, AmbiColors.BorderStrong, AmbiColors.TextPrimary)
     }
     val shape = RoundedCornerShape(AmbiDimens.RadiusControl)
-    val padV = if (compact) 6.dp else 8.dp
-    val padH = if (compact) 11.dp else 14.dp
+    val padV = if (compact) 4.dp else 6.dp
+    val padH = if (compact) 10.dp else 12.dp
     Surface(
         modifier = modifier
-            .defaultMinSize(minHeight = if (compact) 32.dp else AmbiDimens.ButtonHeight)
+            .defaultMinSize(minHeight = if (compact) 28.dp else AmbiDimens.ButtonHeight)
             .clip(shape)
             .clickable(enabled = enabled, onClick = onClick),
         shape = shape,
@@ -185,7 +185,7 @@ fun AmbiButton(
         ) {
             Text(
                 text = text,
-                fontSize = if (compact) 12.5.sp else 13.5.sp,
+                fontSize = if (compact) 12.sp else 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = if (enabled) fg else fg.copy(alpha = 0.6f),
                 maxLines = 1,
@@ -226,12 +226,12 @@ fun AmbiSplitActionButton(
                     modifier = Modifier
                         .defaultMinSize(minHeight = AmbiDimens.ButtonHeight)
                         .clickable(onClick = onPrimaryClick)
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = primaryLabel,
-                        fontSize = 13.sp,
+                        fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = AmbiColors.TextPrimary,
                         maxLines = 1,
@@ -241,12 +241,12 @@ fun AmbiSplitActionButton(
                 Box(
                     modifier = Modifier
                         .width(1.dp)
-                        .heightIn(min = 24.dp)
+                        .heightIn(min = 20.dp)
                         .background(AmbiColors.BorderStrong),
                 )
                 Box(
                     modifier = Modifier
-                        .size(width = 36.dp, height = AmbiDimens.ButtonHeight)
+                        .size(width = 32.dp, height = AmbiDimens.ButtonHeight)
                         .semantics { this.contentDescription = menuContentDescription }
                         .clickable(role = Role.Button) { expanded = true },
                     contentAlignment = Alignment.Center,
@@ -286,7 +286,7 @@ fun AmbiDropdownMenu(
                 text = {
                     Text(
                         text = action.label,
-                        fontSize = 13.5.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
                         color = when {
                             !action.enabled -> AmbiColors.TextMuted
@@ -317,22 +317,22 @@ fun AmbiSearchField(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .defaultMinSize(minHeight = 40.dp)
+            .defaultMinSize(minHeight = 36.dp)
             .semantics { this.contentDescription = accessibleLabel },
         shape = shape,
         color = AmbiColors.BgInput,
         border = BorderStroke(1.dp, if (focused) AmbiColors.FocusRing else AmbiColors.BorderSubtle),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             Icon(
                 painter = painterResource(R.drawable.ic_search),
                 contentDescription = null,
                 tint = AmbiColors.TextMuted,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(16.dp),
             )
             Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                 BasicTextField(
@@ -341,7 +341,7 @@ fun AmbiSearchField(
                     singleLine = true,
                     textStyle = TextStyle(
                         fontFamily = OnestFontFamily,
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                         color = AmbiColors.TextPrimary,
                     ),
                     cursorBrush = SolidColor(AmbiColors.TextPrimary),
@@ -379,15 +379,15 @@ fun AmbiLinkButton(
 ) {
     Box(
         modifier = modifier
-            .defaultMinSize(minHeight = 32.dp)
+            .defaultMinSize(minHeight = 28.dp)
             .clip(RoundedCornerShape(AmbiDimens.RadiusControl))
             .clickable(onClick = onClick)
-            .padding(horizontal = 2.dp, vertical = 6.dp),
+            .padding(horizontal = 2.dp, vertical = 4.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
         Text(
             text = text,
-            fontSize = 14.sp,
+            fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             color = AmbiColors.Link,
         )
@@ -449,8 +449,8 @@ fun AmbiBadge(
     ) {
         Text(
             text = text,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-            fontSize = 11.5.sp,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
             color = fg,
             maxLines = 1,
@@ -480,8 +480,8 @@ fun AmbiFilterPill(
     ) {
         Text(
             text = text,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            fontSize = 12.5.sp,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+            fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
             color = fg,
             maxLines = 1,
@@ -533,18 +533,18 @@ fun <T> AmbiSegmentedControlRich(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .defaultMinSize(minHeight = if (primaryAccent) 36.dp else 32.dp)
+                    .defaultMinSize(minHeight = if (primaryAccent) 32.dp else 28.dp)
                     .clip(itemShape)
                     .background(if (isSelected) activeBg else Color.Transparent, itemShape)
                     .clickable { onSelect(value) }
-                    .padding(horizontal = 6.dp, vertical = 7.dp),
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = label,
                     style = TextStyle(
                         fontFamily = OnestFontFamily,
-                        fontSize = if (primaryAccent) 12.5.sp else 12.sp,
+                        fontSize = if (primaryAccent) 12.sp else 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         platformStyle = PlatformTextStyle(includeFontPadding = false),
                     ),
@@ -601,8 +601,8 @@ fun AmbiSwitch(
 fun AmbiMascotCanvas(
     state: MascotState,
     modifier: Modifier = Modifier,
-    width: Dp = 156.dp,
-    height: Dp = 156.dp,
+    width: Dp = 116.dp,
+    height: Dp = 116.dp,
     sway: Boolean = false,
 ) {
     val context = LocalContext.current
@@ -765,7 +765,7 @@ fun flagDrawableRes(countryCode: String): Int? {
 fun CountryCodeFlag(
     countryCode: String,
     isAi: Boolean = false,
-    size: Dp = 24.dp,
+    size: Dp = 22.dp,
     modifier: Modifier = Modifier,
 ) {
     val cc = countryCode.trim().uppercase()

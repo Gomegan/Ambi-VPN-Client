@@ -33,13 +33,13 @@
   let popoverCounter = 1;
 
   // ── Shared Icons & Popover Registry ────────────────────────────────────────
-  const SVG_REFRESH = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 5.3M20 4v7h-7"/></svg>`;
-  const SVG_CLOSE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`;
-  const SVG_CHEVRON_RIGHT = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>`;
-  const SVG_CHEVRON_DOWN = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>`;
-  const SVG_FOLDER = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--warning)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2H10l2 2.2h6.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>`;
-  const SVG_TOAST_INFO = `<svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="9" fill="var(--toast-info-icon)"/><rect x="9.1" y="8.8" width="1.8" height="5.8" rx="0.9" fill="var(--on-filled)"/><circle cx="10" cy="6.1" r="1.05" fill="var(--on-filled)"/></svg>`;
-  const SVG_TOAST_ERR = `<svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="9" fill="var(--toast-err-icon)"/><rect x="9.1" y="5.4" width="1.8" height="5.8" rx="0.9" fill="var(--on-filled)"/><circle cx="10" cy="13.9" r="1.05" fill="var(--on-filled)"/></svg>`;
+  const SVG_REFRESH = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 5.3M20 4v7h-7"/></svg>`;
+  const SVG_CLOSE = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`;
+  const SVG_CHEVRON_RIGHT = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>`;
+  const SVG_CHEVRON_DOWN = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>`;
+  const SVG_FOLDER = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--warning)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2H10l2 2.2h6.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>`;
+  const SVG_TOAST_INFO = `<svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="9" fill="var(--toast-info-icon)"/><rect x="9.1" y="8.8" width="1.8" height="5.8" rx="0.9" fill="var(--on-filled)"/><circle cx="10" cy="6.1" r="1.05" fill="var(--on-filled)"/></svg>`;
+  const SVG_TOAST_ERR = `<svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="9" fill="var(--toast-err-icon)"/><rect x="9.1" y="5.4" width="1.8" height="5.8" rx="0.9" fill="var(--on-filled)"/><circle cx="10" cy="13.9" r="1.05" fill="var(--on-filled)"/></svg>`;
 
   function esc(s) {
     return String(s ?? "")
@@ -78,7 +78,7 @@
     </svg>`;
   }
 
-  function flagOrGlobeHtml(countryCode, label = "", size = 28) {
+  function flagOrGlobeHtml(countryCode, label = "", size = 22) {
     if (!countryCode || countryCode === "GLOBE") {
       return `<img class="globe-ico" width="${size}" height="${size}" src="http://ambi.localhost/flag/GLOBE.svg" alt="">`;
     }
@@ -88,7 +88,7 @@
   function searchFieldHtml(id, ariaLabel, value) {
     return `
       <div class="search-field">
-        <svg class="search-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+        <svg class="search-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
           <circle cx="11" cy="11" r="7"/>
           <path d="M20 20l-4-4"/>
         </svg>
@@ -501,7 +501,7 @@
     const mState = mascotStateName();
     if (mState !== lastMascotState) {
       lastMascotState = mState;
-      $("brand-mascot-wrap").innerHTML = mascotSvgHtml(mState, 28, false, "");
+      $("brand-mascot-wrap").innerHTML = mascotSvgHtml(mState, 22, false, "");
     }
     const dot = $("sidebar-dot");
     dot.className = "status-dot";
@@ -561,9 +561,9 @@
     if (!picked.length) return "";
     return `<div class="summary-icons-row">${picked.map((it) => {
       if (it.kind === "process_path_regex") {
-        return `<svg class="summary-app-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--warning)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2H10l2 2.2h6.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>`;
+        return `<svg class="summary-app-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--warning)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2H10l2 2.2h6.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>`;
       }
-      return `<img class="summary-app-icon" width="22" height="22" src="http://ambi.localhost/icon/${encodeURIComponent(it.pattern)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">`;
+      return `<img class="summary-app-icon" width="18" height="18" src="http://ambi.localhost/icon/${encodeURIComponent(it.pattern)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">`;
     }).join("")}</div>`;
   }
 
@@ -705,7 +705,7 @@
     let html = `
       <div class="connect-center">
         <div class="hero">
-          ${mascotSvgHtml(mState, 180, sway, mascotLabel)}
+          ${mascotSvgHtml(mState, 118, sway, mascotLabel)}
           <h1 class="hero-status">${esc(snap.status_text)}</h1>
           <span id="hero-failover-badge" class="badge is-warn" ${snap.connected && snap.auto_failover_bypass ? "" : "hidden"}>Автообход активен</span>
         </div>
@@ -716,7 +716,7 @@
           <button id="card-route-main" type="button" class="route-row">
             <span class="route-row-label">Основной трафик</span>
             <span class="route-row-node">
-              ${flagOrGlobeHtml(mainCc, mainName, 28)}
+              ${flagOrGlobeHtml(mainCc, mainName, 22)}
               <span class="route-row-name">${esc(mainName)}</span>
             </span>
             <span class="route-row-metrics">${formatRouteRightHtml(activeMain, mainFallback)}</span>
@@ -725,7 +725,7 @@
           <button id="card-route-ai" type="button" class="route-row">
             <span class="route-row-label">ИИ-сервисы</span>
             <span class="route-row-node">
-              ${flagOrGlobeHtml(aiCc, aiName, 28)}
+              ${flagOrGlobeHtml(aiCc, aiName, 22)}
               <span class="route-row-name">${esc(aiName)}</span>
             </span>
             <span class="route-row-metrics">${formatRouteRightHtml(activeAi, "Gemini, ChatGPT")}</span>
@@ -936,8 +936,8 @@
       const total = Math.max(1, snap.scan.total || 1);
       const pct = Math.min(100, (done / total) * 100);
       html += `
-        <div class="panel" style="display:flex;flex-direction:column;gap:8px">
-          <div class="flex-row num" style="justify-content:space-between;font-size:13px;color:var(--text-secondary)">
+        <div class="panel" style="display:flex;flex-direction:column;gap:6px">
+          <div class="flex-row num" style="justify-content:space-between;font-size:12px;color:var(--text-secondary)">
             <span>${esc(snap.scan.message || "Проверка серверов…")}</span>
             <span>${done}/${snap.scan.total}</span>
           </div>
@@ -1003,13 +1003,13 @@
 
         html += `
           <div class="srv-grid-row srv-row${selected ? " is-selected" : ""}" data-select-node="${esc(n.tag)}" tabindex="0">
-            ${flagOrGlobeHtml(n.countryCode, n.countryNameRu || n.countryCode, 28)}
+            ${flagOrGlobeHtml(n.countryCode, n.countryNameRu || n.countryCode, 22)}
             <div class="srv-name-col">
               <div class="srv-name-line">
                 <span class="srv-name-text">${esc(n.displayName)}</span>
                 ${selected ? `<span class="srv-active-dot" aria-label="Выбран"></span>` : ""}
               </div>
-              <div class="srv-sub-line">${esc(n.subscriptionName)} <span class="mono" style="font-size:12px">${esc(n.protocol.toUpperCase())}</span></div>
+              <div class="srv-sub-line">${esc(n.subscriptionName)} <span class="mono" style="font-size:11px">${esc(n.protocol.toUpperCase())}</span></div>
             </div>
             <span class="srv-role-col${hasProblem ? " is-warn" : ""}" title="${esc(hasProblem && m?.status_text ? m.status_text : roleText)}">${esc(roleText)}</span>
             <span class="srv-speed-col mono">${speedText}</span>
@@ -1228,7 +1228,7 @@
             const isFolder = item.kind === "process_path_regex";
             const iconHtml = isFolder
               ? SVG_FOLDER
-              : `<img class="app-icon-bare" width="24" height="24" src="http://ambi.localhost/icon/${encodeURIComponent(item.pattern)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">`;
+              : `<img class="app-icon-bare" width="20" height="20" src="http://ambi.localhost/icon/${encodeURIComponent(item.pattern)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">`;
             const subKind = isFolder ? formatFolderPatternRu(item.pattern) : item.pattern;
             html += `
               <div class="app-item-row">
@@ -1269,9 +1269,9 @@
         html += `<section class="panel-list">`;
         for (const d of doms) {
           html += `
-            <div class="app-item-row" style="min-height:52px">
+            <div class="app-item-row" style="min-height:42px">
               <div class="row-meta">
-                <div class="mono" style="font-size:13.5px">${esc(d)}</div>
+                <div class="mono" style="font-size:12.5px">${esc(d)}</div>
               </div>
               <button type="button" class="btn-square" data-del-dom="${esc(d)}" aria-label="Удалить домен">${SVG_CLOSE}</button>
             </div>
@@ -1500,7 +1500,7 @@
                 <div class="row-sub">Идентификатор устройства для привязки подписки</div>
               </div>
               <div class="settings-inline-ctrl">
-                <input id="inp-hwid" type="text" class="input mono" style="width:clamp(155px,22vw,224px);font-size:12px" value="${esc(snap.device_hwid)}" aria-label="Device HWID">
+                <input id="inp-hwid" type="text" class="input mono" style="width:clamp(155px,22vw,224px);font-size:11.5px" value="${esc(snap.device_hwid)}" aria-label="Device HWID">
                 <button id="btn-save-hwid" type="button" class="btn btn-sm">Сохранить</button>
                 <button id="btn-reset-hwid" type="button" class="btn btn-sm">Сбросить</button>
               </div>
@@ -1527,42 +1527,42 @@
               </div>
               ` : ""}
               <div class="proxy-field-row">
-                <span style="color:var(--text-secondary);font-size:13px">Адрес (Hostname)</span>
+                <span style="color:var(--text-secondary);font-size:12px">Адрес (Hostname)</span>
                 <div class="flex-row" style="flex-wrap:nowrap;min-width:0">
                   <span class="mono proxy-field-val selectable">127.0.0.1</span>
                   <button type="button" class="btn btn-sm" data-copy="127.0.0.1" data-copy-lbl="Адрес скопирован">Копировать</button>
                 </div>
               </div>
               <div class="proxy-field-row">
-                <span style="color:var(--text-secondary);font-size:13px">Порт (Port)</span>
+                <span style="color:var(--text-secondary);font-size:12px">Порт (Port)</span>
                 <div class="flex-row" style="flex-wrap:nowrap;min-width:0">
                   <span class="mono proxy-field-val selectable">${mixedPort}</span>
                   <button type="button" class="btn btn-sm" data-copy="${mixedPort}" data-copy-lbl="Порт скопирован">Копировать</button>
                 </div>
               </div>
               <div class="proxy-field-row">
-                <span style="color:var(--text-secondary);font-size:13px">Логин (Username)</span>
+                <span style="color:var(--text-secondary);font-size:12px">Логин (Username)</span>
                 <div class="flex-row" style="flex-wrap:nowrap;min-width:0">
                   <span class="mono proxy-field-val selectable">${esc(lpUser || "—")}</span>
                   <button type="button" class="btn btn-sm" data-copy="${esc(lpUser)}" data-copy-lbl="Логин скопирован" ${lpUser ? "" : "disabled"}>Копировать</button>
                 </div>
               </div>
               <div class="proxy-field-row">
-                <span style="color:var(--text-secondary);font-size:13px">Пароль (Password)</span>
+                <span style="color:var(--text-secondary);font-size:12px">Пароль (Password)</span>
                 <div class="flex-row" style="flex-wrap:nowrap;min-width:0">
                   <span class="mono proxy-field-val selectable">${esc(lpPass || "—")}</span>
                   <button type="button" class="btn btn-sm" data-copy="${esc(lpPass)}" data-copy-lbl="Пароль скопирован" ${lpPass ? "" : "disabled"}>Копировать</button>
                 </div>
               </div>
               <div class="proxy-field-row">
-                <span style="color:var(--text-secondary);font-size:13px">SOCKS5 прокси</span>
+                <span style="color:var(--text-secondary);font-size:12px">SOCKS5 прокси</span>
                 <div class="flex-row" style="flex-wrap:nowrap;min-width:0;max-width:65%">
                   <span class="mono proxy-field-val selectable" title="${esc(socksUrl)}">${esc(socksUrl)}</span>
                   <button type="button" class="btn btn-sm" data-copy="${esc(socksUrl)}" data-copy-lbl="SOCKS5-прокси скопирован">Копировать</button>
                 </div>
               </div>
               <div class="proxy-field-row">
-                <span style="color:var(--text-secondary);font-size:13px">HTTP прокси</span>
+                <span style="color:var(--text-secondary);font-size:12px">HTTP прокси</span>
                 <div class="flex-row" style="flex-wrap:nowrap;min-width:0;max-width:65%">
                   <span class="mono proxy-field-val selectable" title="${esc(httpUrl)}">${esc(httpUrl)}</span>
                   <button type="button" class="btn btn-sm" data-copy="${esc(httpUrl)}" data-copy-lbl="HTTP-прокси скопирован">Копировать</button>
@@ -1830,7 +1830,7 @@
       const listEl = root.querySelector(".picker-list");
       let h = `
         <button type="button" class="picker-item ${!currentSel ? "is-selected" : ""}" data-pick-tag="">
-          ${flagOrGlobeHtml("GLOBE", "", 28)}
+          ${flagOrGlobeHtml("GLOBE", "", 22)}
           <div class="row-meta">
             <div class="row-title">${isAi ? "Автовыбор ИИ" : "Автовыбор"}</div>
             <div class="row-sub-ellipsis">${isAi ? "Лучший из Топ-5 для ИИ и сервисов" : "Лучший из топ-5 · автообход при блокировке"}</div>
@@ -1853,10 +1853,10 @@
 
         h += `
           <button type="button" class="picker-item ${currentSel === n.tag ? "is-selected" : ""}" data-pick-tag="${esc(n.tag)}">
-            ${flagOrGlobeHtml(n.countryCode, n.countryNameRu || n.countryCode, 28)}
+            ${flagOrGlobeHtml(n.countryCode, n.countryNameRu || n.countryCode, 22)}
             <div class="row-meta">
               <div class="row-title">${esc(n.displayName)}</div>
-              <div class="row-sub-ellipsis">${esc(n.subscriptionName)} <span class="mono" style="font-size:12px">${esc(n.protocol.toUpperCase())}</span></div>
+              <div class="row-sub-ellipsis">${esc(n.subscriptionName)} <span class="mono" style="font-size:11px">${esc(n.protocol.toUpperCase())}</span></div>
             </div>
             ${roleHint ? `<span class="picker-role-hint">${esc(roleHint)}</span>` : ""}
             ${metricsText ? `<span class="picker-metrics mono">${esc(metricsText)}</span>` : ""}
@@ -2106,7 +2106,7 @@
       }
       listEl.innerHTML = filtered.map((p) => `
         <button type="button" class="picker-item" data-exe="${esc(p.exeName)}" data-lbl="${esc(p.displayName)}">
-          <img class="app-icon-bare" width="24" height="24" src="http://ambi.localhost/icon/${encodeURIComponent(p.exeName)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">
+          <img class="app-icon-bare" width="20" height="20" src="http://ambi.localhost/icon/${encodeURIComponent(p.exeName)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">
           <div class="row-meta">
             <div class="row-title">${esc(p.displayName)}</div>
             <div class="row-sub-ellipsis mono">${esc(p.exeName)}</div>
@@ -2126,7 +2126,7 @@
       "Запущенные программы",
       `<div class="field-row">
          ${searchFieldHtml("proc-q", "Поиск процесса", search)}
-         <label class="flex-row" style="font-size:13px;color:var(--text-secondary);cursor:pointer;flex:none">
+         <label class="flex-row" style="font-size:12px;color:var(--text-secondary);cursor:pointer;flex:none">
            <input id="proc-sys" type="checkbox" class="switch-input">
            <span>Системные</span>
          </label>
@@ -2145,7 +2145,8 @@
             renderProcs(root);
           });
           try {
-            procs = await rpc("list_running_processes");
+            const res = await rpc("list_running_processes");
+            procs = Array.isArray(res) ? res : [];
             renderProcs(root);
           } catch (e) {
             root.querySelector(".picker-list").innerHTML = `<div class="alert-banner is-err">${esc(e.message)}</div>`;
