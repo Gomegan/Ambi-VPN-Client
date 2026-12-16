@@ -304,14 +304,14 @@ a:focus-visible,
   flex: 1 1 auto;
   min-width: 0;
   overflow-y: auto;
-  padding: 24px 36px 36px;
+  padding: 16px 36px 16px;
   scrollbar-width: thin;
   scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 @media (max-width: 920px) {
   .main-scroll {
-    padding: 22px 24px 32px;
+    padding: 16px 24px 16px;
   }
   .top-banner {
     margin: 12px 24px 0;
@@ -1010,7 +1010,7 @@ select.input option:checked {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 15px;
+  gap: 13px;
 }
 
 .connect-center .mascot-svg {
@@ -1031,12 +1031,6 @@ select.input option:checked {
   line-height: 1.08;
   font-weight: 700;
   letter-spacing: -0.02em;
-}
-
-.hero-note {
-  margin: 0;
-  font-size: 15.5px;
-  color: var(--text-secondary);
 }
 
 .routes-surface {

@@ -707,7 +707,6 @@
         <div class="hero">
           ${mascotSvgHtml(mState, 180, sway, mascotLabel)}
           <h1 class="hero-status">${esc(snap.status_text)}</h1>
-          ${!snap.connected && !snap.busy ? `<p class="hero-note">Сейчас весь трафик идёт напрямую</p>` : ""}
           <span id="hero-failover-badge" class="badge is-warn" ${snap.connected && snap.auto_failover_bypass ? "" : "hidden"}>Автообход активен</span>
         </div>
 

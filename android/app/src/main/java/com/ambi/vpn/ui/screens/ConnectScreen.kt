@@ -162,15 +162,6 @@ fun ConnectScreen(
                 color = AmbiColors.TextPrimary,
             )
 
-            if (phase == TunnelPhase.DISCONNECTED && tunnelState.lastError.isNullOrBlank()) {
-                Text(
-                    text = "Сейчас весь трафик идёт напрямую",
-                    fontSize = 14.5.sp,
-                    color = AmbiColors.TextSecondary,
-                    textAlign = TextAlign.Center,
-                )
-            }
-
             if (phase == TunnelPhase.CONNECTED && activeScenario == TrafficScenarios.BYPASS) {
                 AmbiBadge(text = "Автообход активен", tone = BadgeTone.WARN)
             }
