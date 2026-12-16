@@ -1,13 +1,13 @@
 use rf_vpn_core::app_rules::list_running_processes;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
@@ -15,14 +15,16 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-    KEY_READ, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SAM_FLAGS,
+    REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
 pub const ICON_SIZE: usize = 24;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(20);
+const INSTALLED_INDEX_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct CachedIconEntry {
@@ -107,10 +109,30 @@ fn clean_registry_exe_value(raw: &str) -> Option<String> {
     }
     let path_str = if let Some(rest) = trimmed.strip_prefix('"') {
         rest.split('"').next().unwrap_or("").trim()
-    } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
-        trimmed[..idx + 4].trim()
     } else {
-        trimmed
+        let lower = trimmed.to_ascii_lowercase();
+        let mut end = None;
+        for (idx, _) in lower.match_indices(".exe") {
+            let after = lower[idx + 4..].chars().next();
+            if matches!(after, None | Some(' ' | '\t' | ',' | '/')) {
+                end = Some(idx + 4);
+                break;
+            }
+        }
+        if let Some(e) = end {
+            trimmed[..e].trim()
+        } else if let Some((left, right)) = trimmed.rsplit_once(',') {
+            let r = right.trim();
+            let is_ico_idx = !r.is_empty()
+                && r.strip_prefix('-').unwrap_or(r).chars().all(|c| c.is_ascii_digit());
+            if is_ico_idx {
+                left.trim()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        }
     };
     if path_str.is_empty() {
         None
@@ -139,28 +161,47 @@ fn expand_env_str(input: &str) -> String {
     }
 }
 
-fn read_app_paths_key(root: HKEY, exe_name: &str, wow64_flag: bool) -> Option<PathBuf> {
-    let subkey = to_wide_null(&format!(
-        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe_name}"
-    ));
-    let mut sam = KEY_READ;
-    if wow64_flag {
-        sam |= KEY_WOW64_64KEY;
+fn is_safe_local_disk_path(p: &Path) -> bool {
+    let mut comps = p.components();
+    matches!(
+        comps.next(),
+        Some(Component::Prefix(pref)) if matches!(pref.kind(), Prefix::Disk(_))
+    ) && matches!(comps.next(), Some(Component::RootDir))
+}
+
+fn is_usable_exe_file(p: &Path) -> bool {
+    if !is_safe_local_disk_path(p) {
+        return false;
     }
-    let mut hkey = HKEY::default();
-    let status = unsafe { RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), 0, sam, &mut hkey) };
-    if status != ERROR_SUCCESS {
-        return None;
-    }
-    let _guard = RegKeyGuard(hkey);
+    // Reject 0-byte WindowsApps execution aliases so resolution reaches the real MSIX binary.
+    matches!(std::fs::metadata(p), Ok(meta) if meta.is_file() && meta.len() > 0)
+}
+
+fn is_safe_local_dir(p: &Path) -> bool {
+    is_safe_local_disk_path(p) && p.is_dir()
+}
+
+fn is_safe_bare_exe_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\\' | '/' | '*' | '?' | '<' | '>' | '|' | ':' | '"'))
+}
+
+fn read_registry_string_value(hkey: HKEY, value_name: Option<&str>) -> Option<String> {
+    let wide_name = value_name.map(to_wide_null);
+    let name_ptr = match &wide_name {
+        Some(w) => PCWSTR(w.as_ptr()),
+        None => PCWSTR([0u16].as_ptr()),
+    };
 
     let mut reg_type = REG_VALUE_TYPE::default();
     let mut cb_data: u32 = 0;
-    let empty_name = [0u16];
     let q1 = unsafe {
         RegQueryValueExW(
             hkey,
-            PCWSTR(empty_name.as_ptr()),
+            name_ptr,
             None,
             Some(&mut reg_type),
             None,
@@ -178,7 +219,7 @@ fn read_app_paths_key(root: HKEY, exe_name: &str, wow64_flag: bool) -> Option<Pa
     let q2 = unsafe {
         RegQueryValueExW(
             hkey,
-            PCWSTR(empty_name.as_ptr()),
+            name_ptr,
             None,
             Some(&mut reg_type),
             Some(buf.as_mut_ptr()),
@@ -188,6 +229,7 @@ fn read_app_paths_key(root: HKEY, exe_name: &str, wow64_flag: bool) -> Option<Pa
     if q2 != ERROR_SUCCESS {
         return None;
     }
+
     let u16_slice: Vec<u16> = buf[..cb_data as usize]
         .as_chunks::<2>()
         .0
@@ -204,20 +246,285 @@ fn read_app_paths_key(root: HKEY, exe_name: &str, wow64_flag: bool) -> Option<Pa
     } else {
         raw_val
     };
+    let trimmed = expanded.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn read_app_paths_key(root: HKEY, exe_name: &str, wow64_sam: REG_SAM_FLAGS) -> Option<PathBuf> {
+    let subkey = to_wide_null(&format!(
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe_name}"
+    ));
+    let mut hkey = HKEY::default();
+    let status = unsafe { RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), 0, KEY_READ | wow64_sam, &mut hkey) };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let _guard = RegKeyGuard(hkey);
+
+    let expanded = read_registry_string_value(hkey, None)?;
     let cleaned = clean_registry_exe_value(&expanded)?;
     let p = PathBuf::from(&cleaned);
-    if p.is_file() {
+    if is_usable_exe_file(&p) {
         Some(p)
     } else {
         None
     }
 }
 
+fn for_each_registry_subkey(
+    root: HKEY,
+    subkey_path: &str,
+    wow64_sam: REG_SAM_FLAGS,
+    mut f: impl FnMut(HKEY),
+) {
+    let wide_path = to_wide_null(subkey_path);
+    let mut parent = HKEY::default();
+    let sam = KEY_READ | wow64_sam;
+    let status = unsafe { RegOpenKeyExW(root, PCWSTR(wide_path.as_ptr()), 0, sam, &mut parent) };
+    if status != ERROR_SUCCESS {
+        return;
+    }
+    let _parent_guard = RegKeyGuard(parent);
+
+    let mut name_buf = [0u16; 260];
+    for idx in 0..4096u32 {
+        let mut name_len = name_buf.len() as u32;
+        let enum_status = unsafe {
+            RegEnumKeyExW(
+                parent,
+                idx,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            )
+        };
+        if enum_status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if enum_status != ERROR_SUCCESS || name_len == 0 {
+            continue;
+        }
+        let child_slice = &name_buf[..name_len as usize];
+        let mut child_wide = Vec::with_capacity(child_slice.len() + 1);
+        child_wide.extend_from_slice(child_slice);
+        child_wide.push(0);
+
+        let mut child = HKEY::default();
+        if unsafe { RegOpenKeyExW(parent, PCWSTR(child_wide.as_ptr()), 0, sam, &mut child) }
+            == ERROR_SUCCESS
+        {
+            let _child_guard = RegKeyGuard(child);
+            f(child);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct InstalledExeIndex {
+    built_at: Instant,
+    exe_by_name: HashMap<String, PathBuf>,
+    install_dirs: Vec<PathBuf>,
+}
+
+static INSTALLED_INDEX_CACHE: OnceLock<Mutex<Option<InstalledExeIndex>>> = OnceLock::new();
+
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<String>, dir: PathBuf) {
+    if !is_safe_local_dir(&dir) {
+        return;
+    }
+    let norm = dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    if seen.insert(norm) {
+        dirs.push(dir);
+    }
+}
+
+fn build_installed_exe_index() -> InstalledExeIndex {
+    let mut exe_by_name: HashMap<String, PathBuf> = HashMap::new();
+    let mut install_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+
+    // 1. Classic desktop installers (Spotify, Chrome, Firefox, VS Code, Obsidian, Discord, Telegram, etc.)
+    for (hive, wow64) in [
+        (HKEY_CURRENT_USER, REG_SAM_FLAGS(0)),
+        (HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY),
+        (HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY),
+    ] {
+        for_each_registry_subkey(
+            hive,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            wow64,
+            |child| {
+                if let Some(raw_icon) = read_registry_string_value(child, Some("DisplayIcon")) {
+                    if let Some(cleaned) = clean_registry_exe_value(&raw_icon) {
+                        let p = PathBuf::from(&cleaned);
+                        if is_usable_exe_file(&p) {
+                            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                                let k = fname.to_ascii_lowercase();
+                                if k.ends_with(".exe") {
+                                    exe_by_name.entry(k).or_insert(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(raw_loc) = read_registry_string_value(child, Some("InstallLocation")) {
+                    let loc = PathBuf::from(raw_loc.trim().trim_matches('"'));
+                    push_unique_dir(&mut install_dirs, &mut seen_dirs, loc);
+                }
+            },
+        );
+    }
+
+    // 2. Microsoft Store / MSIX packages (Windows Terminal, Store Spotify, Store PowerShell, etc.)
+    // Note: C:\Program Files\WindowsApps itself denies non-elevated directory listing,
+    // whereas AppModel\Repository\Packages gives exact PackageRootFolder paths that ARE readable.
+    for_each_registry_subkey(
+        HKEY_CURRENT_USER,
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+        REG_SAM_FLAGS(0),
+        |child| {
+            if let Some(root_dir) = read_registry_string_value(child, Some("PackageRootFolder")) {
+                let p = PathBuf::from(root_dir.trim().trim_matches('"'));
+                push_unique_dir(&mut install_dirs, &mut seen_dirs, p);
+            }
+        },
+    );
+
+    // 3. Common user/program fallback directories when installers omit Uninstall/App Paths entries
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let base = PathBuf::from(&appdata);
+        for sub in ["Spotify", "Telegram Desktop", "AyuGram Desktop"] {
+            push_unique_dir(&mut install_dirs, &mut seen_dirs, base.join(sub));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(&local);
+        push_unique_dir(&mut install_dirs, &mut seen_dirs, base.join("Discord"));
+        push_unique_dir(&mut install_dirs, &mut seen_dirs, base.join("Programs"));
+    }
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(pf) = std::env::var_os(env_key) {
+            let base = PathBuf::from(&pf);
+            push_unique_dir(
+                &mut install_dirs,
+                &mut seen_dirs,
+                base.join("Microsoft").join("Edge").join("Application"),
+            );
+            push_unique_dir(
+                &mut install_dirs,
+                &mut seen_dirs,
+                base.join("PowerShell").join("7"),
+            );
+            push_unique_dir(
+                &mut install_dirs,
+                &mut seen_dirs,
+                base.join("PowerShell").join("7-preview"),
+            );
+        }
+    }
+
+    InstalledExeIndex {
+        built_at: Instant::now(),
+        exe_by_name,
+        install_dirs,
+    }
+}
+
+fn find_exe_in_dir_tree(dir: &Path, exe_name: &str) -> Option<PathBuf> {
+    let direct = dir.join(exe_name);
+    if is_usable_exe_file(&direct) {
+        return Some(direct);
+    }
+    // Check Squirrel / Electron versioned subdirectories (`app-1.0.x`, etc.) or `app\`
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let mut app_subdirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy().to_ascii_lowercase();
+            if s.starts_with("app-") || s == "app" {
+                let p = e.path();
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+            None
+        })
+        .collect();
+    app_subdirs.sort_by(|a, b| b.cmp(a));
+    for sub in app_subdirs {
+        let candidate = sub.join(exe_name);
+        if is_usable_exe_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+impl InstalledExeIndex {
+    fn find(&self, exe_name: &str) -> Option<PathBuf> {
+        if !is_safe_bare_exe_name(exe_name) {
+            return None;
+        }
+        let key = exe_name.to_ascii_lowercase();
+        if let Some(p) = self.exe_by_name.get(&key) {
+            if is_usable_exe_file(p) {
+                return Some(p.clone());
+            }
+        }
+        for dir in &self.install_dirs {
+            let direct = dir.join(exe_name);
+            if is_usable_exe_file(&direct) {
+                return Some(direct);
+            }
+        }
+        // Second pass for versioned Squirrel subdirs (`app-*`) only if direct stats missed.
+        for dir in &self.install_dirs {
+            if let Some(found) = find_exe_in_dir_tree(dir, exe_name) {
+                return Some(found);
+            }
+        }
+        None
+    }
+}
+
+fn lookup_in_installed_index(exe_name: &str) -> Option<PathBuf> {
+    let lock = INSTALLED_INDEX_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = match lock.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let now = Instant::now();
+    let stale = match guard.as_ref() {
+        Some(idx) => now.duration_since(idx.built_at) >= INSTALLED_INDEX_TTL,
+        None => true,
+    };
+    if stale {
+        *guard = Some(build_installed_exe_index());
+    }
+    guard.as_ref().and_then(|idx| idx.find(exe_name))
+}
+
 fn find_exe_in_path(exe_name: &str) -> Option<PathBuf> {
+    if !is_safe_bare_exe_name(exe_name) {
+        return None;
+    }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(exe_name);
-        if candidate.is_file() {
+        if is_usable_exe_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -240,36 +547,35 @@ pub fn resolve_exe_path(
 
     if trimmed.contains('\\') || trimmed.contains('/') {
         let direct = PathBuf::from(trimmed);
-        let mut comps = direct.components();
-        let is_local_drive = matches!(
-            comps.next(),
-            Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))
-        ) && matches!(comps.next(), Some(std::path::Component::RootDir));
-        if !is_local_drive {
-            return None;
-        }
-        return if direct.is_file() { Some(direct) } else { None };
+        return if is_usable_exe_file(&direct) {
+            Some(direct)
+        } else {
+            None
+        };
     }
 
     let exe_name = Path::new(trimmed)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(trimmed);
+    if !is_safe_bare_exe_name(exe_name) {
+        return None;
+    }
     let key = exe_name.to_ascii_lowercase();
 
     if let Some(p) = running_by_name.get(&key) {
-        if p.is_file() {
+        if is_usable_exe_file(p) {
             return Some(p.clone());
         }
     }
 
-    if let Some(p) = read_app_paths_key(HKEY_CURRENT_USER, exe_name, false) {
+    if let Some(p) = read_app_paths_key(HKEY_CURRENT_USER, exe_name, REG_SAM_FLAGS(0)) {
         return Some(p);
     }
-    if let Some(p) = read_app_paths_key(HKEY_LOCAL_MACHINE, exe_name, true) {
+    if let Some(p) = read_app_paths_key(HKEY_LOCAL_MACHINE, exe_name, KEY_WOW64_64KEY) {
         return Some(p);
     }
-    if let Some(p) = read_app_paths_key(HKEY_LOCAL_MACHINE, exe_name, false) {
+    if let Some(p) = read_app_paths_key(HKEY_LOCAL_MACHINE, exe_name, KEY_WOW64_32KEY) {
         return Some(p);
     }
 
@@ -277,46 +583,8 @@ pub fn resolve_exe_path(
         return Some(p);
     }
 
-    if exe_name.eq_ignore_ascii_case("telegram.exe") {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            let tg_path = PathBuf::from(appdata)
-                .join("Telegram Desktop")
-                .join("Telegram.exe");
-            if tg_path.is_file() {
-                return Some(tg_path);
-            }
-        }
-    }
-
-    if exe_name.eq_ignore_ascii_case("msedge.exe") {
-        for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
-            if let Some(pf) = std::env::var_os(env_key) {
-                let edge_path = PathBuf::from(pf)
-                    .join("Microsoft")
-                    .join("Edge")
-                    .join("Application")
-                    .join("msedge.exe");
-                if edge_path.is_file() {
-                    return Some(edge_path);
-                }
-            }
-        }
-    }
-
-    if exe_name.eq_ignore_ascii_case("pwsh.exe") {
-        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(pf) = std::env::var_os(env_key) {
-                for sub in ["7", "7-preview"] {
-                    let pwsh_path = PathBuf::from(&pf)
-                        .join("PowerShell")
-                        .join(sub)
-                        .join("pwsh.exe");
-                    if pwsh_path.is_file() {
-                        return Some(pwsh_path);
-                    }
-                }
-            }
-        }
+    if let Some(p) = lookup_in_installed_index(exe_name) {
+        return Some(p);
     }
 
     None
@@ -806,4 +1074,94 @@ pub fn get_app_icon_png(exe_name: &str, cache: &Mutex<AppIconCache>) -> Option<V
         writer.write_image_data(rgba).ok()?;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_registry_exe_value_strips_quotes_args_and_icon_index() {
+        assert_eq!(
+            clean_registry_exe_value(r#""C:\Program Files\qBittorrent\qbittorrent.exe",0"#).as_deref(),
+            Some(r"C:\Program Files\qBittorrent\qbittorrent.exe")
+        );
+        assert_eq!(
+            clean_registry_exe_value(
+                r"C:\Users\User\AppData\Local\Programs\FastSubs Code\FastSubs Code.exe,0"
+            )
+            .as_deref(),
+            Some(r"C:\Users\User\AppData\Local\Programs\FastSubs Code\FastSubs Code.exe")
+        );
+        assert_eq!(
+            clean_registry_exe_value(r"C:\Tools\My.exeFolder\App.exe --minimized").as_deref(),
+            Some(r"C:\Tools\My.exeFolder\App.exe")
+        );
+        assert_eq!(clean_registry_exe_value("   "), None);
+    }
+
+    #[test]
+    fn rejects_unc_and_traversal_targets() {
+        let empty = HashMap::new();
+        assert_eq!(resolve_exe_path(r"\\fileserver\share\app.exe", &empty), None);
+        assert_eq!(resolve_exe_path("//fileserver/share/app.exe", &empty), None);
+        assert_eq!(resolve_exe_path(r"..\cmd.exe", &empty), None);
+        assert!(!is_safe_bare_exe_name("foo/bar.exe"));
+        assert!(!is_safe_bare_exe_name("foo..exe"));
+        assert!(is_safe_bare_exe_name("WindowsTerminal.exe"));
+    }
+
+    #[test]
+    fn zero_byte_alias_is_ignored_and_squirrel_app_subdir_is_resolved() {
+        let temp_root =
+            std::env::temp_dir().join(format!("ambi_icon_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let squirrel_old = temp_root.join("app-1.0.9001");
+        let squirrel_new = temp_root.join("app-1.0.9002");
+        std::fs::create_dir_all(&squirrel_old).unwrap();
+        std::fs::create_dir_all(&squirrel_new).unwrap();
+
+        let alias_zero = temp_root.join("wt.exe");
+        std::fs::write(&alias_zero, b"").unwrap();
+        assert!(!is_usable_exe_file(&alias_zero));
+
+        let old_exe = squirrel_old.join("Discord.exe");
+        let new_exe = squirrel_new.join("Discord.exe");
+        std::fs::write(&old_exe, b"MZ").unwrap();
+        std::fs::write(&new_exe, b"MZ").unwrap();
+
+        let found = find_exe_in_dir_tree(&temp_root, "Discord.exe");
+        assert_eq!(found, Some(new_exe));
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn resolves_and_extracts_png_icons_for_system_and_present_apps() {
+        let cache = Mutex::new(AppIconCache::new());
+
+        for sys_exe in ["cmd.exe", "powershell.exe"] {
+            let png = get_app_icon_png(sys_exe, &cache)
+                .unwrap_or_else(|| panic!("expected PNG icon for {sys_exe}"));
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+
+        // If Spotify or Windows Terminal exist in the test environment, verify end-to-end resolution + PNG extraction.
+        let index = build_installed_exe_index();
+        for optional_exe in ["Spotify.exe", "WindowsTerminal.exe", "Telegram.exe", "chrome.exe"] {
+            if let Some(resolved) = resolve_exe_path(optional_exe, &HashMap::new()) {
+                assert!(is_usable_exe_file(&resolved));
+                let png = get_app_icon_png(optional_exe, &cache)
+                    .unwrap_or_else(|| panic!("resolved {resolved:?} for {optional_exe} but icon extraction returned None"));
+                assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+                eprintln!("[test] {optional_exe} -> {resolved:?} (PNG {} bytes)", png.len());
+            } else {
+                eprintln!(
+                    "[test] {optional_exe} not installed (index entries={}, dirs={})",
+                    index.exe_by_name.len(),
+                    index.install_dirs.len()
+                );
+            }
+        }
+    }
 }
