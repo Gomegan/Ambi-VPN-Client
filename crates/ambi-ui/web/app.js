@@ -2,7 +2,7 @@
   "use strict";
 
   let snap = null;
-  let appVersion = "1.0.13";
+  let appVersion = "1.0.14";
   let lastScanRunning = false;
   let lastMascotState = "";
   let activeTab = "connect";
