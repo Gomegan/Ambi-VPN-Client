@@ -105,6 +105,8 @@ object AmbiDimens {
     val ButtonHeight = 36.dp
     val CtaHeight = 52.dp
     val CtaMinWidth = 220.dp
+    val RowMinHeight = 56.dp
+    val RowLargeHeight = 60.dp
     val MinTouchTarget = 48.dp
 }
 

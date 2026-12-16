@@ -1,12 +1,15 @@
 package com.ambi.vpn.ui.screens
 
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -16,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,15 +30,26 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.clickable
 import com.ambi.vpn.R
+import com.ambi.vpn.core.AppIconCache
 import com.ambi.vpn.core.AppSnapshot
 import com.ambi.vpn.core.NodePublicView
 import com.ambi.vpn.core.NodeRoles
@@ -49,14 +64,16 @@ import com.ambi.vpn.ui.theme.AmbiButtonKind
 import com.ambi.vpn.ui.theme.AmbiCard
 import com.ambi.vpn.ui.theme.AmbiColors
 import com.ambi.vpn.ui.theme.AmbiDimens
+import com.ambi.vpn.ui.theme.AmbiLinkButton
 import com.ambi.vpn.ui.theme.AmbiMascotCanvas
+import com.ambi.vpn.ui.theme.AmbiPanelDivider
+import com.ambi.vpn.ui.theme.AmbiPanelList
 import com.ambi.vpn.ui.theme.AmbiSegmentedControl
 import com.ambi.vpn.ui.theme.BadgeTone
 import com.ambi.vpn.ui.theme.CountryCodeFlag
 import com.ambi.vpn.ui.theme.MascotState
 import com.ambi.vpn.ui.theme.ambiMono
 import com.ambi.vpn.ui.theme.formatSpeed
-import com.ambi.vpn.ui.theme.geminiBadgeLabel
 import com.ambi.vpn.ui.theme.isGeminiOk
 import com.ambi.vpn.ui.theme.nodeScanMetrics
 import java.util.Locale
@@ -96,21 +113,14 @@ fun ConnectScreen(
         TunnelPhase.DISCONNECTED -> "Отключено"
     }
 
-    val routePolicy = snapshot?.routePolicy ?: RoutePolicies.VARIANT_B
-    val policySubtitle = if (routePolicy == RoutePolicies.VARIANT_A) {
-        "Только выбранные приложения"
-    } else {
-        "Все приложения"
-    }
-
     val isConnectedOrBusy = phase == TunnelPhase.CONNECTED || phase == TunnelPhase.CONNECTING
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = 16.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         if (!initError.isNullOrBlank()) {
             Surface(
@@ -128,49 +138,55 @@ fun ConnectScreen(
             }
         }
 
-        // Frameless hero matching Windows .hero
+        // Hero block: animated mascot while connected + status heading + CTA
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 12.dp, bottom = 6.dp),
+                .padding(top = 6.dp, bottom = 2.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            AmbiMascotCanvas(state = mascotState)
+            AmbiMascotCanvas(
+                state = mascotState,
+                width = 148.dp,
+                height = 148.dp,
+                sway = (phase == TunnelPhase.CONNECTED),
+            )
 
             Text(
                 text = statusHeadline,
-                fontSize = 21.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = (-0.2).sp,
+                fontSize = 34.sp,
+                lineHeight = 38.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.68).sp,
                 color = AmbiColors.TextPrimary,
             )
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            if (phase == TunnelPhase.DISCONNECTED && tunnelState.lastError.isNullOrBlank()) {
                 Text(
-                    text = policySubtitle,
-                    fontSize = 13.sp,
+                    text = "Сейчас весь трафик идёт напрямую",
+                    fontSize = 14.5.sp,
                     color = AmbiColors.TextSecondary,
+                    textAlign = TextAlign.Center,
                 )
-                if (phase == TunnelPhase.CONNECTED && activeScenario == TrafficScenarios.BYPASS) {
-                    AmbiBadge(text = "Автообход активен", tone = BadgeTone.WARN)
-                }
+            }
+
+            if (phase == TunnelPhase.CONNECTED && activeScenario == TrafficScenarios.BYPASS) {
+                AmbiBadge(text = "Автообход активен", tone = BadgeTone.WARN)
             }
 
             if (phase == TunnelPhase.CONNECTED) {
                 Text(
                     text = "↓ ${formatSpeed(tunnelState.downBps)}   ↑ ${formatSpeed(tunnelState.upBps)}",
-                    style = TextStyle(fontSize = 13.sp).ambiMono(),
-                    color = AmbiColors.OkText,
+                    style = TextStyle(fontSize = 12.5.sp).ambiMono(),
+                    color = AmbiColors.TextMuted,
                 )
             } else if (!tunnelState.lastError.isNullOrBlank()) {
                 Text(
                     text = tunnelState.lastError,
                     fontSize = 12.5.sp,
                     color = AmbiColors.DangerText,
+                    textAlign = TextAlign.Center,
                 )
             }
 
@@ -185,9 +201,9 @@ fun ConnectScreen(
                     contentColor = AmbiColors.OnFilled,
                 ),
                 modifier = Modifier
-                    .widthIn(min = 220.dp, max = 280.dp)
-                    .fillMaxWidth(0.7f)
-                    .height(44.dp),
+                    .widthIn(min = AmbiDimens.CtaMinWidth, max = 280.dp)
+                    .fillMaxWidth(0.72f)
+                    .height(AmbiDimens.CtaHeight),
             ) {
                 Text(
                     text = when (phase) {
@@ -196,29 +212,13 @@ fun ConnectScreen(
                         TunnelPhase.STOPPING -> "Отключение…"
                         else -> "Подключить"
                     },
-                    fontSize = 14.5.sp,
+                    fontSize = 16.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                )
-            }
-
-            if (snapshot != null) {
-                Spacer(Modifier.height(4.dp))
-                val selectedCount = snapshot.androidSelectedPackages.size
-                val excludedCount = snapshot.androidExcludedPackages.size
-                AmbiSegmentedControl(
-                    items = listOf(
-                        RoutePolicies.VARIANT_A to "Только выбранные ($selectedCount)",
-                        RoutePolicies.VARIANT_B to "Все, кроме ($excludedCount)",
-                    ),
-                    selected = snapshot.routePolicy,
-                    onSelect = onRoutePolicyChange,
-                    modifier = Modifier.widthIn(max = 360.dp),
                 )
             }
         }
 
         if (snapshot != null) {
-            // Main / Bypass Route card
             val mainSelTag = if (activeScenario == TrafficScenarios.BYPASS) {
                 snapshot.selectedBypassTag
             } else {
@@ -234,18 +234,17 @@ fun ConnectScreen(
                         m.phase2Mbps != null && m.measuredViaBridge != n.needsXrayBridge
                     } == true
             }
-            val mainTitle = if (activeScenario == TrafficScenarios.BYPASS) "Маршрут обхода" else "Основной маршрут"
+            val mainLabel = if (activeScenario == TrafficScenarios.BYPASS) "Обход" else "Основной трафик"
             val mainName = mainNode?.displayName
                 ?: if (activeScenario == TrafficScenarios.BYPASS) "Автообход (LTE)" else "Автовыбор"
-            val mainSubtitle = if (mainNode != null) {
-                buildPingSpeedLabel(snapshot, mainNode) ?: "Основной узел · ${mainNode.protocol.uppercase()}"
+            val mainMetricsText = if (mainNode != null) {
+                buildPingSpeedLabel(snapshot, mainNode) ?: mainNode.protocol.uppercase()
             } else if (hasStaleScanCache) {
-                "Запустите «Пинг и скорость»"
+                "нужен замер"
             } else {
-                "Лучший по задержке и скорости"
+                "по пингу и скорости"
             }
 
-            // AI Route card
             val aiNode: NodePublicView? = findValidNode(snapshot, snapshot.selectedAiTag, activeScenario)
                 ?: findValidNode(snapshot, snapshot.resolvedAiNow, activeScenario)
                 ?: findValidNode(snapshot, snapshot.autoAiTag, activeScenario)
@@ -254,67 +253,72 @@ fun ConnectScreen(
                         !n.isReserve &&
                         (activeScenario == TrafficScenarios.BYPASS || n.role != NodeRoles.BYPASS)
                 }
-
-            val aiMetrics = aiNode?.let { nodeScanMetrics(snapshot, it) }
             val aiName = aiNode?.displayName ?: "Автовыбор ИИ"
-            val aiSubtitle = if (aiNode != null) {
+            val aiMetricsText = if (aiNode != null) {
                 buildPingSpeedLabel(snapshot, aiNode) ?: "ИИ · ${aiNode.countryCode}"
             } else {
-                "Gemini / ChatGPT / Claude"
+                "Gemini, ChatGPT"
             }
 
-            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                if (maxWidth >= 520.dp) {
+            // Two route rows inside one borderless surface list
+            AmbiPanelList {
+                RouteSelectionRow(
+                    routeLabel = mainLabel,
+                    serverName = mainName,
+                    metricsText = mainMetricsText,
+                    hasNumericMetrics = mainNode != null && buildPingSpeedLabel(snapshot, mainNode) != null,
+                    countryCode = mainNode?.countryCode.orEmpty(),
+                    isAi = false,
+                    onClick = { onOpenPicker(PickerTarget.MAIN) },
+                )
+                AmbiPanelDivider()
+                RouteSelectionRow(
+                    routeLabel = "ИИ-сервисы",
+                    serverName = aiName,
+                    metricsText = aiMetricsText,
+                    hasNumericMetrics = aiNode != null && buildPingSpeedLabel(snapshot, aiNode) != null,
+                    countryCode = aiNode?.countryCode.orEmpty(),
+                    isAi = true,
+                    onClick = { onOpenPicker(PickerTarget.AI) },
+                )
+            }
+
+            // Mode segmented control directly above "Как пойдёт трафик" card
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                AmbiSegmentedControl(
+                    items = listOf(
+                        RoutePolicies.VARIANT_A to "Только выбранные",
+                        RoutePolicies.VARIANT_B to "Все, кроме исключений",
+                    ),
+                    selected = snapshot.routePolicy,
+                    onSelect = onRoutePolicyChange,
+                    primaryAccent = true,
+                )
+
+                TrafficSummaryCard(
+                    snapshot = snapshot,
+                    onOpenAllRules = onOpenAppsTab,
+                )
+            }
+
+            if (snapshot.subscriptions.isEmpty()) {
+                AmbiCard {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(IntrinsicSize.Max),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        RouteSelectionCard(
-                            title = mainTitle,
-                            serverName = mainName,
-                            subtitle = mainSubtitle,
-                            countryCode = mainNode?.countryCode.orEmpty(),
-                            isAi = false,
-                            badgeText = null,
-                            onClick = { onOpenPicker(PickerTarget.MAIN) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
+                        Text(
+                            text = "Добавьте подписку, чтобы подключиться к серверам",
+                            color = AmbiColors.TextSecondary,
+                            fontSize = 13.5.sp,
+                            modifier = Modifier.weight(1f),
                         )
-                        RouteSelectionCard(
-                            title = "ИИ и сервисы",
-                            serverName = aiName,
-                            subtitle = aiSubtitle,
-                            countryCode = aiNode?.countryCode ?: "",
-                            isAi = true,
-                            badgeText = geminiBadgeLabel(aiMetrics),
-                            onClick = { onOpenPicker(PickerTarget.AI) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                    }
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        RouteSelectionCard(
-                            title = mainTitle,
-                            serverName = mainName,
-                            subtitle = mainSubtitle,
-                            countryCode = mainNode?.countryCode.orEmpty(),
-                            isAi = false,
-                            badgeText = null,
-                            onClick = { onOpenPicker(PickerTarget.MAIN) },
-                        )
-                        RouteSelectionCard(
-                            title = "ИИ и сервисы",
-                            serverName = aiName,
-                            subtitle = aiSubtitle,
-                            countryCode = aiNode?.countryCode ?: "",
-                            isAi = true,
-                            badgeText = geminiBadgeLabel(aiMetrics),
-                            onClick = { onOpenPicker(PickerTarget.AI) },
+                        AmbiButton(
+                            text = "Добавить",
+                            onClick = onOpenAddSubscription,
+                            kind = AmbiButtonKind.PRIMARY,
+                            compact = true,
                         )
                     }
                 }
@@ -328,39 +332,11 @@ fun ConnectScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "Старые замеры скорости не учитываются в v1.0.11+ — запустите «Пинг и скорость» во вкладке «Серверы».",
+                        text = "Старые замеры скорости не учитываются — запустите «Пинг и скорость» во вкладке «Серверы и подписки».",
                         color = AmbiColors.AmberText,
                         fontSize = 12.sp,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                     )
-                }
-            }
-
-            if (snapshot.subscriptions.isEmpty()) {
-                Surface(
-                    shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
-                    color = AmbiColors.AmberBg,
-                    border = BorderStroke(1.dp, AmbiColors.AmberBorder),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = "Нет подписок. Добавьте ссылку для подключения.",
-                            color = AmbiColors.AmberText,
-                            fontSize = 12.5.sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                        AmbiButton(
-                            text = "+ Подписка",
-                            onClick = onOpenAddSubscription,
-                            kind = AmbiButtonKind.PRIMARY,
-                            compact = true,
-                        )
-                    }
                 }
             }
 
@@ -447,82 +423,239 @@ fun ConnectScreen(
 }
 
 @Composable
-private fun RouteSelectionCard(
-    title: String,
+private fun RouteSelectionRow(
+    routeLabel: String,
     serverName: String,
-    subtitle: String,
+    metricsText: String,
+    hasNumericMetrics: Boolean,
     countryCode: String,
     isAi: Boolean,
-    badgeText: String?,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
-    AmbiCard(
-        modifier = modifier.defaultMinSize(minHeight = 96.dp),
-        onClick = onClick,
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = AmbiDimens.RowMinHeight)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        CountryCodeFlag(countryCode = countryCode, isAi = isAi, size = 26.dp)
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = routeLabel,
+                fontSize = 12.sp,
+                color = AmbiColors.TextMuted,
+                maxLines = 1,
+            )
+            Text(
+                text = serverName,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = AmbiColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Text(
+            text = metricsText,
+            style = if (hasNumericMetrics) TextStyle(fontSize = 12.5.sp).ambiMono() else TextStyle(fontSize = 12.5.sp),
+            color = AmbiColors.TextMuted,
+            maxLines = 1,
+        )
+        Icon(
+            painter = painterResource(R.drawable.ic_chevron_right),
+            contentDescription = null,
+            tint = AmbiColors.TextPrimary,
+            modifier = Modifier.size(16.dp),
+        )
+    }
+}
+
+@Composable
+private fun TrafficSummaryCard(
+    snapshot: AppSnapshot,
+    onOpenAllRules: () -> Unit,
+) {
+    val context = LocalContext.current
+    val isVariantA = snapshot.routePolicy == RoutePolicies.VARIANT_A
+    val activePkgs = if (isVariantA) snapshot.androidSelectedPackages else snapshot.androidExcludedPackages
+    val tunSites = snapshot.domainRules.eu.size + snapshot.domainRules.us.size
+    val directSites = snapshot.domainRules.direct.size
+
+    val appNames = remember(activePkgs) {
+        activePkgs.take(2).map { resolveAppLabelSafe(context, it) }
+    }
+
+    AmbiCard {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
+            Text(
+                text = "Как пойдёт трафик",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = AmbiColors.TextPrimary,
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Text(
-                    text = title,
-                    fontSize = 12.sp,
-                    color = AmbiColors.TextSecondary,
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Column(
+                    modifier = Modifier.weight(1.1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    CountryCodeFlag(countryCode = countryCode, isAi = isAi, size = 18.dp)
                     Text(
-                        text = serverName,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = AmbiColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        text = "Через туннель",
+                        fontSize = 12.5.sp,
+                        color = AmbiColors.TextMuted,
                     )
-                }
-                Row(
-                    modifier = Modifier.defaultMinSize(minHeight = 22.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (!badgeText.isNullOrBlank()) {
-                        AmbiBadge(text = badgeText, tone = BadgeTone.OK)
-                    }
-                    val showSub = badgeText.isNullOrBlank() ||
-                        subtitle.contains("мс") ||
-                        subtitle.contains("Мбит")
-                    if (showSub) {
-                        val isNumMetric = subtitle.contains("мс") || subtitle.contains("Мбит")
+                    if (isVariantA) {
+                        SummaryPackageBlock(
+                            packages = activePkgs,
+                            previewNames = appNames,
+                            emptyTitle = if (tunSites > 0) "Выбранные сайты" else "Ничего не выбрано",
+                            emptySub = if (tunSites > 0) "$tunSites сайтов" else "выберите приложения",
+                            extraSuffix = if (tunSites > 0) "$tunSites сайтов" else null,
+                        )
+                    } else {
                         Text(
-                            text = subtitle,
-                            style = TextStyle(fontSize = 12.sp).ambiMono(),
-                            color = if (isNumMetric) AmbiColors.TextSecondary else AmbiColors.TextMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            text = "Всё остальное",
+                            fontSize = 13.5.sp,
+                            color = AmbiColors.TextPrimary,
+                        )
+                        Text(
+                            text = "кроме исключений",
+                            fontSize = 13.sp,
+                            color = AmbiColors.TextMuted,
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .fillMaxHeight()
+                        .background(AmbiColors.BorderSubtle),
+                )
+
+                Column(
+                    modifier = Modifier.weight(0.95f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (isVariantA) "Напрямую" else "Напрямую (исключения)",
+                        fontSize = 12.5.sp,
+                        color = AmbiColors.TextMuted,
+                    )
+                    if (isVariantA) {
+                        Text(
+                            text = "Всё остальное",
+                            fontSize = 13.5.sp,
+                            color = AmbiColors.TextPrimary,
+                        )
+                        Text(
+                            text = if (directSites > 0) "и $directSites сайтов РФ" else "и сайты РФ",
+                            fontSize = 13.sp,
+                            color = AmbiColors.TextMuted,
+                        )
+                    } else {
+                        SummaryPackageBlock(
+                            packages = activePkgs,
+                            previewNames = appNames,
+                            emptyTitle = "Системные",
+                            emptySub = if (directSites > 0) "и $directSites сайтов РФ" else "и сайты РФ",
+                            extraSuffix = if (directSites > 0) "$directSites сайтов РФ" else null,
                         )
                     }
                 }
             }
 
-            Icon(
-                painter = painterResource(R.drawable.ic_chevron_right),
-                contentDescription = null,
-                tint = AmbiColors.TextMuted,
-                modifier = Modifier.size(16.dp),
+            AmbiPanelDivider()
+
+            AmbiLinkButton(
+                text = "Все правила",
+                onClick = onOpenAllRules,
             )
         }
     }
+}
+
+@Composable
+private fun SummaryPackageBlock(
+    packages: List<String>,
+    previewNames: List<String>,
+    emptyTitle: String,
+    emptySub: String,
+    extraSuffix: String?,
+) {
+    if (packages.isEmpty()) {
+        Text(text = emptyTitle, fontSize = 13.5.sp, color = AmbiColors.TextPrimary)
+        Text(text = emptySub, fontSize = 13.sp, color = AmbiColors.TextMuted)
+        return
+    }
+
+    val context = LocalContext.current
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (pkg in packages.take(3)) {
+            var bmp by remember(pkg) { mutableStateOf<ImageBitmap?>(AppIconCache.getCached(pkg)) }
+            LaunchedEffect(pkg) {
+                if (bmp == null) {
+                    bmp = AppIconCache.loadIcon(context, pkg)
+                }
+            }
+            val loaded = bmp
+            if (loaded != null) {
+                Image(bitmap = loaded, contentDescription = null, modifier = Modifier.size(20.dp))
+            } else {
+                Icon(
+                    painter = painterResource(R.drawable.ic_app_default),
+                    contentDescription = null,
+                    tint = AmbiColors.TextSecondary,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
+
+    val rest = (packages.size - 2).coerceAtLeast(0)
+    val subParts = buildList {
+        if (rest > 0) add("и ещё $rest")
+        if (!extraSuffix.isNullOrBlank()) add(extraSuffix)
+    }
+    Column {
+        Text(
+            text = previewNames.joinToString(", "),
+            fontSize = 13.5.sp,
+            color = AmbiColors.TextPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (subParts.isNotEmpty()) {
+            Text(
+                text = subParts.joinToString(" · "),
+                fontSize = 12.5.sp,
+                color = AmbiColors.TextMuted,
+            )
+        }
+    }
+}
+
+private fun resolveAppLabelSafe(context: Context, packageName: String): String {
+    return runCatching {
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getApplicationInfo(packageName, 0)
+        }
+        context.packageManager.getApplicationLabel(info).toString().trim()
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: packageName.substringAfterLast('.')
 }
 
 private fun findValidNode(
@@ -541,7 +674,7 @@ private fun buildPingSpeedLabel(snap: AppSnapshot, node: NodePublicView): String
     val ping = m.ttfbMs
     val speed = m.phase2Mbps
     return when {
-        ping != null && speed != null -> "$ping мс · ${String.format(Locale.US, "%.1f", speed)} Мбит/с"
+        ping != null && speed != null -> "$ping мс · ${String.format(Locale.US, "%.1f", speed)}"
         ping != null -> "$ping мс"
         speed != null -> "${String.format(Locale.US, "%.1f", speed)} Мбит/с"
         else -> null

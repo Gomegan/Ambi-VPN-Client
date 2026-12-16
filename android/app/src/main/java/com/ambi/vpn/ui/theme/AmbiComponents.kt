@@ -1,6 +1,13 @@
 package com.ambi.vpn.ui.theme
 
+import android.provider.Settings
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -14,27 +21,41 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -62,6 +83,7 @@ fun AmbiCard(
     modifier: Modifier = Modifier,
     selected: Boolean = false,
     muted: Boolean = false,
+    bordered: Boolean = false,
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -70,7 +92,11 @@ fun AmbiCard(
         muted -> AmbiColors.BgSurfaceMuted
         else -> AmbiColors.BgSurface
     }
-    val border = if (selected) AmbiColors.BorderAccent else AmbiColors.BorderSubtle
+    val borderStroke = when {
+        selected -> BorderStroke(1.dp, AmbiColors.BorderAccent)
+        bordered -> BorderStroke(1.dp, AmbiColors.BorderSubtle)
+        else -> null
+    }
     val shape = RoundedCornerShape(AmbiDimens.RadiusSurface)
     Surface(
         modifier = modifier
@@ -78,7 +104,7 @@ fun AmbiCard(
             .then(if (onClick != null) Modifier.clip(shape).clickable(onClick = onClick) else Modifier),
         shape = shape,
         color = bg,
-        border = BorderStroke(1.dp, border),
+        border = borderStroke,
     ) {
         Column(content = content)
     }
@@ -93,7 +119,6 @@ fun AmbiPanelList(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
         color = AmbiColors.BgSurface,
-        border = BorderStroke(1.dp, AmbiColors.BorderSubtle),
     ) {
         Column(content = content)
     }
@@ -111,10 +136,10 @@ fun AmbiSectionLabel(
 ) {
     Text(
         text = text,
-        modifier = modifier.padding(bottom = 2.dp),
-        fontSize = 12.5.sp,
-        fontWeight = FontWeight.SemiBold,
-        color = AmbiColors.TextSecondary,
+        modifier = modifier.padding(top = 4.dp, bottom = 2.dp),
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+        color = AmbiColors.TextMuted,
     )
 }
 
@@ -123,6 +148,7 @@ enum class AmbiButtonKind {
     PRIMARY,
     CONNECT,
     DANGER,
+    OUTLINE_DANGER,
 }
 
 @Composable
@@ -138,13 +164,15 @@ fun AmbiButton(
         AmbiButtonKind.PRIMARY -> Triple(AmbiColors.AccentPrimary, AmbiColors.AccentPrimary, AmbiColors.OnFilled)
         AmbiButtonKind.CONNECT -> Triple(AmbiColors.AccentConnect, AmbiColors.AccentConnect, AmbiColors.OnFilled)
         AmbiButtonKind.DANGER -> Triple(AmbiColors.Danger, AmbiColors.Danger, AmbiColors.OnFilled)
+        AmbiButtonKind.OUTLINE_DANGER -> Triple(Color.Transparent, AmbiColors.Danger, AmbiColors.DangerText)
         AmbiButtonKind.SECONDARY -> Triple(AmbiColors.BgElevated, AmbiColors.BorderStrong, AmbiColors.TextPrimary)
     }
     val shape = RoundedCornerShape(AmbiDimens.RadiusControl)
-    val padV = if (compact) 6.dp else 9.dp
+    val padV = if (compact) 6.dp else 8.dp
     val padH = if (compact) 11.dp else 14.dp
     Surface(
         modifier = modifier
+            .defaultMinSize(minHeight = if (compact) 32.dp else AmbiDimens.ButtonHeight)
             .clip(shape)
             .clickable(enabled = enabled, onClick = onClick),
         shape = shape,
@@ -157,13 +185,212 @@ fun AmbiButton(
         ) {
             Text(
                 text = text,
-                fontSize = if (compact) 12.5.sp else 13.sp,
-                fontWeight = FontWeight.Medium,
+                fontSize = if (compact) 12.5.sp else 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
                 color = if (enabled) fg else fg.copy(alpha = 0.6f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
+    }
+}
+
+data class AmbiMenuAction(
+    val label: String,
+    val isDanger: Boolean = false,
+    val enabled: Boolean = true,
+    val onClick: () -> Unit,
+)
+
+@Composable
+fun AmbiSplitActionButton(
+    primaryLabel: String,
+    onPrimaryClick: () -> Unit,
+    menuActions: List<AmbiMenuAction>,
+    menuContentDescription: String,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val groupShape = RoundedCornerShape(AmbiDimens.RadiusControl)
+    Box(modifier = modifier) {
+        Surface(
+            shape = groupShape,
+            color = AmbiColors.BgElevated,
+            border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+        ) {
+            Row(
+                modifier = Modifier.defaultMinSize(minHeight = AmbiDimens.ButtonHeight),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = AmbiDimens.ButtonHeight)
+                        .clickable(onClick = onPrimaryClick)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = primaryLabel,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AmbiColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .heightIn(min = 24.dp)
+                        .background(AmbiColors.BorderStrong),
+                )
+                Box(
+                    modifier = Modifier
+                        .size(width = 36.dp, height = AmbiDimens.ButtonHeight)
+                        .semantics { this.contentDescription = menuContentDescription }
+                        .clickable(role = Role.Button) { expanded = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_chevron_down),
+                        contentDescription = null,
+                        tint = AmbiColors.TextPrimary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+        }
+        AmbiDropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            actions = menuActions,
+        )
+    }
+}
+
+@Composable
+fun AmbiDropdownMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    actions: List<AmbiMenuAction>,
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        shape = RoundedCornerShape(AmbiDimens.RadiusSegment),
+        containerColor = AmbiColors.BgDialog,
+        border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+    ) {
+        for (action in actions) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = action.label,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = when {
+                            !action.enabled -> AmbiColors.TextMuted
+                            action.isDanger -> AmbiColors.DangerText
+                            else -> AmbiColors.TextPrimary
+                        },
+                    )
+                },
+                enabled = action.enabled,
+                onClick = {
+                    onDismissRequest()
+                    action.onClick()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+fun AmbiSearchField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    accessibleLabel: String,
+    modifier: Modifier = Modifier,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(AmbiDimens.RadiusControl)
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 40.dp)
+            .semantics { this.contentDescription = accessibleLabel },
+        shape = shape,
+        color = AmbiColors.BgInput,
+        border = BorderStroke(1.dp, if (focused) AmbiColors.FocusRing else AmbiColors.BorderSubtle),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_search),
+                contentDescription = null,
+                tint = AmbiColors.TextMuted,
+                modifier = Modifier.size(18.dp),
+            )
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        fontFamily = OnestFontFamily,
+                        fontSize = 14.sp,
+                        color = AmbiColors.TextPrimary,
+                    ),
+                    cursorBrush = SolidColor(AmbiColors.TextPrimary),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { focused = it.isFocused },
+                )
+            }
+            if (value.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(AmbiDimens.RadiusControl))
+                        .semantics { this.contentDescription = "Очистить поиск" }
+                        .clickable { onValueChange("") },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_close_sm),
+                        contentDescription = null,
+                        tint = AmbiColors.TextSecondary,
+                        modifier = Modifier.size(12.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AmbiLinkButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .defaultMinSize(minHeight = 32.dp)
+            .clip(RoundedCornerShape(AmbiDimens.RadiusControl))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = 6.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Text(
+            text = text,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = AmbiColors.Link,
+        )
     }
 }
 
@@ -269,37 +496,59 @@ fun <T> AmbiSegmentedControl(
     selected: T,
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
+    primaryAccent: Boolean = false,
+) {
+    AmbiSegmentedControlRich(
+        items = items.map { (v, l) -> v to AnnotatedString(l) },
+        selected = selected,
+        onSelect = onSelect,
+        modifier = modifier,
+        primaryAccent = primaryAccent,
+    )
+}
+
+@Composable
+fun <T> AmbiSegmentedControlRich(
+    items: List<Pair<T, AnnotatedString>>,
+    selected: T,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    primaryAccent: Boolean = false,
 ) {
     val trackShape = RoundedCornerShape(AmbiDimens.RadiusSegment)
     val itemShape = RoundedCornerShape(AmbiDimens.RadiusControl)
+    val trackBg = if (primaryAccent) AmbiColors.BgInput else AmbiColors.BgSurface
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(AmbiColors.BgSurfaceMuted, trackShape)
+            .background(trackBg, trackShape)
             .border(1.dp, AmbiColors.BorderSubtle, trackShape)
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         for ((value, label) in items) {
             val isSelected = value == selected
+            val activeBg = if (primaryAccent) AmbiColors.AccentPrimary else AmbiColors.BgElevated
+            val activeFg = if (primaryAccent) AmbiColors.OnFilled else AmbiColors.TextPrimary
             Box(
                 modifier = Modifier
                     .weight(1f)
+                    .defaultMinSize(minHeight = if (primaryAccent) 36.dp else 32.dp)
                     .clip(itemShape)
-                    .background(if (isSelected) AmbiColors.BgElevated else Color.Transparent, itemShape)
+                    .background(if (isSelected) activeBg else Color.Transparent, itemShape)
                     .clickable { onSelect(value) }
-                    .padding(horizontal = 8.dp, vertical = 7.dp),
+                    .padding(horizontal = 6.dp, vertical = 7.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = label,
                     style = TextStyle(
                         fontFamily = OnestFontFamily,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium,
+                        fontSize = if (primaryAccent) 12.5.sp else 12.sp,
+                        fontWeight = FontWeight.SemiBold,
                         platformStyle = PlatformTextStyle(includeFontPadding = false),
                     ),
-                    color = if (isSelected) AmbiColors.TextPrimary else AmbiColors.TextSecondary,
+                    color = if (isSelected) activeFg else AmbiColors.TextSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -352,9 +601,38 @@ fun AmbiSwitch(
 fun AmbiMascotCanvas(
     state: MascotState,
     modifier: Modifier = Modifier,
-    width: Dp = 76.dp,
-    height: Dp = 54.dp,
+    width: Dp = 156.dp,
+    height: Dp = 156.dp,
+    sway: Boolean = false,
 ) {
+    val context = LocalContext.current
+    val animatorEnabled = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) > 0f
+        }.getOrDefault(true)
+    }
+
+    val shouldAnimate = sway && animatorEnabled && state != MascotState.OFF
+    val swayDeg: Float = if (shouldAnimate) {
+        val transition = rememberInfiniteTransition(label = "mascot_gill_sway")
+        val value by transition.animateFloat(
+            initialValue = -4f,
+            targetValue = 5f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1800, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "gill_angle",
+        )
+        value
+    } else {
+        0f
+    }
+
     val gillColor = when (state) {
         MascotState.OFF -> AmbiColors.MascotGillOff
         MascotState.NORMAL -> AmbiColors.MascotGillOn
@@ -383,12 +661,16 @@ fun AmbiMascotCanvas(
             )
         }
 
-        gill(156f, 212f, 108f, 164f)
-        gill(144f, 260f, 84f, 244f)
-        gill(152f, 304f, 102f, 318f)
-        gill(356f, 212f, 404f, 164f)
-        gill(368f, 260f, 428f, 244f)
-        gill(360f, 304f, 410f, 318f)
+        rotate(degrees = swayDeg, pivot = Offset(sx(156f), sy(260f))) {
+            gill(156f, 212f, 108f, 164f)
+            gill(144f, 260f, 84f, 244f)
+            gill(152f, 304f, 102f, 318f)
+        }
+        rotate(degrees = -swayDeg, pivot = Offset(sx(356f), sy(260f))) {
+            gill(356f, 212f, 404f, 164f)
+            gill(368f, 260f, 428f, 244f)
+            gill(360f, 304f, 410f, 318f)
+        }
 
         val headPath = Path().apply {
             moveTo(sx(256f), sy(168f))
@@ -483,7 +765,7 @@ fun flagDrawableRes(countryCode: String): Int? {
 fun CountryCodeFlag(
     countryCode: String,
     isAi: Boolean = false,
-    size: Dp = 20.dp,
+    size: Dp = 24.dp,
     modifier: Modifier = Modifier,
 ) {
     val cc = countryCode.trim().uppercase()
@@ -521,7 +803,7 @@ fun CountryCodeFlag(
         Text(
             text = cc.take(2),
             style = TextStyle(
-                fontSize = 8.5.sp,
+                fontSize = 9.sp,
                 fontWeight = FontWeight.SemiBold,
                 platformStyle = PlatformTextStyle(includeFontPadding = false),
             ).ambiMono(),

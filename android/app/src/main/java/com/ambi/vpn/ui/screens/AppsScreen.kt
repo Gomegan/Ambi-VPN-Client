@@ -5,7 +5,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,13 +14,13 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -34,12 +34,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ambi.vpn.R
@@ -54,11 +58,16 @@ import com.ambi.vpn.ui.theme.AmbiButtonKind
 import com.ambi.vpn.ui.theme.AmbiCard
 import com.ambi.vpn.ui.theme.AmbiColors
 import com.ambi.vpn.ui.theme.AmbiDimens
+import com.ambi.vpn.ui.theme.AmbiDropdownMenu
 import com.ambi.vpn.ui.theme.AmbiFilterPill
+import com.ambi.vpn.ui.theme.AmbiMenuAction
 import com.ambi.vpn.ui.theme.AmbiPanelDivider
 import com.ambi.vpn.ui.theme.AmbiPanelList
+import com.ambi.vpn.ui.theme.AmbiSearchField
 import com.ambi.vpn.ui.theme.AmbiSegmentedControl
+import com.ambi.vpn.ui.theme.AmbiSegmentedControlRich
 import com.ambi.vpn.ui.theme.AmbiSquareIconButton
+import com.ambi.vpn.ui.theme.JetBrainsMonoFontFamily
 import com.ambi.vpn.ui.theme.ambiMono
 
 private enum class AppsSubTab {
@@ -143,6 +152,19 @@ private fun isPkgInstalledDirect(context: Context, pkg: String): Boolean {
     }
 }
 
+private fun resolvePackageLabel(context: Context, pkg: String, appsByPkg: Map<String, InstalledAppInfo>): String {
+    appsByPkg[pkg]?.label?.takeIf { it.isNotBlank() }?.let { return it }
+    return runCatching {
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getApplicationInfo(pkg, 0)
+        }
+        context.packageManager.getApplicationLabel(info).toString().trim()
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: pkg
+}
+
 @Composable
 fun AppsScreen(
     snapshot: AppSnapshot?,
@@ -185,17 +207,28 @@ fun AppsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            text = "Приложения и сайты",
-            fontSize = 18.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = (-0.15).sp,
+            text = "Программы и сайты",
+            fontSize = 24.sp,
+            lineHeight = 30.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.24).sp,
             color = AmbiColors.TextPrimary,
         )
 
-        AmbiSegmentedControl(
+        AmbiSegmentedControlRich(
             items = listOf(
-                AppsSubTab.APPS to "Приложения ($activeCount)",
-                AppsSubTab.DOMAINS to "Сайты и домены ($totalDomains)",
+                AppsSubTab.APPS to buildAnnotatedString {
+                    append("Программы ")
+                    withStyle(SpanStyle(color = AmbiColors.TextMuted, fontFamily = JetBrainsMonoFontFamily)) {
+                        append(activeCount.toString())
+                    }
+                },
+                AppsSubTab.DOMAINS to buildAnnotatedString {
+                    append("Сайты и домены ")
+                    withStyle(SpanStyle(color = AmbiColors.TextMuted, fontFamily = JetBrainsMonoFontFamily)) {
+                        append(totalDomains.toString())
+                    }
+                },
             ),
             selected = subTab,
             onSelect = { subTab = it },
@@ -233,7 +266,6 @@ fun AppsScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AppsSubTabContent(
     snapshot: AppSnapshot,
@@ -249,6 +281,9 @@ private fun AppsSubTabContent(
     val appsByPkg = remember(installedApps) { installedApps.associateBy { it.packageName } }
     val isVariantA = snapshot.routePolicy == RoutePolicies.VARIANT_A
     val currentPackages = if (isVariantA) snapshot.androidSelectedPackages else snapshot.androidExcludedPackages
+    var search by remember { mutableStateOf("") }
+    var sortAlpha by remember { mutableStateOf(false) }
+    var presetsMenuOpen by remember { mutableStateOf(false) }
 
     fun addPreset(candidates: List<String>, labelRu: String) {
         val matching = candidates.filter { pkg ->
@@ -268,64 +303,107 @@ private fun AppsSubTabContent(
         onApplyPresetMessage("Добавлено $addedCount прил. из набора «$labelRu»")
     }
 
+    val displayedPackages = remember(currentPackages, appsByPkg, search, sortAlpha) {
+        val q = search.trim().lowercase()
+        val pairs = currentPackages.map { pkg ->
+            pkg to resolvePackageLabel(context, pkg, appsByPkg)
+        }.filter { (pkg, lbl) ->
+            q.isEmpty() || lbl.lowercase().contains(q) || pkg.lowercase().contains(q)
+        }
+        if (sortAlpha) {
+            pairs.sortedBy { it.second.lowercase() }
+        } else {
+            pairs
+        }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
-            AmbiSegmentedControl(
-                items = listOf(
-                    RoutePolicies.VARIANT_A to "Только выбранные (${snapshot.androidSelectedPackages.size})",
-                    RoutePolicies.VARIANT_B to "Все, кроме (${snapshot.androidExcludedPackages.size})",
-                ),
-                selected = snapshot.routePolicy,
-                onSelect = onRoutePolicyChange,
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                AmbiSegmentedControl(
+                    items = listOf(
+                        RoutePolicies.VARIANT_A to "Только выбранные",
+                        RoutePolicies.VARIANT_B to "Все, кроме исключений",
+                    ),
+                    selected = snapshot.routePolicy,
+                    onSelect = onRoutePolicyChange,
+                )
+                Text(
+                    text = if (isVariantA) {
+                        "Через туннель пойдут только приложения из списка"
+                    } else {
+                        "Через туннель пойдут все приложения, кроме исключений"
+                    },
+                    fontSize = 13.sp,
+                    color = AmbiColors.TextSecondary,
+                )
+            }
         }
 
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                AmbiButton(
-                    text = if (isVariantA) "Выбрать приложения…" else "Выбрать исключения…",
-                    onClick = onOpenAppsPicker,
-                    kind = AmbiButtonKind.PRIMARY,
-                    modifier = Modifier.fillMaxWidth(),
+                AmbiSearchField(
+                    value = search,
+                    onValueChange = { search = it },
+                    accessibleLabel = "Поиск приложения",
                 )
 
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = "Наборы:",
-                        fontSize = 12.sp,
-                        color = AmbiColors.TextMuted,
-                        maxLines = 1,
+                    AmbiButton(
+                        text = if (isVariantA) "Выбрать приложения…" else "Выбрать исключения…",
+                        onClick = onOpenAppsPicker,
+                        kind = AmbiButtonKind.PRIMARY,
+                        modifier = Modifier.weight(1f),
                     )
-                    AmbiFilterPill(
-                        text = "+ ИИ-сервисы",
-                        selected = false,
-                        onClick = { addPreset(AI_PRESET_PACKAGES, "ИИ-сервисы") },
-                    )
-                    AmbiFilterPill(
-                        text = "+ Браузеры",
-                        selected = false,
-                        onClick = { addPreset(BROWSER_PRESET_PACKAGES, "Браузеры") },
-                    )
-                    AmbiFilterPill(
-                        text = "+ Мессенджеры",
-                        selected = false,
-                        onClick = { addPreset(MESSENGER_PRESET_PACKAGES, "Мессенджеры") },
-                    )
-                    AmbiFilterPill(
-                        text = "+ Банки и РФ",
-                        selected = false,
-                        onClick = { addPreset(RF_BANKS_PRESET_PACKAGES, "Банки и РФ") },
-                    )
+                    Box {
+                        val shape = RoundedCornerShape(AmbiDimens.RadiusControl)
+                        Surface(
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = AmbiDimens.ButtonHeight)
+                                .clip(shape)
+                                .clickable { presetsMenuOpen = true },
+                            shape = shape,
+                            color = AmbiColors.BgElevated,
+                            border = BorderStroke(1.dp, AmbiColors.BorderStrong),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "Набор",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = AmbiColors.TextPrimary,
+                                )
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_chevron_down),
+                                    contentDescription = null,
+                                    tint = AmbiColors.TextPrimary,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                        }
+                        AmbiDropdownMenu(
+                            expanded = presetsMenuOpen,
+                            onDismissRequest = { presetsMenuOpen = false },
+                            actions = listOf(
+                                AmbiMenuAction("ИИ-сервисы") { addPreset(AI_PRESET_PACKAGES, "ИИ-сервисы") },
+                                AmbiMenuAction("Браузеры") { addPreset(BROWSER_PRESET_PACKAGES, "Браузеры") },
+                                AmbiMenuAction("Мессенджеры") { addPreset(MESSENGER_PRESET_PACKAGES, "Мессенджеры") },
+                                AmbiMenuAction("Банки и РФ") { addPreset(RF_BANKS_PRESET_PACKAGES, "Банки и РФ") },
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -368,31 +446,63 @@ private fun AppsSubTabContent(
                         } else {
                             "Исключений нет. Весь трафик приложений (кроме Ambi) идёт через VPN."
                         },
-                        fontSize = 13.sp,
-                        color = AmbiColors.TextSecondary,
-                        modifier = Modifier.padding(14.dp),
+                        fontSize = 13.5.sp,
+                        color = AmbiColors.TextMuted,
+                        modifier = Modifier.padding(16.dp),
                     )
                 }
             }
         } else {
             item {
                 AmbiPanelList {
-                    currentPackages.forEachIndexed { index, pkg ->
-                        if (index > 0) AmbiPanelDivider()
-                        val info = appsByPkg[pkg]
-                        SelectedPackageRow(
-                            packageName = pkg,
-                            label = info?.label,
-                            isVariantA = isVariantA,
-                            onRemove = {
-                                val updated = currentPackages.filterNot { it == pkg }
-                                if (isVariantA) {
-                                    onUpdatePackages(updated, snapshot.androidExcludedPackages)
-                                } else {
-                                    onUpdatePackages(snapshot.androidSelectedPackages, updated)
-                                }
-                            },
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Выбрано ${currentPackages.size}",
+                            style = TextStyle(fontSize = 12.5.sp).ambiMono(),
+                            color = AmbiColors.TextSecondary,
                         )
+                        Text(
+                            text = if (sortAlpha) "По алфавиту" else "По порядку",
+                            fontSize = 12.5.sp,
+                            color = AmbiColors.TextSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(AmbiDimens.RadiusControl))
+                                .clickable { sortAlpha = !sortAlpha }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+
+                    if (displayedPackages.isEmpty()) {
+                        AmbiPanelDivider()
+                        Text(
+                            text = "Ничего не найдено",
+                            fontSize = 13.sp,
+                            color = AmbiColors.TextMuted,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    } else {
+                        for ((pkg, label) in displayedPackages) {
+                            AmbiPanelDivider()
+                            SelectedPackageRow(
+                                packageName = pkg,
+                                label = label,
+                                isVariantA = isVariantA,
+                                onRemove = {
+                                    val updated = currentPackages.filterNot { it == pkg }
+                                    if (isVariantA) {
+                                        onUpdatePackages(updated, snapshot.androidExcludedPackages)
+                                    } else {
+                                        onUpdatePackages(snapshot.androidSelectedPackages, updated)
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -403,29 +513,11 @@ private fun AppsSubTabContent(
 @Composable
 private fun SelectedPackageRow(
     packageName: String,
-    label: String?,
+    label: String,
     isVariantA: Boolean,
     onRemove: () -> Unit,
 ) {
     val context = LocalContext.current
-    val resolvedLabel = remember(packageName, label) {
-        if (!label.isNullOrBlank()) {
-            label
-        } else {
-            runCatching {
-                val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    context.packageManager.getApplicationInfo(
-                        packageName,
-                        PackageManager.ApplicationInfoFlags.of(0L),
-                    )
-                } else {
-                    @Suppress("DEPRECATION")
-                    context.packageManager.getApplicationInfo(packageName, 0)
-                }
-                context.packageManager.getApplicationLabel(appInfo).toString().trim()
-            }.getOrNull()?.takeIf { it.isNotBlank() } ?: packageName
-        }
-    }
     var icon by remember(packageName) { mutableStateOf<ImageBitmap?>(AppIconCache.getCached(packageName)) }
     LaunchedEffect(packageName) {
         if (icon == null) {
@@ -436,9 +528,10 @@ private fun SelectedPackageRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .defaultMinSize(minHeight = AmbiDimens.RowLargeHeight)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         val bmp = icon
         if (bmp != null) {
@@ -448,13 +541,13 @@ private fun SelectedPackageRow(
                 painter = painterResource(R.drawable.ic_app_default),
                 contentDescription = null,
                 tint = AmbiColors.TextSecondary,
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(24.dp),
             )
         }
-        Column(modifier = Modifier.weight(1f)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
-                text = resolvedLabel,
-                fontSize = 13.5.sp,
+                text = label,
+                fontSize = 14.5.sp,
                 fontWeight = FontWeight.Medium,
                 color = AmbiColors.TextPrimary,
                 maxLines = 1,
@@ -476,12 +569,11 @@ private fun SelectedPackageRow(
         AmbiSquareIconButton(
             onClick = onRemove,
             contentDescription = "Удалить",
-            isDanger = true,
         ) {
             Icon(
                 painter = painterResource(R.drawable.ic_close_sm),
-                contentDescription = "Удалить",
-                tint = AmbiColors.DangerText,
+                contentDescription = null,
+                tint = AmbiColors.TextPrimary,
                 modifier = Modifier.size(13.dp),
             )
         }
@@ -527,7 +619,7 @@ private fun DomainsSubTabContent(
             ) {
                 for (c in DomainCategory.entries) {
                     AmbiFilterPill(
-                        text = "${c.label} (${categoryCount(c)})",
+                        text = "${c.label} ${categoryCount(c)}",
                         selected = c == category,
                         onClick = { onCategoryChange(c) },
                     )
@@ -570,7 +662,7 @@ private fun DomainsSubTabContent(
             ) {
                 Text(
                     text = "Правил в списке: ${domains.size}",
-                    fontSize = 12.5.sp,
+                    style = TextStyle(fontSize = 12.5.sp).ambiMono(),
                     color = AmbiColors.TextSecondary,
                 )
                 AmbiButton(
@@ -587,7 +679,7 @@ private fun DomainsSubTabContent(
                     Text(
                         text = "Доменов в этой категории нет.",
                         fontSize = 13.sp,
-                        color = AmbiColors.TextSecondary,
+                        color = AmbiColors.TextMuted,
                         modifier = Modifier.padding(14.dp),
                     )
                 }
@@ -600,7 +692,7 @@ private fun DomainsSubTabContent(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                                .padding(horizontal = 16.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -612,11 +704,17 @@ private fun DomainsSubTabContent(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
-                            AmbiButton(
-                                text = "Удалить",
+                            AmbiSquareIconButton(
                                 onClick = { onRemoveDomain(domain) },
-                                compact = true,
-                            )
+                                contentDescription = "Удалить домен",
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_close_sm),
+                                    contentDescription = null,
+                                    tint = AmbiColors.TextPrimary,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
                         }
                     }
                 }

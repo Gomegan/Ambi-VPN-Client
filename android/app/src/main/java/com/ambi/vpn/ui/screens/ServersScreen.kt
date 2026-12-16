@@ -20,13 +20,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,10 +36,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ambi.vpn.R
@@ -50,18 +54,21 @@ import com.ambi.vpn.core.NodeRoles
 import com.ambi.vpn.core.SubscriptionPriorities
 import com.ambi.vpn.core.SubscriptionPublicView
 import com.ambi.vpn.core.TrafficScenarios
-import com.ambi.vpn.ui.modals.ambiFieldColors
-import com.ambi.vpn.ui.theme.AmbiBadge
 import com.ambi.vpn.ui.theme.AmbiButton
 import com.ambi.vpn.ui.theme.AmbiButtonKind
 import com.ambi.vpn.ui.theme.AmbiCard
 import com.ambi.vpn.ui.theme.AmbiColors
 import com.ambi.vpn.ui.theme.AmbiDimens
+import com.ambi.vpn.ui.theme.AmbiDropdownMenu
 import com.ambi.vpn.ui.theme.AmbiFilterPill
+import com.ambi.vpn.ui.theme.AmbiLinkButton
+import com.ambi.vpn.ui.theme.AmbiMenuAction
+import com.ambi.vpn.ui.theme.AmbiPanelDivider
+import com.ambi.vpn.ui.theme.AmbiPanelList
+import com.ambi.vpn.ui.theme.AmbiSearchField
+import com.ambi.vpn.ui.theme.AmbiSplitActionButton
 import com.ambi.vpn.ui.theme.AmbiSquareIconButton
-import com.ambi.vpn.ui.theme.BadgeTone
 import com.ambi.vpn.ui.theme.CountryCodeFlag
-import com.ambi.vpn.ui.theme.OnestFontFamily
 import com.ambi.vpn.ui.theme.ambiMono
 import com.ambi.vpn.ui.theme.formatBytes
 import com.ambi.vpn.ui.theme.formatDateShort
@@ -106,7 +113,7 @@ fun ServersScreen(
     var filter by remember { mutableStateOf(ServerFilter.ALL) }
     var sort by remember { mutableStateOf(ServerSort.DEFAULT) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
-    var subsExpanded by remember { mutableStateOf(false) }
+    var subsExpanded by remember { mutableStateOf(true) }
 
     if (snapshot == null) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -121,10 +128,11 @@ fun ServersScreen(
     val filteredNodes = remember(snapshot, search, filter, sort) {
         val q = search.trim().lowercase()
         val base = snapshot.nodes.filter { n ->
+            if (n.role == NodeRoles.DIRECT) return@filter false
             val filterMatch = when (filter) {
                 ServerFilter.ALL -> true
-                ServerFilter.PRIMARY -> !n.isReserve && n.role != NodeRoles.BYPASS && n.role != NodeRoles.DIRECT
-                ServerFilter.RESERVE -> n.isReserve && n.role != NodeRoles.DIRECT
+                ServerFilter.PRIMARY -> !n.isReserve && n.role != NodeRoles.BYPASS
+                ServerFilter.RESERVE -> n.isReserve
                 ServerFilter.AI -> (n.role == NodeRoles.AI_US || isGeminiOk(nodeScanMetrics(snapshot, n))) &&
                     (snapshot.activeScenario == TrafficScenarios.BYPASS || n.role != NodeRoles.BYPASS)
                 ServerFilter.BYPASS -> n.role == NodeRoles.BYPASS
@@ -149,22 +157,35 @@ fun ServersScreen(
         }
     }
 
+    val checkMenuActions = buildList {
+        add(AmbiMenuAction("Обновить подписки") { onRefreshAllSubscriptions() })
+        add(AmbiMenuAction("Пинг", enabled = !scan.running) { onStartScan("ping", null) })
+        add(AmbiMenuAction("Пинг и скорость", enabled = !scan.running) { onStartScan("full", null) })
+        if (hasReserve) {
+            add(AmbiMenuAction("Тест резерва", enabled = !scan.running) { onStartScan("reserve", null) })
+        }
+        if (scan.running) {
+            add(AmbiMenuAction("Остановить тест", isDanger = true) { onStopScan() })
+        }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
             Text(
                 text = "Серверы и подписки",
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = (-0.15).sp,
+                fontSize = 24.sp,
+                lineHeight = 30.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.24).sp,
                 color = AmbiColors.TextPrimary,
             )
         }
 
-        // Top action grid matching Windows toolbar buttons
+        // Top primary action + split check button ("Обновить подписки" + ▾ menu)
         item {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -173,18 +194,19 @@ fun ServersScreen(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     AmbiButton(
-                        text = "+ Подписка",
+                        text = "Добавить подписку",
                         onClick = onOpenAddSubscription,
                         kind = AmbiButtonKind.PRIMARY,
                         modifier = Modifier.weight(1f),
                     )
-                    AmbiButton(
-                        text = "Обновить все",
-                        onClick = onRefreshAllSubscriptions,
-                        kind = AmbiButtonKind.SECONDARY,
-                        modifier = Modifier.weight(1f),
+                    AmbiSplitActionButton(
+                        primaryLabel = "Обновить подписки",
+                        onPrimaryClick = onRefreshAllSubscriptions,
+                        menuActions = checkMenuActions,
+                        menuContentDescription = "Варианты обновления и проверки",
                     )
                 }
 
@@ -195,36 +217,17 @@ fun ServersScreen(
                         kind = AmbiButtonKind.DANGER,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        AmbiButton(
-                            text = "Пинг",
-                            onClick = { onStartScan("ping", null) },
-                            kind = AmbiButtonKind.SECONDARY,
-                            modifier = Modifier.weight(1f),
-                        )
-                        AmbiButton(
-                            text = "Пинг и скорость",
-                            onClick = { onStartScan("full", null) },
-                            kind = AmbiButtonKind.SECONDARY,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
                 }
             }
         }
 
-        // Scan progress card matching Windows .progress-box
         if (scan.running) {
             item {
                 val progress = if (scan.total > 0) (scan.completed.toFloat() / scan.total).coerceIn(0f, 1f) else 0f
                 AmbiCard {
                     Column(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -233,7 +236,7 @@ fun ServersScreen(
                         ) {
                             Text(
                                 text = scan.message.ifBlank { "Проверка серверов…" },
-                                fontSize = 12.5.sp,
+                                fontSize = 13.sp,
                                 color = AmbiColors.TextPrimary,
                                 modifier = Modifier.weight(1f),
                                 maxLines = 1,
@@ -253,89 +256,73 @@ fun ServersScreen(
                                 .height(4.dp)
                                 .clip(RoundedCornerShape(AmbiDimens.RadiusPill)),
                             color = AmbiColors.AccentConnect,
-                            trackColor = AmbiColors.BgElevated,
+                            trackColor = AmbiColors.Track,
                         )
                     }
                 }
             }
         }
 
-        // Collapsible Subscriptions header matching Windows .collapsible-header
+        // Subscriptions surface block (header + expandable rows separated by dividers)
         item {
-            AmbiCard(onClick = { subsExpanded = !subsExpanded }) {
+            AmbiPanelList {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .clickable { subsExpanded = !subsExpanded }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Подписки (${snapshot.subscriptions.size})",
-                        style = TextStyle(
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            fontFamily = OnestFontFamily,
-                        ),
+                        text = buildAnnotatedString {
+                            append("Подписки  ")
+                            withStyle(SpanStyle(color = AmbiColors.TextMuted, fontWeight = FontWeight.Medium)) {
+                                append(snapshot.subscriptions.size.toString())
+                            }
+                        },
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
                         color = AmbiColors.TextPrimary,
                         modifier = Modifier.weight(1f),
                     )
-                    Text(
-                        text = if (subsExpanded) "Свернуть" else "Показать",
-                        fontSize = 12.sp,
-                        color = AmbiColors.TextSecondary,
+                    AmbiLinkButton(
+                        text = "Вручную…",
+                        onClick = onOpenManualSubscription,
                     )
                 }
-            }
-        }
 
-        if (subsExpanded) {
-            if (snapshot.subscriptions.isEmpty()) {
-                item {
-                    AmbiCard(muted = true) {
+                if (subsExpanded) {
+                    if (snapshot.subscriptions.isEmpty()) {
+                        AmbiPanelDivider()
                         Text(
-                            text = "Подписок нет. Нажмите «+ Подписка» или откройте ссылку ambi:// / happ://.",
+                            text = "Нет подписок. Нажмите «Добавить подписку» или «Вручную…».",
                             fontSize = 13.sp,
-                            color = AmbiColors.TextSecondary,
-                            modifier = Modifier.padding(14.dp),
+                            color = AmbiColors.TextMuted,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
                         )
+                    } else {
+                        for (sub in snapshot.subscriptions) {
+                            AmbiPanelDivider()
+                            SubscriptionRow(
+                                sub = sub,
+                                onRefresh = { onRefreshSubscription(sub.id) },
+                                onEdit = { onOpenEditSubscription(sub) },
+                                onAddManual = onOpenManualSubscription,
+                                onDelete = { onRequestDeleteSubscription(sub) },
+                            )
+                        }
                     }
                 }
-            } else {
-                items(snapshot.subscriptions, key = { "sub_${it.id}" }) { sub ->
-                    SubscriptionCard(
-                        sub = sub,
-                        onRefresh = { onRefreshSubscription(sub.id) },
-                        onEdit = { onOpenEditSubscription(sub) },
-                        onDelete = { onRequestDeleteSubscription(sub) },
-                    )
-                }
-            }
-            item {
-                AmbiButton(
-                    text = "Добавить подписку вручную…",
-                    onClick = onOpenManualSubscription,
-                    kind = AmbiButtonKind.SECONDARY,
-                    compact = true,
-                )
             }
         }
 
-        // Search + Filter + Dark Sort dropdown matching Windows .toolbar-sub
+        // Loupe-only search + filter strip + sort
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
+                AmbiSearchField(
                     value = search,
                     onValueChange = { search = it },
-                    placeholder = { Text("Поиск сервера или страны…", fontSize = 13.sp) },
-                    textStyle = TextStyle(
-                        fontSize = 13.sp,
-                        fontFamily = OnestFontFamily,
-                        color = AmbiColors.TextPrimary,
-                    ),
-                    singleLine = true,
-                    colors = ambiFieldColors(),
-                    shape = RoundedCornerShape(AmbiDimens.RadiusControl),
-                    modifier = Modifier.fillMaxWidth(),
+                    accessibleLabel = "Поиск сервера или страны",
                 )
 
                 FlowRow(
@@ -350,13 +337,7 @@ fun ServersScreen(
                             onClick = { filter = f },
                         )
                     }
-                    if (hasReserve && !scan.running) {
-                        AmbiFilterPill(
-                            text = "Тест резерва",
-                            selected = false,
-                            onClick = { onStartScan("reserve", null) },
-                        )
-                    }
+
                     Box {
                         val shape = RoundedCornerShape(AmbiDimens.RadiusControl)
                         Surface(
@@ -389,7 +370,7 @@ fun ServersScreen(
                         DropdownMenu(
                             expanded = sortMenuExpanded,
                             onDismissRequest = { sortMenuExpanded = false },
-                            shape = RoundedCornerShape(AmbiDimens.RadiusControl),
+                            shape = RoundedCornerShape(AmbiDimens.RadiusSegment),
                             containerColor = AmbiColors.BgDialog,
                             border = BorderStroke(1.dp, AmbiColors.BorderStrong),
                         ) {
@@ -420,183 +401,197 @@ fun ServersScreen(
                 AmbiCard(muted = true) {
                     Text(
                         text = if (snapshot.subscriptions.isEmpty()) {
-                            "Подписок пока нет. Нажмите «+ Подписка», чтобы добавить серверы."
+                            "Подписок пока нет. Нажмите «Добавить подписку», чтобы добавить серверы."
                         } else {
                             "Ничего не найдено по текущему фильтру."
                         },
                         fontSize = 13.sp,
-                        color = AmbiColors.TextSecondary,
+                        color = AmbiColors.TextMuted,
                         modifier = Modifier.padding(16.dp),
                     )
                 }
             }
         } else {
-            items(filteredNodes, key = { it.tag }) { node ->
-                val isSelectedMain = if (node.role == NodeRoles.BYPASS) {
-                    snapshot.selectedBypassTag == node.tag
-                } else {
-                    snapshot.selectedMainTag == node.tag
-                }
-                val isSelectedAi = snapshot.selectedAiTag == node.tag &&
-                    (snapshot.activeScenario == TrafficScenarios.BYPASS || node.role != NodeRoles.BYPASS)
-
-                ServerCard(
-                    snapshot = snapshot,
-                    node = node,
-                    selectedMain = isSelectedMain,
-                    selectedAi = isSelectedAi,
-                    aiFilterActive = (filter == ServerFilter.AI),
-                    scanning = scan.running,
-                    onClick = {
-                        if (filter == ServerFilter.AI) {
-                            onSelectAiNode(if (isSelectedAi) null else node.tag)
+            item {
+                AmbiPanelList {
+                    filteredNodes.forEachIndexed { index, node ->
+                        if (index > 0) AmbiPanelDivider()
+                        val isSelectedMain = if (node.role == NodeRoles.BYPASS) {
+                            snapshot.selectedBypassTag == node.tag
                         } else {
-                            onSelectMainNode(if (isSelectedMain) null else node.tag)
+                            snapshot.selectedMainTag == node.tag
                         }
-                    },
-                    onTestSpeed = { onStartScan("single", node.tag) },
-                    onConfigureRole = { onOpenNodeRole(node) },
-                )
+                        val isSelectedAi = snapshot.selectedAiTag == node.tag &&
+                            (snapshot.activeScenario == TrafficScenarios.BYPASS || node.role != NodeRoles.BYPASS)
+
+                        ServerTableRow(
+                            snapshot = snapshot,
+                            node = node,
+                            selectedMain = isSelectedMain,
+                            selectedAi = isSelectedAi,
+                            aiFilterActive = (filter == ServerFilter.AI),
+                            scanning = scan.running,
+                            onClick = {
+                                if (filter == ServerFilter.AI) {
+                                    onSelectAiNode(if (isSelectedAi) null else node.tag)
+                                } else {
+                                    onSelectMainNode(if (isSelectedMain) null else node.tag)
+                                }
+                            },
+                            onSelectMain = { onSelectMainNode(node.tag) },
+                            onSelectAi = { onSelectAiNode(node.tag) },
+                            onTestSpeed = { onStartScan("single", node.tag) },
+                            onConfigureRole = { onOpenNodeRole(node) },
+                        )
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun SubscriptionCard(
+private fun SubscriptionRow(
     sub: SubscriptionPublicView,
     onRefresh: () -> Unit,
     onEdit: () -> Unit,
+    onAddManual: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    AmbiCard {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp),
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = sub.name,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = AmbiColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (sub.priority == SubscriptionPriorities.RESERVE) {
-                    AmbiBadge(text = "Резерв", tone = BadgeTone.WARN)
-                }
-                if (sub.hasUrl) {
-                    AmbiSquareIconButton(
-                        onClick = onRefresh,
-                        contentDescription = "Обновить",
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_refresh),
-                            contentDescription = "Обновить",
-                            tint = AmbiColors.TextSecondary,
-                            modifier = Modifier.size(14.dp),
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = sub.name,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AmbiColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (sub.priority == SubscriptionPriorities.RESERVE) {
+                        Text(
+                            text = "резерв",
+                            style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium).ambiMono(),
+                            color = AmbiColors.AmberText,
                         )
                     }
                 }
+                val updatedSuffix = sub.updatedAt?.let { " · обновлена ${formatDateShort(it)}" }.orEmpty()
+                Text(
+                    text = "${pluralNodesRu(sub.nodeCount)}$updatedSuffix",
+                    fontSize = 12.5.sp,
+                    color = AmbiColors.TextMuted,
+                )
+            }
+
+            if (sub.hasUrl) {
                 AmbiSquareIconButton(
-                    onClick = onEdit,
-                    contentDescription = "Настроить",
+                    onClick = onRefresh,
+                    contentDescription = "Обновить подписку",
                 ) {
                     Icon(
-                        painter = painterResource(R.drawable.ic_gear_sm),
-                        contentDescription = "Настроить",
-                        tint = AmbiColors.TextSecondary,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
-                AmbiSquareIconButton(
-                    onClick = onDelete,
-                    contentDescription = "Удалить",
-                    isDanger = true,
-                ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_close_sm),
-                        contentDescription = "Удалить",
-                        tint = AmbiColors.DangerText,
-                        modifier = Modifier.size(13.dp),
+                        painter = painterResource(R.drawable.ic_refresh),
+                        contentDescription = null,
+                        tint = AmbiColors.TextPrimary,
+                        modifier = Modifier.size(16.dp),
                     )
                 }
             }
 
-            val updatedSuffix = sub.updatedAt?.let { " · обновлена ${formatDateShort(it)}" }.orEmpty()
+            Box {
+                AmbiSquareIconButton(
+                    onClick = { menuExpanded = true },
+                    contentDescription = "Действия с подпиской",
+                ) {
+                    Text(
+                        text = "⋯",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = AmbiColors.TextPrimary,
+                    )
+                }
+                AmbiDropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    actions = listOf(
+                        AmbiMenuAction("Настроить") { onEdit() },
+                        AmbiMenuAction("Добавить вручную…") { onAddManual() },
+                        AmbiMenuAction("Удалить", isDanger = true) { onDelete() },
+                    ),
+                )
+            }
+        }
+
+        val q = sub.userinfo
+        if (q != null) {
+            val leftTxt = if (q.totalBytes > 0L) {
+                "${formatBytes(q.usedBytes)} из ${formatBytes(q.totalBytes)}"
+            } else {
+                "Безлимит"
+            }
+            val rightTxt = q.expireAt?.let { "до ${formatDateShort(it)}" }.orEmpty()
             Text(
-                text = "${pluralNodesRu(sub.nodeCount)}$updatedSuffix",
-                style = TextStyle(fontSize = 12.sp).ambiMono(),
+                text = if (rightTxt.isNotEmpty()) "$leftTxt · $rightTxt" else leftTxt,
+                style = TextStyle(fontSize = 12.5.sp).ambiMono(),
                 color = AmbiColors.TextSecondary,
             )
-
-            val q = sub.userinfo
-            if (q != null) {
-                val leftTxt = if (q.totalBytes > 0L) {
-                    "Использовано ${formatBytes(q.usedBytes)} / ${formatBytes(q.totalBytes)}"
-                } else {
-                    "Безлимит по трафику"
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = leftTxt,
-                        style = TextStyle(fontSize = 12.sp).ambiMono(),
-                        color = AmbiColors.TextSecondary,
-                    )
-                    q.expireAt?.let { exp ->
-                        Text(
-                            text = "До ${formatDateShort(exp)}",
-                            style = TextStyle(fontSize = 12.sp).ambiMono(),
-                            color = AmbiColors.TextSecondary,
-                        )
-                    }
-                }
-                if (q.totalBytes > 0L) {
-                    val ratio = (q.usedBytes.toFloat() / q.totalBytes.toFloat()).coerceIn(0f, 1f)
-                    LinearProgressIndicator(
-                        progress = { ratio },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(AmbiDimens.RadiusPill)),
-                        color = AmbiColors.AccentPrimary,
-                        trackColor = AmbiColors.BgElevated,
-                    )
-                }
+            if (q.totalBytes > 0L) {
+                val ratio = (q.usedBytes.toFloat() / q.totalBytes.toFloat()).coerceIn(0f, 1f)
+                LinearProgressIndicator(
+                    progress = { ratio },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(AmbiDimens.RadiusPill)),
+                    color = AmbiColors.AccentConnect,
+                    trackColor = AmbiColors.Track,
+                )
             }
+        } else if (!sub.hasUrl) {
+            Text(
+                text = "Ручной список узлов",
+                fontSize = 12.sp,
+                color = AmbiColors.TextMuted,
+            )
+        }
 
-            if (!sub.lastError.isNullOrBlank()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(AmbiDimens.RadiusControl),
-                    color = AmbiColors.DangerBg,
-                    border = BorderStroke(1.dp, AmbiColors.DangerBorder),
-                ) {
-                    Text(
-                        text = sub.lastError,
-                        fontSize = 12.sp,
-                        lineHeight = 16.sp,
-                        color = AmbiColors.DangerText,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                    )
-                }
+        if (!sub.lastError.isNullOrBlank()) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(AmbiDimens.RadiusControl),
+                color = AmbiColors.DangerBg,
+                border = BorderStroke(1.dp, AmbiColors.DangerBorder),
+            ) {
+                Text(
+                    text = sub.lastError,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    color = AmbiColors.DangerText,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                )
             }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ServerCard(
+private fun ServerTableRow(
     snapshot: AppSnapshot,
     node: NodePublicView,
     selectedMain: Boolean,
@@ -604,139 +599,133 @@ private fun ServerCard(
     aiFilterActive: Boolean,
     scanning: Boolean,
     onClick: () -> Unit,
+    onSelectMain: () -> Unit,
+    onSelectAi: () -> Unit,
     onTestSpeed: () -> Unit,
     onConfigureRole: () -> Unit,
 ) {
-    val activeBorder = if (aiFilterActive) selectedAi else (selectedMain || selectedAi)
+    val active = if (aiFilterActive) selectedAi else (selectedMain || selectedAi)
     val metrics = nodeScanMetrics(snapshot, node)
-    val gemini = geminiBadgeLabel(metrics)
+    var menuExpanded by remember { mutableStateOf(false) }
 
-    AmbiCard(
-        modifier = Modifier.defaultMinSize(minHeight = 90.dp),
-        selected = activeBorder,
-        onClick = onClick,
+    val hasProblem = metrics != null && metrics.ttfbMs == null && metrics.statusText.isNotBlank() && metrics.statusText != "OK"
+    val roleOrIssue = when {
+        hasProblem -> if (metrics!!.statusText.length > 20) "Таймаут проверки" else metrics.statusText
+        node.isReserve -> "Резерв"
+        node.role == NodeRoles.BYPASS || node.role == NodeRoles.AI_US || node.role == NodeRoles.VOICE -> roleLabelRu(node.role)
+        isGeminiOk(metrics) -> geminiBadgeLabel(metrics) ?: "ИИ"
+        else -> "Основной"
+    }
+    val speedStr = metrics?.phase2Mbps?.let { String.format(Locale.US, "%.1f", it) } ?: "—"
+    val pingStr = metrics?.ttfbMs?.let { "$it мс" } ?: "—"
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = AmbiDimens.RowMinHeight)
+            .background(if (active) AmbiColors.BgElevated else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 13.dp, vertical = 11.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+        CountryCodeFlag(
+            countryCode = node.countryCode,
+            isAi = (node.role == NodeRoles.AI_US),
+            size = 26.dp,
+        )
+
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                CountryCodeFlag(
-                    countryCode = node.countryCode,
-                    isAi = (node.role == NodeRoles.AI_US),
-                    size = 20.dp,
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = node.displayName,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = AmbiColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "${node.subscriptionName} · ${node.protocol.uppercase()}${if (node.needsXrayBridge) " · Xray" else ""}",
-                        fontSize = 12.sp,
-                        color = AmbiColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                AmbiSquareIconButton(
-                    onClick = onTestSpeed,
-                    contentDescription = "Замерить пинг и скорость",
-                    enabled = !scanning,
-                ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_speedometer),
-                        contentDescription = "Замерить скорость",
-                        tint = if (scanning) AmbiColors.TextMuted else AmbiColors.TextSecondary,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
-                AmbiSquareIconButton(
-                    onClick = onConfigureRole,
-                    contentDescription = "Настроить роль узла",
-                ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_gear_sm),
-                        contentDescription = "Роль узла",
-                        tint = AmbiColors.TextSecondary,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
-            }
-
-            FlowRow(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = 22.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                when {
-                    metrics?.ttfbMs != null -> {
-                        Text(
-                            text = "${metrics.ttfbMs} мс",
-                            style = TextStyle(
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                            ).ambiMono(),
-                            color = AmbiColors.OkText,
-                        )
-                    }
-
-                    metrics != null && metrics.statusText.isNotBlank() && metrics.statusText != "OK" -> {
-                        val short = if (metrics.statusText.length > 16) "Ошибка" else metrics.statusText
-                        AmbiBadge(text = short, tone = BadgeTone.WARN)
-                    }
-
-                    else -> {
-                        Text(
-                            text = "— мс",
-                            style = TextStyle(fontSize = 12.sp).ambiMono(),
-                            color = AmbiColors.TextMuted,
-                        )
-                    }
-                }
-
-                metrics?.phase2Mbps?.let { mbps ->
-                    Text(
-                        text = "· ${String.format(Locale.US, "%.1f", mbps)} Мбит/с",
-                        style = TextStyle(
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        ).ambiMono(),
-                        color = AmbiColors.SpeedBlue,
+                Text(
+                    text = node.displayName,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = AmbiColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (active) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .background(AmbiColors.FocusRing, CircleShape),
                     )
-                }
-
-                if (selectedAi) {
-                    AmbiBadge(text = "Выбран для ИИ", tone = BadgeTone.OK)
-                } else if (node.role != NodeRoles.EU) {
-                    AmbiBadge(text = roleLabelRu(node.role), tone = BadgeTone.NEUTRAL)
-                }
-
-                if (selectedMain && !selectedAi) {
-                    AmbiBadge(
-                        text = if (node.role == NodeRoles.BYPASS) "Выбран (обход)" else "Выбран",
-                        tone = BadgeTone.OK,
-                    )
-                }
-
-                if (gemini != null) {
-                    AmbiBadge(text = gemini, tone = BadgeTone.OK)
-                }
-                if (node.isReserve) {
-                    AmbiBadge(text = "Резерв", tone = BadgeTone.WARN)
                 }
             }
+
+            Text(
+                text = buildAnnotatedString {
+                    append("${node.subscriptionName} ")
+                    withStyle(
+                        SpanStyle(
+                            fontFamily = com.ambi.vpn.ui.theme.JetBrainsMonoFontFamily,
+                            fontSize = 11.5.sp,
+                        ),
+                    ) {
+                        append(node.protocol.uppercase())
+                    }
+                    if (node.needsXrayBridge) append(" · Xray")
+                },
+                fontSize = 12.sp,
+                color = AmbiColors.TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            Text(
+                text = roleOrIssue,
+                fontSize = 12.sp,
+                color = if (hasProblem) AmbiColors.AmberText else AmbiColors.TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = speedStr,
+                style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium).ambiMono(),
+                color = AmbiColors.TextPrimary,
+                textAlign = TextAlign.End,
+            )
+            Text(
+                text = pingStr,
+                style = TextStyle(fontSize = 12.sp).ambiMono(),
+                color = AmbiColors.TextSecondary,
+                textAlign = TextAlign.End,
+            )
+        }
+
+        Box {
+            AmbiSquareIconButton(
+                onClick = { menuExpanded = true },
+                contentDescription = "Действия с сервером",
+            ) {
+                Text(
+                    text = "⋯",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = AmbiColors.TextPrimary,
+                )
+            }
+            AmbiDropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                actions = listOf(
+                    AmbiMenuAction("Выбрать для основного") { onSelectMain() },
+                    AmbiMenuAction("Выбрать для ИИ") { onSelectAi() },
+                    AmbiMenuAction("Замерить скорость", enabled = !scanning) { onTestSpeed() },
+                    AmbiMenuAction("Назначить роль…") { onConfigureRole() },
+                ),
+            )
         }
     }
 }

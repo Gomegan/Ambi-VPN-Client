@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -78,15 +79,17 @@ import com.ambi.vpn.ui.theme.AmbiButtonKind
 import com.ambi.vpn.ui.theme.AmbiColors
 import com.ambi.vpn.ui.theme.AmbiDimens
 import com.ambi.vpn.ui.theme.AmbiFilterPill
+import com.ambi.vpn.ui.theme.AmbiSearchField
 import com.ambi.vpn.ui.theme.AmbiSegmentedControl
 import com.ambi.vpn.ui.theme.AmbiSquareIconButton
 import com.ambi.vpn.ui.theme.BadgeTone
 import com.ambi.vpn.ui.theme.CountryCodeFlag
 import com.ambi.vpn.ui.theme.OnestFontFamily
 import com.ambi.vpn.ui.theme.ambiMono
-import com.ambi.vpn.ui.theme.geminiBadgeLabel
 import com.ambi.vpn.ui.theme.isGeminiOk
 import com.ambi.vpn.ui.theme.nodeScanMetrics
+import com.ambi.vpn.ui.theme.roleLabelRu
+import java.util.Locale
 
 enum class PickerTarget {
     MAIN,
@@ -165,18 +168,20 @@ internal fun ambiFieldColors() = OutlinedTextFieldDefaults.colors(
 @Composable
 fun ServerPickerDialog(
     snapshot: AppSnapshot,
-    target: PickerTarget,
-    onSelect: (String?) -> Unit,
+    initialTarget: PickerTarget,
+    onSelect: (PickerTarget, String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    var target by remember(initialTarget) { mutableStateOf(initialTarget) }
     var search by remember { mutableStateOf("") }
     val isAi = target == PickerTarget.AI
     val scen = snapshot.activeScenario
 
-    val title = when {
-        isAi -> "Сервер для ИИ и сервисов"
-        scen == TrafficScenarios.BYPASS -> "Сервер обхода блокировок"
-        else -> "Основной сервер"
+    val contextNote = when {
+        isAi -> "Через этот сервер пойдут запросы к ИИ-сервисам."
+        scen == TrafficScenarios.BYPASS -> "Через этот сервер пойдёт трафик при активном обходе блокировок."
+        snapshot.routePolicy == RoutePolicies.VARIANT_A -> "Через этот сервер пойдёт всё, что выбрано в «Программах и сайтах»."
+        else -> "Через этот сервер пойдёт весь трафик, кроме исключений."
     }
 
     val currentSelection = remember(snapshot, target) {
@@ -234,72 +239,71 @@ fun ServerPickerDialog(
         }
     }
 
-    AmbiDialogContainer(title = title, onDismiss = onDismiss) {
-        OutlinedTextField(
+    AmbiDialogContainer(title = "Выбор сервера", onDismiss = onDismiss) {
+        AmbiSegmentedControl(
+            items = listOf(
+                PickerTarget.MAIN to "Основной трафик",
+                PickerTarget.AI to "ИИ-сервисы",
+            ),
+            selected = target,
+            onSelect = { target = it },
+        )
+
+        Text(
+            text = contextNote,
+            fontSize = 13.sp,
+            color = AmbiColors.TextSecondary,
+        )
+
+        AmbiSearchField(
             value = search,
             onValueChange = { search = it },
-            placeholder = { Text("Поиск по названию или стране…", fontSize = 13.sp) },
-            textStyle = TextStyle(
-                fontSize = 13.sp,
-                fontFamily = OnestFontFamily,
-                color = AmbiColors.TextPrimary,
-            ),
-            singleLine = true,
-            colors = ambiFieldColors(),
-            shape = RoundedCornerShape(AmbiDimens.RadiusControl),
-            modifier = Modifier.fillMaxWidth(),
+            accessibleLabel = "Поиск сервера или страны",
         )
 
         val autoSubtitle = when {
             isAi -> "Лучший из Топ-5 для ИИ и сервисов"
             scen == TrafficScenarios.BYPASS -> "Автовыбор с обходом блокировок"
-            else -> "Лучший из Топ-5 + автообход при сбое"
+            else -> "Лучший из Топ-5 · автообход при блокировке"
         }
 
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
-                .heightIn(max = 380.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .heightIn(max = 360.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             item {
                 val isAuto = currentSelection == null
-                val rowShape = RoundedCornerShape(AmbiDimens.RadiusControl)
+                val rowShape = RoundedCornerShape(AmbiDimens.RadiusSegment)
                 Surface(
                     shape = rowShape,
                     color = if (isAuto) AmbiColors.BgElevated else AmbiColors.BgSurface,
-                    border = BorderStroke(1.dp, if (isAuto) AmbiColors.BorderAccent else AmbiColors.BorderSubtle),
+                    border = if (isAuto) BorderStroke(1.dp, AmbiColors.BorderAccent) else null,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .defaultMinSize(minHeight = AmbiDimens.RowMinHeight)
                         .clip(rowShape)
-                        .clickable { onSelect(null) },
+                        .clickable { onSelect(target, null) },
                 ) {
                     Row(
-                        modifier = Modifier.padding(12.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        CountryCodeFlag(countryCode = "", isAi = isAi, size = 18.dp)
+                        CountryCodeFlag(countryCode = "", isAi = isAi, size = 26.dp)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Автовыбор (пинг и скорость)",
-                                fontSize = 13.5.sp,
+                                text = if (isAi) "Автовыбор ИИ" else "Автовыбор",
+                                fontSize = 14.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = AmbiColors.TextPrimary,
                             )
                             Text(
                                 text = autoSubtitle,
                                 fontSize = 12.sp,
-                                color = AmbiColors.TextSecondary,
-                            )
-                        }
-                        if (isAuto) {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = null,
-                                tint = AmbiColors.OkText,
-                                modifier = Modifier.size(18.dp),
+                                color = AmbiColors.TextMuted,
                             )
                         }
                     }
@@ -309,59 +313,65 @@ fun ServerPickerDialog(
             items(filtered, key = { it.tag }) { node ->
                 val selected = currentSelection == node.tag
                 val metrics = nodeScanMetrics(snapshot, node)
-                val gemini = geminiBadgeLabel(metrics)
-                val rowShape = RoundedCornerShape(AmbiDimens.RadiusControl)
+                val roleHint = when {
+                    node.isReserve -> "Резерв"
+                    node.role == NodeRoles.BYPASS -> "Обход"
+                    node.role == NodeRoles.AI_US || isGeminiOk(metrics) -> "ИИ"
+                    else -> roleLabelRu(node.role)
+                }
+                val metricsText = buildList {
+                    metrics?.ttfbMs?.let { add("$it мс") }
+                    metrics?.phase2Mbps?.let { add(String.format(Locale.US, "%.1f", it)) }
+                }.joinToString(" · ")
+                val rowShape = RoundedCornerShape(AmbiDimens.RadiusSegment)
                 Surface(
                     shape = rowShape,
                     color = if (selected) AmbiColors.BgElevated else AmbiColors.BgSurface,
-                    border = BorderStroke(1.dp, if (selected) AmbiColors.BorderAccent else AmbiColors.BorderSubtle),
+                    border = if (selected) BorderStroke(1.dp, AmbiColors.BorderAccent) else null,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .defaultMinSize(minHeight = AmbiDimens.RowMinHeight)
                         .clip(rowShape)
-                        .clickable { onSelect(node.tag) },
+                        .clickable { onSelect(target, node.tag) },
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        CountryCodeFlag(countryCode = node.countryCode, isAi = isAi, size = 18.dp)
+                        CountryCodeFlag(countryCode = node.countryCode, isAi = isAi, size = 26.dp)
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = node.displayName,
-                                fontSize = 13.5.sp,
+                                fontSize = 14.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = AmbiColors.TextPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${node.subscriptionName} · ${node.protocol.uppercase()}",
-                                fontSize = 11.5.sp,
-                                color = AmbiColors.TextSecondary,
+                                text = "${node.subscriptionName} ${node.protocol.uppercase()}",
+                                style = TextStyle(fontSize = 12.sp).ambiMono(),
+                                color = AmbiColors.TextMuted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        Column(
-                            horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
-                            metrics?.ttfbMs?.let { ms ->
-                                Text(
-                                    text = "$ms мс",
-                                    style = TextStyle(
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    ).ambiMono(),
-                                    color = AmbiColors.OkText,
-                                )
-                            }
-                            if (gemini != null) {
-                                AmbiBadge(text = gemini, tone = BadgeTone.OK)
-                            } else if (node.isReserve) {
-                                AmbiBadge(text = "Резерв", tone = BadgeTone.WARN)
-                            }
+                        if (roleHint.isNotBlank()) {
+                            Text(
+                                text = roleHint,
+                                fontSize = 12.5.sp,
+                                color = AmbiColors.TextMuted,
+                                maxLines = 1,
+                            )
+                        }
+                        if (metricsText.isNotEmpty()) {
+                            Text(
+                                text = metricsText,
+                                style = TextStyle(fontSize = 12.5.sp).ambiMono(),
+                                color = AmbiColors.TextSecondary,
+                                maxLines = 1,
+                            )
                         }
                     }
                 }
@@ -710,19 +720,10 @@ fun InstalledAppsPickerDialog(
     }
 
     AmbiDialogContainer(title = title, onDismiss = onDismiss) {
-        OutlinedTextField(
+        AmbiSearchField(
             value = search,
             onValueChange = { search = it },
-            placeholder = { Text("Поиск приложения или пакета…", fontSize = 13.sp) },
-            textStyle = TextStyle(
-                fontSize = 13.sp,
-                fontFamily = OnestFontFamily,
-                color = AmbiColors.TextPrimary,
-            ),
-            singleLine = true,
-            colors = ambiFieldColors(),
-            shape = RoundedCornerShape(AmbiDimens.RadiusControl),
-            modifier = Modifier.fillMaxWidth(),
+            accessibleLabel = "Поиск приложения или пакета",
         )
 
         Row(

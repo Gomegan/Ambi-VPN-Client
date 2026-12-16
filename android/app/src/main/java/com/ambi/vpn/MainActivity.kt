@@ -63,6 +63,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -109,8 +110,8 @@ import java.util.Locale
 
 private enum class MainTab(val title: String, @DrawableRes val iconRes: Int) {
     CONNECT("Подключение", R.drawable.ic_nav_connect),
-    SERVERS("Серверы", R.drawable.ic_nav_servers),
-    APPS("Приложения", R.drawable.ic_nav_apps),
+    SERVERS("Серверы и подписки", R.drawable.ic_nav_servers),
+    APPS("Программы и сайты", R.drawable.ic_nav_apps),
     SETTINGS("Настройки", R.drawable.ic_nav_settings),
 }
 
@@ -554,9 +555,11 @@ private fun AmbiAppShell(
                             label = {
                                 Text(
                                     text = tab.title,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                                    maxLines = 1,
+                                    fontSize = 10.sp,
+                                    lineHeight = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             },
@@ -919,12 +922,12 @@ private fun AmbiAppShell(
         is ActiveModal.ServerPicker -> if (snap != null) {
             ServerPickerDialog(
                 snapshot = snap,
-                target = modal.target,
-                onSelect = { tag ->
+                initialTarget = modal.target,
+                onSelect = { pickedTarget, tag ->
                     activeModal = null
                     scope.launch {
                         val res = runCatching {
-                            if (modal.target == PickerTarget.AI) {
+                            if (pickedTarget == PickerTarget.AI) {
                                 repository.selectAiNode(tag)
                             } else {
                                 repository.selectMainNode(tag)
