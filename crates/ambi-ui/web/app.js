@@ -4,13 +4,16 @@
   let snap = null;
   let appVersion = "1.0.13";
   let lastScanRunning = false;
+  let lastMascotState = "";
   let activeTab = "connect";
   let appsSubTab = "apps";
   let domainCategory = "direct";
   let serverSearch = "";
   let serverFilter = "all";
   let serverSort = "default";
-  let subsExpanded = false;
+  let appSearch = "";
+  let appSort = "enabled";
+  let subsExpanded = true;
   let advancedExpanded = false;
   let diagExpanded = false;
   let diagLogKind = "runner";
@@ -27,13 +30,16 @@
   const dialog = $("app-dialog");
   const dialogTitle = $("dialog-title");
   const dialogBody = $("dialog-body");
+  let popoverCounter = 1;
 
-  const SVG_GEAR = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
-  const SVG_SPEEDOMETER = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/><circle cx="12" cy="14" r="1.4" fill="currentColor" stroke="none"/></svg>`;
-  const SVG_REFRESH = `<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 4.5v4h-4"/><path d="M3.5 15.5v-4h4"/><path d="M5.1 7.3A6.5 6.5 0 0 1 16 8.5"/><path d="M14.9 12.7A6.5 6.5 0 0 1 4 11.5"/></svg>`;
-  const SVG_CLOSE = `<svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 5l10 10M15 5L5 15"/></svg>`;
-  const SVG_TOAST_INFO = `<svg width="18" height="18" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="9" fill="var(--toast-info-icon)"/><rect x="9.1" y="8.8" width="1.8" height="5.8" rx="0.9" fill="var(--on-filled)"/><circle cx="10" cy="6.1" r="1.05" fill="var(--on-filled)"/></svg>`;
-  const SVG_TOAST_ERR = `<svg width="18" height="18" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="9" fill="var(--toast-err-icon)"/><rect x="9.1" y="5.4" width="1.8" height="5.8" rx="0.9" fill="var(--on-filled)"/><circle cx="10" cy="13.9" r="1.05" fill="var(--on-filled)"/></svg>`;
+  // ── Shared Icons & Popover Registry ────────────────────────────────────────
+  const SVG_REFRESH = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 5.3M20 4v7h-7"/></svg>`;
+  const SVG_CLOSE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`;
+  const SVG_CHEVRON_RIGHT = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>`;
+  const SVG_CHEVRON_DOWN = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>`;
+  const SVG_FOLDER = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--warning)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2H10l2 2.2h6.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>`;
+  const SVG_TOAST_INFO = `<svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="9" fill="var(--toast-info-icon)"/><rect x="9.1" y="8.8" width="1.8" height="5.8" rx="0.9" fill="var(--on-filled)"/><circle cx="10" cy="6.1" r="1.05" fill="var(--on-filled)"/></svg>`;
+  const SVG_TOAST_ERR = `<svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="9" fill="var(--toast-err-icon)"/><rect x="9.1" y="5.4" width="1.8" height="5.8" rx="0.9" fill="var(--on-filled)"/><circle cx="10" cy="13.9" r="1.05" fill="var(--on-filled)"/></svg>`;
 
   function esc(s) {
     return String(s ?? "")
@@ -42,6 +48,53 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function mascotSvgHtml(stateName, size, sway, label = "") {
+    const isOff = stateName === "off";
+    const gillColor = isOff
+      ? "var(--mascot-gill-off)"
+      : stateName === "bypass"
+        ? "var(--mascot-gill-bypass)"
+        : "var(--mascot-gill-on)";
+    const bodyColor = isOff ? "var(--mascot-body-off)" : "var(--mascot-body)";
+    const eyesHtml = isOff
+      ? `<g stroke="var(--mascot-eyes)" stroke-width="20" stroke-linecap="round"><line x1="162" y1="272" x2="214" y2="272"/><line x1="298" y1="272" x2="350" y2="272"/></g>`
+      : `<circle cx="188" cy="272" r="22" fill="var(--mascot-eyes)"/><circle cx="324" cy="272" r="22" fill="var(--mascot-eyes)"/>`;
+    const roleAttr = label ? `role="img" aria-label="${esc(label)}"` : `aria-hidden="true"`;
+    return `<svg class="mascot-svg${sway ? " sway" : ""}" width="${size}" height="${size}" viewBox="48 48 416 416" ${roleAttr}>
+      <g class="gl-l" stroke="${gillColor}" stroke-width="50" stroke-linecap="round">
+        <line x1="156" y1="212" x2="108" y2="164"/>
+        <line x1="144" y1="260" x2="84" y2="244"/>
+        <line x1="152" y1="304" x2="102" y2="318"/>
+      </g>
+      <g class="gl-r" stroke="${gillColor}" stroke-width="50" stroke-linecap="round">
+        <line x1="356" y1="212" x2="404" y2="164"/>
+        <line x1="368" y1="260" x2="428" y2="244"/>
+        <line x1="360" y1="304" x2="410" y2="318"/>
+      </g>
+      <path d="M 256 168 C 334 168, 386 210, 386 274 C 386 330, 336 360, 256 360 C 176 360, 126 330, 126 274 C 126 210, 178 168, 256 168 Z" fill="${bodyColor}"/>
+      ${eyesHtml}
+    </svg>`;
+  }
+
+  function flagOrGlobeHtml(countryCode, label = "", size = 28) {
+    if (!countryCode || countryCode === "GLOBE") {
+      return `<img class="globe-ico" width="${size}" height="${size}" src="http://ambi.localhost/flag/GLOBE.svg" alt="">`;
+    }
+    return `<span class="flag-wrap" style="width:${size}px;height:${size}px"><img src="http://ambi.localhost/flag/${encodeURIComponent(countryCode)}.svg" alt="${esc(label || countryCode)}"></span>`;
+  }
+
+  function searchFieldHtml(id, ariaLabel, value) {
+    return `
+      <div class="search-field">
+        <svg class="search-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"/>
+          <path d="M20 20l-4-4"/>
+        </svg>
+        <input id="${esc(id)}" type="search" class="search-input" aria-label="${esc(ariaLabel)}" value="${esc(value)}">
+      </div>
+    `;
   }
 
   function formatSpeed(bps) {
@@ -72,6 +125,154 @@
     return `${dd}.${mm}.${yyyy}`;
   }
 
+  function formatFolderPatternRu(pattern) {
+    const s = String(pattern || "");
+    if (s.startsWith("(?i)^")) {
+      let inner = s.slice(5);
+      if (inner.endsWith("\\.*")) inner = inner.slice(0, -3);
+      else if (inner.endsWith(".*")) inner = inner.slice(0, -2);
+      inner = inner.replace(/\\\\/g, "\\").replace(/\\([.+*?^$()[\]{}|])/g, "$1");
+      if (/^[a-z]:\\/.test(inner)) {
+        inner = inner[0].toUpperCase() + inner.slice(1);
+      }
+      if (inner.endsWith("\\") && inner.length > 3) inner = inner.slice(0, -1);
+      if (inner) return `${inner} · все .exe в папке`;
+    }
+    return "Все .exe в папке";
+  }
+
+  function pluralRu(n, one, few, many) {
+    const abs = Math.abs(n);
+    const rem100 = abs % 100;
+    const rem10 = abs % 10;
+    if (rem100 >= 11 && rem100 <= 14) return `${n} ${many}`;
+    if (rem10 === 1) return `${n} ${one}`;
+    if (rem10 >= 2 && rem10 <= 4) return `${n} ${few}`;
+    return `${n} ${many}`;
+  }
+
+  function pluralNodesRu(n) {
+    return pluralRu(n, "узел", "узла", "узлов");
+  }
+
+  function pluralProgramsRu(n) {
+    return pluralRu(n, "программа", "программы", "программ");
+  }
+
+  function pluralProgramsAccRu(n) {
+    return pluralRu(n, "программа", "программы", "программ");
+  }
+
+  function pluralSitesRu(n) {
+    return pluralRu(n, "сайт", "сайта", "сайтов");
+  }
+
+  // ── Shared Native Popover Dropdowns ────────────────────────────────────────
+  function closeAllPopovers() {
+    document.querySelectorAll(".popover-menu:popover-open").forEach((p) => {
+      try { p.hidePopover(); } catch {}
+    });
+  }
+
+  function positionPopoverToTrigger(trigger, pop) {
+    if (!trigger || !pop) return;
+    const rect = trigger.getBoundingClientRect();
+    const popRect = pop.getBoundingClientRect();
+    const pad = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = rect.right - popRect.width;
+    if (left < pad) left = rect.left;
+    if (left + popRect.width > vw - pad) left = Math.max(pad, vw - popRect.width - pad);
+
+    let top = rect.bottom + 6;
+    if (top + popRect.height > vh - pad && rect.top - 6 - popRect.height >= pad) {
+      top = rect.top - 6 - popRect.height;
+    } else if (top + popRect.height > vh - pad) {
+      top = Math.max(pad, vh - popRect.height - pad);
+    }
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function bindPopoverMenu(triggerEl, items) {
+    if (!triggerEl || !Array.isArray(items)) return;
+    const popId = `pop-menu-${popoverCounter++}`;
+    const pop = document.createElement("div");
+    pop.id = popId;
+    pop.className = "popover-menu";
+    pop.setAttribute("popover", "auto");
+    pop.setAttribute("focusgroup", "menu");
+
+    let html = "";
+    items.forEach((it, idx) => {
+      if (it.separator) {
+        html += `<div class="popover-sep" aria-hidden="true"></div>`;
+      } else {
+        html += `<button type="button" class="popover-item${it.danger ? " is-danger" : ""}" data-pop-idx="${idx}" ${it.disabled ? "disabled" : ""}><span>${esc(it.label)}</span></button>`;
+      }
+    });
+    pop.innerHTML = html;
+    triggerEl.after(pop);
+
+    pop.querySelectorAll("[data-pop-idx]").forEach((b) => {
+      b.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const item = items[Number(b.dataset.popIdx)];
+        try { pop.hidePopover(); } catch {}
+        if (item && typeof item.onSelect === "function") {
+          await item.onSelect();
+        }
+      });
+    });
+
+    pop.addEventListener("beforetoggle", (e) => {
+      const opening = e.newState === "open";
+      triggerEl.setAttribute("aria-expanded", String(opening));
+      if (opening) {
+        requestAnimationFrame(() => positionPopoverToTrigger(triggerEl, pop));
+      }
+    });
+
+    if (!("focusGroup" in HTMLElement.prototype)) {
+      pop.addEventListener("keydown", (e) => {
+        const btns = [...pop.querySelectorAll(".popover-item:not(:disabled)")];
+        if (!btns.length) return;
+        const cur = btns.indexOf(document.activeElement);
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          btns[(cur + 1) % btns.length].focus();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          btns[(cur - 1 + btns.length) % btns.length].focus();
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          btns[0].focus();
+        } else if (e.key === "End") {
+          e.preventDefault();
+          btns[btns.length - 1].focus();
+        }
+      });
+    }
+
+    if ("commandForElement" in HTMLButtonElement.prototype) {
+      triggerEl.setAttribute("commandfor", popId);
+      triggerEl.setAttribute("command", "toggle-popover");
+      triggerEl.addEventListener("click", (e) => e.stopPropagation());
+    } else {
+      triggerEl.addEventListener("click", (e) => {
+        e.stopPropagation();
+        pop.togglePopover();
+        if (pop.matches(":popover-open")) {
+          positionPopoverToTrigger(triggerEl, pop);
+          if (e.detail === 0) {
+            pop.querySelector(".popover-item:not(:disabled)")?.focus();
+          }
+        }
+      });
+    }
+  }
+
   function rpc(cmd, payload = {}) {
     return new Promise((resolve, reject) => {
       const id = rpcSeq++;
@@ -95,7 +296,7 @@
     snap = nextSnap;
     lastScanRunning = nextRunning;
     if (isBoot) {
-      subsExpanded = !snap.subscriptions || snap.subscriptions.length === 0;
+      subsExpanded = true;
     }
     renderAll();
     if (!isBoot && prevRunning && !nextRunning && nextScan) {
@@ -184,7 +385,7 @@
     bar.hidden = false;
   }
 
-  // Native dialog fallback for closedby="any" when unsupported
+  // Fallback light-dismiss when native closedby="any" is unsupported
   if (!("closedBy" in HTMLDialogElement.prototype)) {
     const outside = (e, dlg) => {
       const r = dlg.getBoundingClientRect();
@@ -211,6 +412,7 @@
   });
 
   function showModal(title, html, { lockClose = false, onMount = null } = {}) {
+    closeAllPopovers();
     dialogTitle.textContent = title;
     dialogBody.innerHTML = html;
     dialog.setAttribute("closedby", lockClose ? "none" : "any");
@@ -223,8 +425,8 @@
     if (dialog.open) dialog.close();
   }
 
-  // Preserves active input value/selection and scroll offset across background snapshot ticks.
   function withPreservedFocusAndScroll(container, renderFn) {
+    closeAllPopovers();
     const scrollHost = $("main-scroll");
     const prevScroll = scrollHost ? scrollHost.scrollTop : 0;
     const active = document.activeElement;
@@ -294,18 +496,13 @@
     }
   }
 
-  function pluralNodesRu(n) {
-    const rem100 = n % 100;
-    const rem10 = n % 10;
-    if (rem100 >= 11 && rem100 <= 14) return `${n} узлов`;
-    if (rem10 === 1) return `${n} узел`;
-    if (rem10 >= 2 && rem10 <= 4) return `${n} узла`;
-    return `${n} узлов`;
-  }
-
   function renderSidebarStatusOnly() {
     if (!snap) return;
-    $("brand-mascot").src = `http://ambi.localhost/mascot/${mascotStateName()}.svg`;
+    const mState = mascotStateName();
+    if (mState !== lastMascotState) {
+      lastMascotState = mState;
+      $("brand-mascot-wrap").innerHTML = mascotSvgHtml(mState, 28, false, "");
+    }
     const dot = $("sidebar-dot");
     dot.className = "status-dot";
     if (snap.busy) dot.classList.add("is-busy");
@@ -313,12 +510,13 @@
 
     $("sidebar-status").textContent = snap.status_text;
     const modeLabel = (snap.active_mode || snap.mode) === "tun" ? "TUN" : "Proxy";
+    const modeEl = $("sidebar-mode");
     if (snap.connected) {
-      $("sidebar-mode").textContent = isBypassActive() ? `${modeLabel} · Автообход` : modeLabel;
-      $("sidebar-speed").textContent = `↓ ${formatSpeed(snap.down_bps)}   ↑ ${formatSpeed(snap.up_bps)}`;
+      modeEl.textContent = isBypassActive() ? `${modeLabel} · Автообход` : modeLabel;
+      $("sidebar-speed").textContent = `↓ ${formatSpeed(snap.down_bps)}  ↑ ${formatSpeed(snap.up_bps)}`;
     } else {
-      $("sidebar-mode").textContent = `Режим: ${modeLabel}`;
-      $("sidebar-speed").textContent = "↓ 0 Б/с   ↑ 0 Б/с";
+      modeEl.textContent = `Режим: ${modeLabel}`;
+      $("sidebar-speed").textContent = "↓ 0 Б/с  ↑ 0 Б/с";
     }
 
     const failoverBadge = $("hero-failover-badge");
@@ -337,6 +535,7 @@
   }
 
   function switchTab(tab) {
+    closeAllPopovers();
     activeTab = tab;
     document.querySelectorAll(".nav-btn").forEach((b) => {
       b.classList.toggle("is-active", b.dataset.tab === tab);
@@ -354,19 +553,24 @@
   document.querySelectorAll(".nav-btn").forEach((b) => {
     b.addEventListener("click", () => switchTab(b.dataset.tab));
   });
+  $("main-scroll").addEventListener("scroll", closeAllPopovers, { passive: true });
 
   // ── CONNECT TAB ────────────────────────────────────────────────────────────
+  function buildSummaryAppIconsHtml(items) {
+    const picked = (items || []).slice(0, 3);
+    if (!picked.length) return "";
+    return `<div class="summary-icons-row">${picked.map((it) => {
+      if (it.kind === "process_path_regex") {
+        return `<svg class="summary-app-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--warning)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2H10l2 2.2h6.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>`;
+      }
+      return `<img class="summary-app-icon" width="22" height="22" src="http://ambi.localhost/icon/${encodeURIComponent(it.pattern)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">`;
+    }).join("")}</div>`;
+  }
+
   function renderConnect() {
     if (!snap) return;
     const el = $("tab-connect");
     const mode = snap.active_mode || snap.mode;
-    const modeLabel =
-      mode === "tun"
-        ? snap.route_policy === "variant_a"
-          ? "Только выбранные программы"
-          : "Все программы"
-        : "Системный прокси";
-
     const nodes = snap.nodes || [];
     const findNode = (tag) => (tag ? nodes.find((n) => n.tag === tag) : null);
 
@@ -376,47 +580,38 @@
       return m && m.phase2_mbps != null && m.measured_via_bridge !== n.needsXrayBridge;
     });
 
-    // Main route card
-    const pinnedMainTag = snap.selected_bypass_tag || snap.selected_main_tag;
-    const activeMain =
-      findNode(pinnedMainTag) || findNode(snap.resolved_eu_now);
-    let mainName = "Автовыбор";
-    let mainCc = "EU";
-    let mainMeta = hasStaleScanCache
-      ? "Нужен повторный замер «Пинг и скорость»"
-      : "Лучший по задержке и скорости · автообход";
-    if (activeMain) {
-      mainName = activeMain.displayName;
-      mainCc = activeMain.countryCode;
-      const m = nodeMetrics(activeMain);
-      const parts = [];
-      if (m?.ttfb_ms != null) parts.push(`${m.ttfb_ms} мс`);
-      if (m?.phase2_mbps != null) parts.push(`${m.phase2_mbps.toFixed(1)} Мбит/с`);
-      if (activeMain.role === "bypass") parts.push("Обход");
-      if (parts.length) mainMeta = parts.join(" · ");
-      else if (!pinnedMainTag && snap.auto_failover_bypass) mainMeta = "Автообход (резервный канал)";
-    }
+    const formatRouteRightHtml = (node, fallbackText) => {
+      if (!node) return `<span class="route-row-fallback">${esc(fallbackText)}</span>${SVG_CHEVRON_RIGHT}`;
+      const m = nodeMetrics(node);
+      const pingSpan = m?.ttfb_ms != null ? `<span class="num">${m.ttfb_ms} мс</span>` : "";
+      const speedSpan = m?.phase2_mbps != null ? `<span class="num">${m.phase2_mbps.toFixed(1)} Мбит/с</span>` : "";
+      if (!pingSpan && !speedSpan) {
+        return `<span class="route-row-fallback">${esc(fallbackText)}</span>${SVG_CHEVRON_RIGHT}`;
+      }
+      return `${pingSpan}${speedSpan}${SVG_CHEVRON_RIGHT}`;
+    };
 
-    // AI route card
+    // Main route row
+    const pinnedMainTag = snap.selected_bypass_tag || snap.selected_main_tag;
+    const activeMain = findNode(pinnedMainTag) || findNode(snap.resolved_eu_now);
+    const mainName = activeMain ? activeMain.displayName : "Автовыбор";
+    const mainCc = activeMain ? activeMain.countryCode : "GLOBE";
+    const mainFallback = hasStaleScanCache
+      ? "нужен замер скорости"
+      : (!pinnedMainTag && snap.auto_failover_bypass ? "автообход" : "по пингу и скорости");
+
+    // AI route row
     const activeAi =
       findNode(snap.selected_ai_tag) ||
       findNode(snap.resolved_ai_now) ||
       findNode(snap.auto_ai_tag) ||
       nodes.find((n) => isGeminiOk(nodeMetrics(n)) && !n.isReserve && n.role !== "bypass");
-    let aiName = "Автовыбор ИИ";
-    let aiCc = "";
-    let aiMeta = "Gemini / ChatGPT";
-    let aiBadge = null;
-    if (activeAi) {
-      aiName = activeAi.displayName;
-      aiCc = activeAi.countryCode;
-      const m = nodeMetrics(activeAi);
-      aiBadge = geminiBadgeLabel(m);
-      const parts = [];
-      if (m?.ttfb_ms != null) parts.push(`${m.ttfb_ms} мс`);
-      if (m?.phase2_mbps != null) parts.push(`${m.phase2_mbps.toFixed(1)} Мбит/с`);
-      aiMeta = parts.length ? parts.join(" · ") : `ИИ · ${activeAi.countryCode}`;
-    }
+    const aiName = activeAi ? activeAi.displayName : "Автовыбор ИИ";
+    const aiCc = activeAi ? activeAi.countryCode : "GLOBE";
+
+    const mState = mascotStateName();
+    const mascotLabel = `Маскот Ambi, ${mState === "off" ? "отключено" : mState === "bypass" ? "автообход" : "подключено"}`;
+    const sway = !!(snap.connected && !snap.busy);
 
     const ctaLabel = snap.busy
       ? "Переключение…"
@@ -425,57 +620,150 @@
         : "Подключить";
     const ctaClass = snap.connected ? "btn btn-danger btn-danger-cta" : "btn btn-connect";
 
+    // Build real-data traffic summary columns
+    const isVariantA = snap.route_policy === "variant_a";
+    const activeList = (isVariantA ? snap.variant_a_apps : snap.variant_b_excluded_apps) || [];
+    const enabledApps = activeList.filter((a) => a.enabled);
+    const tunSitesCount = (snap.domain_rules?.eu?.length || 0) + (snap.domain_rules?.us?.length || 0);
+    const directSitesCount = snap.domain_rules?.direct?.length || 0;
+
+    let tunnelColHtml = "";
+    let directColHtml = "";
+    const rightColTitle = isVariantA ? "Напрямую" : "Напрямую (исключения)";
+
+    if (mode !== "tun") {
+      tunnelColHtml = `
+        <div class="traffic-col-text">
+          Системный прокси
+          <span class="traffic-col-sub">браузеры и программы через ${snap.mixed_port || 17808}</span>
+        </div>
+      `;
+      directColHtml = `
+        <div class="traffic-col-text">
+          Сайты РФ
+          <span class="traffic-col-sub">${directSitesCount > 0 ? pluralSitesRu(directSitesCount) : "российские домены"}</span>
+        </div>
+      `;
+    } else if (isVariantA) {
+      if (enabledApps.length === 0 && tunSitesCount === 0) {
+        tunnelColHtml = `
+          <div class="traffic-col-text">
+            Ничего не выбрано
+            <span class="traffic-col-sub">добавьте программы или сайты</span>
+          </div>
+        `;
+      } else {
+        const names = enabledApps.slice(0, 2).map((a) => esc(a.label)).join(", ");
+        const restApps = Math.max(0, enabledApps.length - 2);
+        const subParts = [];
+        if (restApps > 0) subParts.push(`и ещё ${pluralProgramsAccRu(restApps)}`);
+        if (tunSitesCount > 0) subParts.push(pluralSitesRu(tunSitesCount));
+        tunnelColHtml = `
+          ${buildSummaryAppIconsHtml(enabledApps)}
+          <div class="traffic-col-text">
+            ${names || "Выбранные сайты"}
+            ${subParts.length ? `<span class="traffic-col-sub">${esc(subParts.join(" · "))}</span>` : ""}
+          </div>
+        `;
+      }
+      directColHtml = `
+        <div class="traffic-col-text">
+          Всё остальное
+          <span class="traffic-col-sub">${directSitesCount > 0 ? `и ${pluralSitesRu(directSitesCount)} РФ` : "остальной трафик и сайты РФ"}</span>
+        </div>
+      `;
+    } else {
+      tunnelColHtml = `
+        <div class="traffic-col-text">
+          Всё остальное
+          <span class="traffic-col-sub">кроме исключений</span>
+        </div>
+      `;
+      if (enabledApps.length === 0) {
+        directColHtml = `
+          <div class="traffic-col-text">
+            Системные программы
+            <span class="traffic-col-sub">${directSitesCount > 0 ? `и ${pluralSitesRu(directSitesCount)} РФ` : "и сайты РФ"}</span>
+          </div>
+        `;
+      } else {
+        const names = enabledApps.slice(0, 2).map((a) => esc(a.label)).join(", ");
+        const restApps = Math.max(0, enabledApps.length - 2);
+        const subParts = [];
+        if (restApps > 0) subParts.push(`и ещё ${restApps}`);
+        if (directSitesCount > 0) subParts.push(`${pluralSitesRu(directSitesCount)} РФ`);
+        directColHtml = `
+          ${buildSummaryAppIconsHtml(enabledApps)}
+          <div class="traffic-col-text">
+            ${names}
+            ${subParts.length ? `<span class="traffic-col-sub">${esc(subParts.join(" · "))}</span>` : ""}
+          </div>
+        `;
+      }
+    }
+
     let html = `
-      <div class="hero">
-        <img src="http://ambi.localhost/mascot/${mascotStateName()}.svg" width="76" height="54" alt="">
-        <h1 class="hero-status">${esc(snap.status_text)}</h1>
-        <div class="hero-sub">
-          ${esc(modeLabel)}
+      <div class="connect-center">
+        <div class="hero">
+          ${mascotSvgHtml(mState, 180, sway, mascotLabel)}
+          <h1 class="hero-status">${esc(snap.status_text)}</h1>
+          ${!snap.connected && !snap.busy ? `<p class="hero-note">Сейчас весь трафик идёт напрямую</p>` : ""}
           <span id="hero-failover-badge" class="badge is-warn" ${snap.connected && snap.auto_failover_bypass ? "" : "hidden"}>Автообход активен</span>
         </div>
+
         <button id="btn-connect-cta" type="button" class="${ctaClass}" ${snap.busy ? "disabled" : ""}>${ctaLabel}</button>
-        <div class="segmented hero-policy">
-          <button type="button" class="seg-btn ${snap.route_policy === "variant_a" ? "is-active" : ""}" data-policy="variant_a">Только выбранные (${snap.variant_a_count})</button>
-          <button type="button" class="seg-btn ${snap.route_policy === "variant_b" ? "is-active" : ""}" data-policy="variant_b">Все, кроме исключений (${snap.variant_b_count})</button>
+
+        <section class="routes-surface" aria-label="Выбор маршрутов">
+          <button id="card-route-main" type="button" class="route-row">
+            <span class="route-row-label">Основной трафик</span>
+            <span class="route-row-node">
+              ${flagOrGlobeHtml(mainCc, mainName, 28)}
+              <span class="route-row-name">${esc(mainName)}</span>
+            </span>
+            <span class="route-row-metrics">${formatRouteRightHtml(activeMain, mainFallback)}</span>
+          </button>
+
+          <button id="card-route-ai" type="button" class="route-row">
+            <span class="route-row-label">ИИ-сервисы</span>
+            <span class="route-row-node">
+              ${flagOrGlobeHtml(aiCc, aiName, 28)}
+              <span class="route-row-name">${esc(aiName)}</span>
+            </span>
+            <span class="route-row-metrics">${formatRouteRightHtml(activeAi, "Gemini, ChatGPT")}</span>
+          </button>
+        </section>
+
+        <div class="policy-summary-group">
+          <div class="policy-switch-primary" role="group" aria-label="Режим маршрутизации">
+            <button type="button" class="seg-btn ${isVariantA ? "is-active" : ""}" aria-pressed="${isVariantA}" data-policy="variant_a">Только выбранные</button>
+            <button type="button" class="seg-btn ${!isVariantA ? "is-active" : ""}" aria-pressed="${!isVariantA}" data-policy="variant_b">Все, кроме исключений</button>
+          </div>
+
+          <section class="traffic-summary-card">
+            <div class="traffic-summary-title">Как пойдёт трафик</div>
+            <div class="traffic-cols">
+              <div class="traffic-col">
+                <span class="traffic-col-label">Через туннель</span>
+                <div class="traffic-col-content">${tunnelColHtml}</div>
+              </div>
+              <div class="traffic-divider" aria-hidden="true"></div>
+              <div class="traffic-col">
+                <span class="traffic-col-label">${rightColTitle}</span>
+                <div class="traffic-col-content">${directColHtml}</div>
+              </div>
+            </div>
+            <div class="traffic-summary-footer">
+              <button id="btn-all-rules" type="button" class="link-btn">Все правила</button>
+            </div>
+          </section>
         </div>
-      </div>
-
-      <div class="routes-grid">
-        <button id="card-route-main" type="button" class="route-card">
-          <div>
-            <div class="route-label">Основной маршрут</div>
-            <div class="route-main">
-              <img src="http://ambi.localhost/flag/${encodeURIComponent(mainCc)}.svg" width="18" height="18" alt="">
-              <span>${esc(mainName)}</span>
-            </div>
-            <div class="route-meta num">${esc(mainMeta)}</div>
-          </div>
-          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M7.5 4.5l5.5 5.5-5.5 5.5"/></svg>
-        </button>
-
-        <button id="card-route-ai" type="button" class="route-card">
-          <div>
-            <div class="route-label">ИИ и сервисы</div>
-            <div class="route-main">
-              ${
-                aiCc
-                  ? `<img src="http://ambi.localhost/flag/${encodeURIComponent(aiCc)}.svg" width="18" height="18" alt="">`
-                  : `<img src="http://ambi.localhost/flag/GLOBE.svg" width="18" height="18" alt="">`
-              }
-              <span>${esc(aiName)}</span>
-            </div>
-            <div class="route-meta num">${aiBadge ? `<span class="badge is-ok">${esc(aiBadge)}</span>` : esc(aiMeta)}</div>
-          </div>
-          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M7.5 4.5l5.5 5.5-5.5 5.5"/></svg>
-        </button>
-      </div>
     `;
 
     if (!snap.subscriptions || snap.subscriptions.length === 0) {
       html += `
-        <div class="alert-banner">
-          <span>Нет подписок. Скопируйте ссылку в буфер обмена и нажмите «+ Добавить подписку».</span>
-          <button id="btn-empty-add-sub" type="button" class="btn btn-sm">+ Добавить подписку</button>
+        <div class="empty-invite-card">
+          <span>Добавьте подписку, чтобы подключиться к серверам</span>
+          <button id="btn-empty-add-sub" type="button" class="btn btn-primary btn-sm">Добавить подписку</button>
         </div>
       `;
     }
@@ -499,6 +787,8 @@
       html += `<div class="alert-banner is-err"><span>${esc(snap.last_error)}</span></div>`;
     }
 
+    html += `</div>`;
+
     withPreservedFocusAndScroll(el, () => {
       el.innerHTML = html;
     });
@@ -506,6 +796,7 @@
     $("btn-connect-cta").addEventListener("click", handleConnectToggle);
     $("card-route-main").addEventListener("click", () => openNodePicker("main"));
     $("card-route-ai").addEventListener("click", () => openNodePicker("ai"));
+    $("btn-all-rules").addEventListener("click", () => switchTab("apps"));
     el.querySelectorAll("[data-policy]").forEach((b) => {
       b.addEventListener("click", () => runAction("set_route_policy", { policy: b.dataset.policy }));
     });
@@ -550,7 +841,7 @@
     const nodes = (snap.nodes || []).filter((n) => n.role !== "direct");
     const q = serverSearch.trim().toLowerCase();
 
-    let filtered = nodes.filter((n) => {
+    const filtered = nodes.filter((n) => {
       if (serverFilter === "primary" && n.isReserve) return false;
       if (serverFilter === "reserve" && !n.isReserve) return false;
       if (serverFilter === "ai" && !isGeminiOk(nodeMetrics(n)) && n.role !== "aius") return false;
@@ -571,76 +862,75 @@
     }
 
     const currentMainSel = snap.selected_bypass_tag || snap.selected_main_tag;
+    const sortArrow = (col) => (serverSort === col ? (col === "ping" ? " ↑" : " ↓") : "");
 
     let html = `
       <div class="page-header">
         <h1 class="page-title">Серверы и подписки</h1>
         <div class="flex-row">
-          <button id="btn-quick-sub" type="button" class="btn btn-primary btn-sm">+ Подписка</button>
-          <button id="btn-refresh-all" type="button" class="btn btn-sm">Обновить все</button>
-          ${
-            scanning
-              ? `<button id="btn-stop-scan" type="button" class="btn btn-danger btn-sm">Остановить тест</button>`
-              : `<button id="btn-ping-scan" type="button" class="btn btn-sm">Пинг</button>
-                 <button id="btn-speed-scan" type="button" class="btn btn-sm">Пинг и скорость</button>`
-          }
+          <button id="btn-quick-sub" type="button" class="btn btn-primary">Добавить подписку</button>
+          ${scanning ? `<button id="btn-stop-scan" type="button" class="btn btn-danger">Остановить тест</button>` : ""}
+          <div class="split-btn">
+            <button id="btn-refresh-all" type="button" class="btn split-main">Обновить подписки</button>
+            <button id="btn-check-menu" type="button" class="btn split-caret" aria-label="Варианты обновления и проверки" aria-haspopup="menu" aria-expanded="false">${SVG_CHEVRON_DOWN}</button>
+          </div>
         </div>
       </div>
 
-      <button id="btn-toggle-subs" type="button" class="collapsible-header">
-        <span>Подписки (${subs.length})</span>
-        <span style="color:var(--text-muted);font-weight:500;font-size:12.5px">${subsExpanded ? "Свернуть" : "Показать"}</span>
-      </button>
+      <section class="panel-list">
+        <div class="subs-header-row">
+          <button id="btn-toggle-subs" type="button" class="subs-header-btn" aria-expanded="${subsExpanded}">
+            <span>Подписки <span class="count-muted seg-count num">${subs.length}</span></span>
+          </button>
+          <button id="btn-manual-sub" type="button" class="link-btn is-sm">Добавить вручную…</button>
+        </div>
     `;
 
     if (subsExpanded) {
       if (subs.length === 0) {
-        html += `<div class="panel muted-empty">Нет подписок. Скопируйте ссылку и нажмите «+ Подписка» или добавьте вручную.</div>`;
+        html += `<div class="muted-empty" style="border-top:1px solid var(--border)">Нет подписок. Скопируйте ссылку и нажмите «Добавить подписку» или добавьте вручную.</div>`;
       } else {
-        html += `<div class="subs-grid">`;
         for (const s of subs) {
           const subText = s.updated_at
             ? `${pluralNodesRu(s.node_count)} · обновлена ${formatDateShort(s.updated_at)}`
             : pluralNodesRu(s.node_count);
-          let quotaHtml = "";
+          let quotaRight = "";
+          let progressHtml = "";
           if (s.userinfo) {
             const left = s.userinfo.total_bytes > 0
-              ? `Использовано ${formatBytes(s.userinfo.used_bytes)} / ${formatBytes(s.userinfo.total_bytes)}`
-              : "Безлимит по трафику";
-            const right = s.userinfo.expire_at ? `До ${formatDateShort(s.userinfo.expire_at)}` : "";
-            const pct = s.userinfo.total_bytes > 0
-              ? Math.min(100, (s.userinfo.used_bytes / s.userinfo.total_bytes) * 100)
-              : 0;
-            quotaHtml = `
-              <div class="flex-row num" style="justify-content:space-between;font-size:12px;color:var(--text-secondary)">
-                <span>${left}</span><span>${right}</span>
-              </div>
-              ${s.userinfo.total_bytes > 0 ? `<div class="progress-track"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>` : ""}
-            `;
+              ? `${formatBytes(s.userinfo.used_bytes)} из ${formatBytes(s.userinfo.total_bytes)}`
+              : "Безлимит";
+            const exp = s.userinfo.expire_at ? ` · до ${formatDateShort(s.userinfo.expire_at)}` : "";
+            quotaRight = `${left}${exp}`;
+            if (s.userinfo.total_bytes > 0) {
+              const pct = Math.min(100, (s.userinfo.used_bytes / s.userinfo.total_bytes) * 100);
+              progressHtml = `<div class="sub-progress-wrap"><div class="progress-track"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div></div>`;
+            }
           } else if (!s.has_url) {
-            quotaHtml = `<div style="font-size:12px;color:var(--text-muted)">Ручной список узлов</div>`;
+            quotaRight = "Ручной список";
           }
           html += `
-            <div class="sub-card">
-              <div class="sub-head">
-                <span class="sub-title">${esc(s.name)}</span>
-                <div class="flex-row">
-                  ${s.priority === "reserve" ? `<span class="badge is-warn">Резерв</span>` : ""}
-                  ${s.has_url ? `<button type="button" class="btn-square" data-sub-refresh="${esc(s.id)}" title="Обновить">${SVG_REFRESH}</button>` : ""}
-                  <button type="button" class="btn-square" data-sub-edit="${esc(s.id)}" title="Настроить">${SVG_GEAR}</button>
-                  <button type="button" class="btn-square is-danger" data-sub-del="${esc(s.id)}" data-sub-name="${esc(s.name)}" title="Удалить">${SVG_CLOSE}</button>
+            <div class="sub-row">
+              <div class="sub-main-col">
+                <div class="sub-name-line">
+                  <span class="sub-name-text">${esc(s.name)}</span>
+                  ${s.priority === "reserve" ? `<span class="mono sub-prio-tag">резерв</span>` : ""}
                 </div>
+                <div class="row-sub">${esc(subText)}</div>
               </div>
-              <div style="font-size:12px;color:var(--text-secondary)">${esc(subText)}</div>
-              ${quotaHtml}
+              ${quotaRight ? `<div class="sub-quota-text num">${esc(quotaRight)}</div>` : ""}
+              <div class="sub-actions">
+                ${s.has_url ? `<button type="button" class="btn-square btn-square-sub" data-sub-refresh="${esc(s.id)}" aria-label="Обновить подписку">${SVG_REFRESH}</button>` : ""}
+                <button type="button" class="btn-square btn-square-sub" data-sub-menu="${esc(s.id)}" aria-label="Действия с подпиской" aria-haspopup="menu" aria-expanded="false">⋯</button>
+              </div>
+              ${progressHtml}
               ${s.last_error ? `<div class="sub-error">${esc(s.last_error)}</div>` : ""}
             </div>
           `;
         }
-        html += `</div>`;
       }
-      html += `<div><button id="btn-manual-sub" type="button" class="btn btn-sm">Добавить подписку вручную…</button></div>`;
     }
+    html += `</section>`;
 
     if (scanning) {
       const done = snap.scan.completed ?? snap.scan.done ?? 0;
@@ -648,7 +938,7 @@
       const pct = Math.min(100, (done / total) * 100);
       html += `
         <div class="panel" style="display:flex;flex-direction:column;gap:8px">
-          <div class="flex-row num" style="justify-content:space-between;font-size:12.5px;color:var(--text-secondary)">
+          <div class="flex-row num" style="justify-content:space-between;font-size:13px;color:var(--text-secondary)">
             <span>${esc(snap.scan.message || "Проверка серверов…")}</span>
             <span>${done}/${snap.scan.total}</span>
           </div>
@@ -659,71 +949,77 @@
 
     html += `
       <div class="toolbar">
-        <input id="srv-search" type="search" class="input input-search" placeholder="Поиск сервера или страны…" value="${esc(serverSearch)}">
-        <div class="pills">
+        ${searchFieldHtml("srv-search", "Поиск сервера или страны", serverSearch)}
+        <div class="segmented on-surface" role="group" aria-label="Фильтр серверов">
           ${[
             ["all", "Все"],
             ["primary", "Основные"],
             ["reserve", "Резерв"],
             ["ai", "ИИ"],
             ["bypass", "Обход"],
-          ].map(([k, lbl]) => `<button type="button" class="pill-btn ${serverFilter === k ? "is-active" : ""}" data-filter="${k}">${lbl}</button>`).join("")}
+          ].map(([k, lbl]) => `<button type="button" class="seg-btn ${serverFilter === k ? "is-active" : ""}" data-filter="${k}">${lbl}</button>`).join("")}
         </div>
-        <select id="srv-sort" class="input" style="width:auto">
-          <option value="default" ${serverSort === "default" ? "selected" : ""}>По порядку</option>
-          <option value="ping" ${serverSort === "ping" ? "selected" : ""}>По пингу</option>
-          <option value="speed" ${serverSort === "speed" ? "selected" : ""}>По скорости</option>
-        </select>
       </div>
     `;
 
     if (filtered.length === 0) {
-      html += `<div class="panel muted-empty">Нет серверов по выбранным условиям</div>`;
+      html += `<section class="panel-list"><div class="muted-empty">Нет серверов по выбранным условиям</div></section>`;
     } else {
-      html += `<div class="servers-grid">`;
+      html += `
+        <section class="panel-list">
+          <div class="srv-grid-row srv-header">
+            <span></span>
+            <button type="button" class="srv-sort-btn ${serverSort === "default" ? "is-active" : ""}" data-sort="default">Сервер</button>
+            <span>Роль</span>
+            <button type="button" class="srv-sort-btn is-right ${serverSort === "speed" ? "is-active" : ""}" data-sort="speed">Скорость, Мбит/с${sortArrow("speed")}</button>
+            <button type="button" class="srv-sort-btn is-right ${serverSort === "ping" ? "is-active" : ""}" data-sort="ping">Пинг${sortArrow("ping")}</button>
+            <span></span>
+          </div>
+      `;
       for (const n of filtered) {
         const m = nodeMetrics(n);
         const selMain = currentMainSel === n.tag;
         const selAi = snap.selected_ai_tag === n.tag;
         const selected = serverFilter === "ai" ? selAi : selMain;
 
-        let pingHtml = `<span class="num" style="font-size:12px;color:var(--text-muted)">— мс</span>`;
-        if (m && m.ttfb_ms != null) {
-          pingHtml = `<span class="num" style="font-size:12px;font-weight:600;color:var(--ok-text)">${m.ttfb_ms} мс</span>`;
-        } else if (m && m.status_text && m.status_text !== "OK") {
-          const st = m.status_text.length > 16 ? "Ошибка" : m.status_text;
-          pingHtml = `<span class="badge is-warn">${esc(st)}</span>`;
-        }
-        const speedHtml = m && m.phase2_mbps != null
-          ? `<span style="color:var(--text-muted)">·</span><span class="num" style="font-size:12px;font-weight:600;color:var(--link)">${m.phase2_mbps.toFixed(1)} Мбит/с</span>`
+        const hasProblem = !!(m && m.ttfb_ms == null && m.status_text && m.status_text !== "OK");
+        const problemText = hasProblem
+          ? (m.status_text.length > 18 ? "Таймаут проверки" : m.status_text)
           : "";
-        const gLabel = geminiBadgeLabel(m);
+        let roleText = "";
+        if (hasProblem) {
+          roleText = problemText;
+        } else if (n.isReserve) {
+          roleText = "Резерв";
+        } else if (n.role === "bypass" || n.role === "aius" || n.role === "voice") {
+          roleText = roleLabelRu(n.role);
+        } else if (isGeminiOk(m)) {
+          roleText = geminiBadgeLabel(m) || "ИИ";
+        } else {
+          roleText = "Основной";
+        }
+
+        const speedText = m?.phase2_mbps != null ? m.phase2_mbps.toFixed(1) : "—";
+        const pingText = m?.ttfb_ms != null ? `${m.ttfb_ms} мс` : "—";
 
         html += `
-          <div class="server-card ${selected ? "is-selected" : ""}" data-select-node="${esc(n.tag)}">
-            <div class="server-top">
-              <img src="http://ambi.localhost/flag/${encodeURIComponent(n.countryCode)}.svg" width="20" height="20" alt="">
-              <div class="server-info">
-                <div class="server-name">${esc(n.displayName)}</div>
-                <div class="server-sub">${esc(n.subscriptionName)} · ${esc(n.protocol.toUpperCase())}</div>
+          <div class="srv-grid-row srv-row${selected ? " is-selected" : ""}" data-select-node="${esc(n.tag)}" tabindex="0">
+            ${flagOrGlobeHtml(n.countryCode, n.countryNameRu || n.countryCode, 28)}
+            <div class="srv-name-col">
+              <div class="srv-name-line">
+                <span class="srv-name-text">${esc(n.displayName)}</span>
+                ${selected ? `<span class="srv-active-dot" aria-label="Выбран"></span>` : ""}
               </div>
-              <div class="flex-row" style="flex-shrink:0">
-                <button type="button" class="btn-square" data-test-node="${esc(n.tag)}" ${scanning ? "disabled" : ""} title="Тест скорости">${SVG_SPEEDOMETER}</button>
-                <button type="button" class="btn-square" data-role-node="${esc(n.key)}" data-role-name="${esc(n.displayName)}" data-role-cur="${esc(n.overrideRole)}" title="Роль сервера">${SVG_GEAR}</button>
-              </div>
+              <div class="srv-sub-line">${esc(n.subscriptionName)} <span class="mono" style="font-size:12px">${esc(n.protocol.toUpperCase())}</span></div>
             </div>
-            <div class="server-meta">
-              ${pingHtml}
-              ${speedHtml}
-              ${selAi ? `<span class="badge is-ok">Выбран для ИИ</span>` : n.role !== "eu" ? `<span class="badge">${roleLabelRu(n.role)}</span>` : ""}
-              ${selMain && !selAi ? `<span class="badge is-ok">${n.role === "bypass" ? "Выбран (обход)" : "Выбран"}</span>` : ""}
-              ${gLabel ? `<span class="badge is-ok">${esc(gLabel)}</span>` : ""}
-              ${n.isReserve ? `<span class="badge is-warn">Резерв</span>` : ""}
-            </div>
+            <span class="srv-role-col${hasProblem ? " is-warn" : ""}" title="${esc(hasProblem && m?.status_text ? m.status_text : roleText)}">${esc(roleText)}</span>
+            <span class="srv-speed-col mono">${speedText}</span>
+            <span class="srv-ping-col mono">${pingText}</span>
+            <button type="button" class="btn-square btn-row-menu" data-srv-menu="${esc(n.tag)}" aria-label="Действия с сервером" aria-haspopup="menu" aria-expanded="false">⋯</button>
           </div>
         `;
       }
-      html += `</div>`;
+      html += `</section>`;
     }
 
     withPreservedFocusAndScroll(el, () => {
@@ -733,15 +1029,24 @@
     $("btn-quick-sub").addEventListener("click", handleQuickAddSub);
     $("btn-manual-sub")?.addEventListener("click", () => openSubModal(null));
     $("btn-refresh-all").addEventListener("click", () => runAction("refresh_all_subscriptions", {}, "Подписки обновлены"));
-    $("btn-ping-scan")?.addEventListener("click", () => runAction("start_ping_scan"));
-    $("btn-speed-scan")?.addEventListener("click", () => runAction("start_primary_scan"));
     $("btn-stop-scan")?.addEventListener("click", () => runAction("stop_scan"));
+
+    const splitMenuItems = [
+      { label: "Обновить подписки", onSelect: () => runAction("refresh_all_subscriptions", {}, "Подписки обновлены") },
+      { label: "Пинг", disabled: scanning, onSelect: () => runAction("start_ping_scan") },
+      { label: "Пинг и скорость", disabled: scanning, onSelect: () => runAction("start_primary_scan") },
+    ];
+    if (scanning) {
+      splitMenuItems.push({ separator: true });
+      splitMenuItems.push({ label: "Остановить тест", danger: true, onSelect: () => runAction("stop_scan") });
+    }
+    bindPopoverMenu($("btn-check-menu"), splitMenuItems);
+
     $("btn-toggle-subs").addEventListener("click", () => {
       subsExpanded = !subsExpanded;
       renderServers();
     });
-    const searchEl = $("srv-search");
-    searchEl.addEventListener("input", (e) => {
+    $("srv-search").addEventListener("input", (e) => {
       serverSearch = e.target.value;
       renderServers();
     });
@@ -751,9 +1056,12 @@
         renderServers();
       });
     });
-    $("srv-sort").addEventListener("change", (e) => {
-      serverSort = e.target.value;
-      renderServers();
+    el.querySelectorAll("[data-sort]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const next = b.dataset.sort;
+        serverSort = serverSort === next && next !== "default" ? "default" : next;
+        renderServers();
+      });
     });
     el.querySelectorAll("[data-sub-refresh]").forEach((b) => {
       b.addEventListener("click", (e) => {
@@ -761,43 +1069,57 @@
         runAction("refresh_subscription", { id: b.dataset.subRefresh }, "Подписка обновлена");
       });
     });
-    el.querySelectorAll("[data-sub-edit]").forEach((b) => {
-      b.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const sub = subs.find((s) => s.id === b.dataset.subEdit);
-        if (sub) openSubModal(sub);
-      });
+    el.querySelectorAll("[data-sub-menu]").forEach((b) => {
+      const sub = subs.find((s) => s.id === b.dataset.subMenu);
+      if (!sub) return;
+      bindPopoverMenu(b, [
+        { label: "Настроить", onSelect: () => openSubModal(sub) },
+        { label: "Добавить подписку вручную…", onSelect: () => openSubModal(null) },
+        { separator: true },
+        {
+          label: "Удалить",
+          danger: true,
+          onSelect: () => openConfirmModal(
+            "Удалить подписку?",
+            `Подписка «${sub.name}» и все её серверы будут удалены.`,
+            "Удалить",
+            true,
+            () => runAction("delete_subscription", { id: sub.id }, "Подписка удалена")
+          ),
+        },
+      ]);
     });
-    el.querySelectorAll("[data-sub-del]").forEach((b) => {
-      b.addEventListener("click", (e) => {
-        e.stopPropagation();
-        openConfirmModal(
-          "Удалить подписку?",
-          `Подписка «${b.dataset.subName}» и все её серверы будут удалены.`,
-          "Удалить",
-          true,
-          () => runAction("delete_subscription", { id: b.dataset.subDel }, "Подписка удалена")
-        );
-      });
-    });
-    el.querySelectorAll("[data-select-node]").forEach((card) => {
-      card.addEventListener("click", () => {
-        const tag = card.dataset.selectNode;
+    el.querySelectorAll("[data-select-node]").forEach((row) => {
+      const selectNode = () => {
+        const tag = row.dataset.selectNode;
         if (serverFilter === "ai") runAction("select_ai_node", { tag });
         else runAction("select_main_node", { tag });
+      };
+      row.addEventListener("click", selectNode);
+      row.addEventListener("keydown", (e) => {
+        if (e.target === row && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          selectNode();
+        }
       });
     });
-    el.querySelectorAll("[data-test-node]").forEach((b) => {
-      b.addEventListener("click", (e) => {
-        e.stopPropagation();
-        runAction("start_single_test", { tag: b.dataset.testNode });
-      });
-    });
-    el.querySelectorAll("[data-role-node]").forEach((b) => {
-      b.addEventListener("click", (e) => {
-        e.stopPropagation();
-        openNodeRoleModal(b.dataset.roleNode, b.dataset.roleName, b.dataset.roleCur);
-      });
+    el.querySelectorAll("[data-srv-menu]").forEach((b) => {
+      const node = filtered.find((n) => n.tag === b.dataset.srvMenu);
+      if (!node) return;
+      bindPopoverMenu(b, [
+        { label: "Выбрать для основного", onSelect: () => runAction("select_main_node", { tag: node.tag }) },
+        { label: "Выбрать для ИИ", onSelect: () => runAction("select_ai_node", { tag: node.tag }) },
+        {
+          label: "Замерить скорость",
+          disabled: scanning,
+          onSelect: () => runAction("start_single_test", { tag: node.tag }),
+        },
+        { separator: true },
+        {
+          label: "Назначить роль…",
+          onSelect: () => openNodeRoleModal(node.key, node.displayName, node.overrideRole),
+        },
+      ]);
     });
   }
 
@@ -830,103 +1152,133 @@
       (snap.domain_rules?.us?.length || 0) +
       (snap.domain_rules?.block?.length || 0);
 
-    const activeAppsCount =
-      snap.route_policy === "variant_a" ? snap.variant_a_count : snap.variant_b_count;
+    const isVariantA = snap.route_policy === "variant_a";
+    const activeAppsCount = isVariantA ? snap.variant_a_count : snap.variant_b_count;
 
     let html = `
       <div class="page-header">
         <h1 class="page-title">Программы и сайты</h1>
-        <div class="segmented">
-          <button type="button" class="seg-btn ${appsSubTab === "apps" ? "is-active" : ""}" data-subtab="apps">Программы (${activeAppsCount})</button>
-          <button type="button" class="seg-btn ${appsSubTab === "sites" ? "is-active" : ""}" data-subtab="sites">Сайты и домены (${totalDomains})</button>
+        <div class="segmented on-surface" role="group" aria-label="Раздел правил">
+          <button type="button" class="seg-btn ${appsSubTab === "apps" ? "is-active" : ""}" data-subtab="apps">Программы<span class="seg-count num">${activeAppsCount}</span></button>
+          <button type="button" class="seg-btn ${appsSubTab === "sites" ? "is-active" : ""}" data-subtab="sites">Сайты и домены<span class="seg-count num">${totalDomains}</span></button>
         </div>
       </div>
     `;
 
     if (appsSubTab === "apps") {
-      const list = snap.route_policy === "variant_a"
+      const rawList = isVariantA
         ? (snap.variant_a_apps || [])
         : (snap.variant_b_excluded_apps || []);
+      const enabledCount = rawList.filter((it) => it.enabled).length;
+      const aq = appSearch.trim().toLowerCase();
+
+      const filtered = rawList.filter((it) => {
+        if (!aq) return true;
+        return (
+          (it.label || "").toLowerCase().includes(aq) ||
+          (it.pattern || "").toLowerCase().includes(aq)
+        );
+      });
+
+      const list = [...filtered];
+      if (appSort === "enabled") {
+        list.sort((a, b) => {
+          if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+          return (a.label || "").localeCompare(b.label || "", "ru");
+        });
+      } else {
+        list.sort((a, b) => (a.label || "").localeCompare(b.label || "", "ru"));
+      }
+
+      const policyExplain = isVariantA
+        ? "Через туннель пойдут только программы из списка"
+        : "Через туннель пойдут все программы, кроме исключений";
 
       html += `
-        <div class="segmented" style="width:100%;display:grid;grid-template-columns:1fr 1fr">
-          <button type="button" class="seg-btn ${snap.route_policy === "variant_a" ? "is-active" : ""}" data-policy="variant_a">Только выбранные (${snap.variant_a_count})</button>
-          <button type="button" class="seg-btn ${snap.route_policy === "variant_b" ? "is-active" : ""}" data-policy="variant_b">Все, кроме исключений (${snap.variant_b_count})</button>
+        <div class="policy-inline-row">
+          <div class="segmented on-surface" role="group" aria-label="Режим программ">
+            <button type="button" class="seg-btn ${isVariantA ? "is-active" : ""}" data-policy="variant_a">Только выбранные</button>
+            <button type="button" class="seg-btn ${!isVariantA ? "is-active" : ""}" data-policy="variant_b">Все, кроме исключений</button>
+          </div>
+          <span class="policy-explain">${policyExplain}</span>
         </div>
 
-        <div class="apps-actions-col">
-          <div class="flex-row">
-            <button id="btn-running-procs" type="button" class="btn btn-primary btn-sm">Запущенные процессы…</button>
-            <button id="btn-pick-exe" type="button" class="btn btn-sm">Выбрать .exe</button>
-            <button id="btn-pick-folder" type="button" class="btn btn-sm">Выбрать папку</button>
-          </div>
-          <div class="presets-row">
-            <span style="font-size:12px;color:var(--text-muted);white-space:nowrap">Наборы:</span>
-            <button type="button" class="btn btn-sm" data-preset="browsers">+ Браузеры</button>
-            <button type="button" class="btn btn-sm" data-preset="messengers">+ Мессенджеры</button>
-            <button type="button" class="btn btn-sm" data-preset="terminals">+ Терминалы</button>
-            <button type="button" class="btn btn-sm" data-preset="games">+ Игры</button>
-          </div>
+        <div class="toolbar">
+          ${searchFieldHtml("app-search", "Поиск программы", appSearch)}
+          <button id="btn-running-procs" type="button" class="btn btn-primary">Запущенные…</button>
+          <button id="btn-pick-exe" type="button" class="btn">Выбрать .exe</button>
+          <button id="btn-pick-folder" type="button" class="btn">Папка</button>
+          <button id="btn-presets-menu" type="button" class="btn" aria-haspopup="menu" aria-expanded="false">Набор ${SVG_CHEVRON_DOWN}</button>
         </div>
       `;
 
-      if (list.length === 0) {
-        html += `<div class="panel muted-empty">Список пуст. Выберите запущенную программу, .exe-файл или набор.</div>`;
+      if (rawList.length === 0) {
+        html += `<section class="panel-list"><div class="muted-empty">Список пуст. Выберите запущенную программу, файл .exe или готовый набор.</div></section>`;
       } else {
-        html += `<div class="panel-list">`;
-        for (const item of list) {
-          const isFolder = item.kind === "process_path_regex";
-          const iconHtml = isFolder
-            ? `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--text-secondary)" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`
-            : `<img class="app-icon-img" src="http://ambi.localhost/icon/${encodeURIComponent(item.pattern)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">`;
-          const subKind = isFolder ? "Все .exe в папке" : item.pattern;
-          html += `
-            <div class="panel-row">
-              <div class="app-row-left">
+        html += `
+          <section class="panel-list">
+            <div class="list-meta-header">
+              <span class="num">Включено ${enabledCount} из ${rawList.length}</span>
+              <button id="btn-apps-sort" type="button" class="list-sort-btn">${appSort === "enabled" ? "Сначала включённые" : "По алфавиту"}</button>
+            </div>
+        `;
+        if (list.length === 0) {
+          html += `<div class="muted-empty" style="border-top:1px solid var(--border)">Ничего не найдено</div>`;
+        } else {
+          for (const item of list) {
+            const isFolder = item.kind === "process_path_regex";
+            const iconHtml = isFolder
+              ? SVG_FOLDER
+              : `<img class="app-icon-bare" width="24" height="24" src="http://ambi.localhost/icon/${encodeURIComponent(item.pattern)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">`;
+            const subKind = isFolder ? formatFolderPatternRu(item.pattern) : item.pattern;
+            html += `
+              <div class="app-item-row">
                 ${iconHtml}
                 <div class="row-meta">
                   <div class="row-title">${esc(item.label)}</div>
-                  <div class="row-sub">${esc(subKind)}</div>
+                  <div class="row-sub-ellipsis mono" title="${esc(subKind)}">${esc(subKind)}</div>
+                </div>
+                <div class="row-actions">
+                  <input type="checkbox" class="switch-input" aria-label="${esc(item.label)}" data-toggle-app="${esc(item.id)}" ${item.enabled ? "checked" : ""}>
+                  <button type="button" class="btn-square" data-del-app="${esc(item.id)}" aria-label="Удалить">${SVG_CLOSE}</button>
                 </div>
               </div>
-              <div class="row-actions">
-                <input type="checkbox" class="switch-input" data-toggle-app="${esc(item.id)}" ${item.enabled ? "checked" : ""}>
-                <button type="button" class="btn-square is-danger" data-del-app="${esc(item.id)}" title="Удалить">${SVG_CLOSE}</button>
-              </div>
-            </div>
-          `;
+            `;
+          }
         }
-        html += `</div>`;
+        html += `</section>`;
       }
     } else {
       const doms = snap.domain_rules?.[domainCategory] || [];
       html += `
-        <div class="pills">
+        <div class="segmented on-surface" role="group" aria-label="Категория доменов" style="flex-wrap:wrap">
           ${[
             ["direct", "Напрямую (РФ)"],
             ["eu", "Через VPN"],
             ["us", "Через ИИ"],
             ["block", "Блокировка"],
-          ].map(([k, lbl]) => `<button type="button" class="pill-btn ${domainCategory === k ? "is-active" : ""}" data-dom-cat="${k}">${lbl} (${snap.domain_rules?.[k]?.length || 0})</button>`).join("")}
+          ].map(([k, lbl]) => `<button type="button" class="seg-btn ${domainCategory === k ? "is-active" : ""}" data-dom-cat="${k}">${lbl}<span class="seg-count num">${snap.domain_rules?.[k]?.length || 0}</span></button>`).join("")}
         </div>
         <div class="field-row">
-          <input id="dom-input" type="text" class="input" placeholder="Например: example.com">
-          <button id="btn-add-dom" type="button" class="btn btn-primary btn-sm">Добавить</button>
+          <input id="dom-input" type="text" class="input" placeholder="Например: example.com" aria-label="Домен для добавления">
+          <button id="btn-add-dom" type="button" class="btn btn-primary">Добавить</button>
         </div>
       `;
       if (doms.length === 0) {
-        html += `<div class="panel muted-empty">В этой категории нет пользовательских доменов.</div>`;
+        html += `<section class="panel-list"><div class="muted-empty">В этой категории нет пользовательских доменов.</div></section>`;
       } else {
-        html += `<div class="panel-list">`;
+        html += `<section class="panel-list">`;
         for (const d of doms) {
           html += `
-            <div class="panel-row">
-              <span class="mono" style="font-size:13px">${esc(d)}</span>
-              <button type="button" class="btn btn-sm" style="color:var(--danger-text)" data-del-dom="${esc(d)}">Удалить</button>
+            <div class="app-item-row" style="min-height:52px">
+              <div class="row-meta">
+                <div class="mono" style="font-size:13.5px">${esc(d)}</div>
+              </div>
+              <button type="button" class="btn-square" data-del-dom="${esc(d)}" aria-label="Удалить домен">${SVG_CLOSE}</button>
             </div>
           `;
         }
-        html += `</div>`;
+        html += `</section>`;
       }
     }
 
@@ -952,15 +1304,32 @@
     el.querySelectorAll("[data-policy]").forEach((b) => {
       b.addEventListener("click", () => runAction("set_route_policy", { policy: b.dataset.policy }));
     });
+    $("app-search")?.addEventListener("input", (e) => {
+      appSearch = e.target.value;
+      renderApps();
+    });
+    $("btn-apps-sort")?.addEventListener("click", () => {
+      appSort = appSort === "enabled" ? "alpha" : "enabled";
+      renderApps();
+    });
     $("btn-running-procs")?.addEventListener("click", openRunningProcessesModal);
     $("btn-pick-exe")?.addEventListener("click", () => runAction("pick_exe_file"));
     $("btn-pick-folder")?.addEventListener("click", () => runAction("pick_folder"));
-    el.querySelectorAll("[data-preset]").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const res = await runAction("apply_app_preset", { preset: b.dataset.preset });
-        if (res) showNotice(false, res.added ? `Добавлено программ: ${res.added}` : "Все программы из набора уже в списке");
-      });
-    });
+    if ($("btn-presets-menu")) {
+      const presetDefs = [
+        ["browsers", "Браузеры"],
+        ["messengers", "Мессенджеры"],
+        ["terminals", "Терминалы"],
+        ["games", "Игры"],
+      ];
+      bindPopoverMenu($("btn-presets-menu"), presetDefs.map(([key, label]) => ({
+        label,
+        onSelect: async () => {
+          const res = await runAction("apply_app_preset", { preset: key });
+          if (res) showNotice(false, res.added ? `Добавлено программ: ${res.added}` : "Все программы из набора уже в списке");
+        },
+      })));
+    }
     el.querySelectorAll("[data-toggle-app]").forEach((sw) => {
       sw.addEventListener("change", () => runAction("toggle_app_rule", { id: sw.dataset.toggleApp, enabled: sw.checked }));
     });
@@ -1000,128 +1369,139 @@
     const socksUrl = `socks5://${authAddr}`;
     const httpUrl = `http://${authAddr}`;
     const proxySub = snap.connected && snap.mixed_port
-      ? "Активен сейчас · общий HTTP и SOCKS5 со случайными логином и паролем"
+      ? "Активен сейчас · HTTP и SOCKS5 со случайными логином и паролем"
       : "Активируется при подключении · случайные логин и пароль сохраняются";
     const geoDate = snap.geo_rules_updated_at
-      ? `Обновлены: ${formatDateShort(snap.geo_rules_updated_at)}`
+      ? `Обновлены ${formatDateShort(snap.geo_rules_updated_at)}`
       : "Файлы не найдены";
     const pkgLabel = snap.is_portable ? "Portable" : "Установленная версия";
     const tunMgr = snap.service_available ? "AmbiService" : "UAC";
+    const versionSub = availableUpdate
+      ? `${pkgLabel} · доступна v${availableUpdate.latestVersion}`
+      : `${pkgLabel} · установлена последняя версия`;
 
-    let html = `
+    const pidStr = snap.runner_pid ?? "—";
+    const portsStr = snap.mixed_port && snap.clash_port
+      ? `mixed=${snap.mixed_port}, clash=${snap.clash_port}`
+      : "не активны";
+    const logMap = {
+      runner: diagLogs?.runner_log,
+      singbox: diagLogs?.singbox_log,
+      xray: diagLogs?.xray_log,
+      tray: diagLogs?.tray_log,
+    };
+    const shownLog = (logMap[diagLogKind] || "").trim() || "Лог пуст";
+
+    const updBtnHtml = availableUpdate
+      ? `<button id="btn-about-upd" type="button" class="btn btn-primary" ${updateInstalling ? "disabled" : ""}>${updateInstalling ? "Установка…" : `Обновить до v${esc(availableUpdate.latestVersion)}`}</button>`
+      : `<button id="btn-about-check" type="button" class="btn" ${updateChecking ? "disabled" : ""}>${updateChecking ? "Проверка…" : "Проверить обновления"}</button>`;
+
+    const html = `
       <div class="page-header"><h1 class="page-title">Настройки</h1></div>
 
       <div class="section-label">Поведение</div>
-      <div class="panel-list">
+      <section class="panel-list">
         <div class="panel-row">
           <div class="row-meta">
             <div class="row-title">Сворачивать в трей при закрытии</div>
-            <div class="row-sub">При закрытии окна программа остаётся в трее</div>
+            <div class="row-sub">Окно закроется, Ambi останется в трее</div>
           </div>
-          <input id="sw-tray" type="checkbox" class="switch-input" ${snap.minimize_to_tray ? "checked" : ""}>
+          <input id="sw-tray" type="checkbox" class="switch-input" aria-label="Сворачивать в трей при закрытии" ${snap.minimize_to_tray ? "checked" : ""}>
         </div>
         <div class="panel-row">
           <div class="row-meta">
-            <div class="row-title">Подключаться при запуске Ambi</div>
-            <div class="row-sub">Подключаться сразу при старте программы</div>
+            <div class="row-title">Подключаться при запуске</div>
           </div>
-          <input id="sw-autoconnect" type="checkbox" class="switch-input" ${snap.auto_connect_on_launch ? "checked" : ""}>
+          <input id="sw-autoconnect" type="checkbox" class="switch-input" aria-label="Подключаться при запуске" ${snap.auto_connect_on_launch ? "checked" : ""}>
         </div>
         <div class="panel-row">
           <div class="row-meta">
             <div class="row-title">Запускать вместе с Windows</div>
-            <div class="row-sub">Запускать свёрнутым в трей</div>
+            <div class="row-sub">Свёрнутым в трей</div>
           </div>
-          <input id="sw-autostart" type="checkbox" class="switch-input" ${snap.autostart_enabled ? "checked" : ""}>
+          <input id="sw-autostart" type="checkbox" class="switch-input" aria-label="Запускать вместе с Windows" ${snap.autostart_enabled ? "checked" : ""}>
         </div>
         <div class="panel-row">
           <div class="row-meta">
             <div class="row-title">Автообновление подписок</div>
-            <div class="row-sub">Обновлять основные подписки в фоне (без лимитных)</div>
+            <div class="row-sub">Основные подписки, в фоне</div>
           </div>
-          <input id="sw-autosubs" type="checkbox" class="switch-input" ${snap.auto_update_subscriptions ? "checked" : ""}>
+          <input id="sw-autosubs" type="checkbox" class="switch-input" aria-label="Автообновление подписок" ${snap.auto_update_subscriptions ? "checked" : ""}>
         </div>
         <div class="panel-row">
           <div class="row-meta"><div class="row-title">Интервал обновления</div></div>
-          <div class="segmented">
+          <div class="segmented on-surface">
             ${[6, 12, 24, 72].map((h) => `<button type="button" class="seg-btn ${snap.sub_update_interval_hours === h ? "is-active" : ""}" data-sub-int="${h}">${h} ч</button>`).join("")}
           </div>
         </div>
-      </div>
+      </section>
 
-      <div class="section-label">Базы и резервные копии</div>
-      <div class="panel-list">
+      <div class="section-label">Данные</div>
+      <section class="panel-list">
         <div class="panel-row">
           <div class="row-meta">
             <div class="row-title">Базы российских сайтов</div>
             <div class="row-sub">${esc(geoDate)}</div>
           </div>
-          <button id="btn-geo-upd" type="button" class="btn btn-sm" ${snap.geo_updating ? "disabled" : ""}>${snap.geo_updating ? "Обновление…" : "Обновить базы РФ"}</button>
+          <button id="btn-geo-upd" type="button" class="btn" ${snap.geo_updating ? "disabled" : ""}>${snap.geo_updating ? "Обновление…" : "Обновить"}</button>
         </div>
         <div class="panel-row">
           <div class="row-meta">
-            <div class="row-title">Резервная копия настроек</div>
-            <div class="row-sub">Программы, домены, роли серверов и параметры</div>
+            <div class="row-title">Резервная копия</div>
+            <div class="row-sub">Программы, домены, роли серверов</div>
           </div>
           <div class="flex-row">
-            <button id="btn-export-bk" type="button" class="btn btn-sm">Экспорт</button>
-            <button id="btn-import-bk" type="button" class="btn btn-sm">Импорт</button>
+            <button id="btn-export-bk" type="button" class="btn">Экспорт</button>
+            <button id="btn-import-bk" type="button" class="btn">Импорт</button>
           </div>
         </div>
-        <div class="panel-row">
-          <div class="row-meta">
-            <div class="row-title">Сброс настроек</div>
-            <div class="row-sub">Вернуть параметры, списки программ и доменов к исходным</div>
-          </div>
-          <button id="btn-reset-all" type="button" class="btn btn-sm">Сбросить настройки</button>
-        </div>
-        <div class="panel-row">
-          <div class="row-meta">
-            <div class="row-title">Удаление Ambi</div>
-            <div class="row-sub">${snap.has_uninstaller ? "Удалить приложение и службу AmbiService" : "Отключить автозапуск и открыть папку программы"}</div>
-          </div>
-          <button id="btn-uninstall" type="button" class="btn btn-danger btn-sm">Удалить Ambi</button>
-        </div>
-      </div>
+      </section>
 
-      <details id="adv-settings-details" class="adv-details" ${advancedExpanded ? "open" : ""}>
-        <summary class="adv-summary">
-          <span>Расширенные настройки</span>
-          <span class="adv-summary-hint">Сеть, локальный прокси, DNS, HWID и логи</span>
-        </summary>
-        <div class="adv-content">
+      <div class="section-label">Дополнительно</div>
+      <section class="panel-list">
+        <div class="panel-row" style="padding:0">
+          <button id="btn-toggle-adv" type="button" class="panel-row panel-disclosure" aria-expanded="${advancedExpanded}">
+            <div class="row-meta">
+              <div class="row-title">Расширенные настройки</div>
+              <div class="row-sub">Режим работы, TUN, DNS, HWID, локальный прокси</div>
+            </div>
+            <span class="panel-disclosure-chevron">${SVG_CHEVRON_RIGHT}</span>
+          </button>
+        </div>
+        ${advancedExpanded ? `
+        <div class="disclosure-body">
           <div class="panel-list">
             <div class="panel-row">
               <div class="row-meta"><div class="row-title">Режим работы</div></div>
-              <div class="segmented">
+              <div class="segmented on-surface">
                 <button type="button" class="seg-btn ${snap.mode === "tun" ? "is-active" : ""}" data-mode="tun">TUN</button>
                 <button type="button" class="seg-btn ${snap.mode === "proxy" ? "is-active" : ""}" data-mode="proxy">Системный прокси</button>
               </div>
             </div>
             <div class="panel-row">
               <div class="row-meta"><div class="row-title">Стек TUN</div></div>
-              <div class="segmented">
+              <div class="segmented on-surface">
                 <button type="button" class="seg-btn ${snap.stack === "gvisor" ? "is-active" : ""}" data-stack="gvisor">gVisor</button>
                 <button type="button" class="seg-btn ${snap.stack === "mixed" ? "is-active" : ""}" data-stack="mixed">Mixed</button>
               </div>
             </div>
-            <div class="panel-row">
+            <div class="panel-row" style="flex-wrap:wrap">
               <div class="row-meta">
                 <div class="row-title">Прямой РФ DNS</div>
                 <div class="row-sub">DNS для российских сайтов и исключений</div>
               </div>
-              <div class="flex-row" style="flex-wrap:nowrap;flex-shrink:0">
-                <input id="inp-dns" type="text" class="input mono" style="width:140px" value="${esc(snap.direct_dns)}">
+              <div class="settings-inline-ctrl">
+                <input id="inp-dns" type="text" class="input mono" style="width:140px" value="${esc(snap.direct_dns)}" aria-label="Прямой РФ DNS">
                 <button id="btn-save-dns" type="button" class="btn btn-sm">Применить</button>
               </div>
             </div>
-            <div class="panel-row">
+            <div class="panel-row" style="flex-wrap:wrap">
               <div class="row-meta">
-                <div class="row-title">Device HWID (для подписок)</div>
+                <div class="row-title">Device HWID</div>
                 <div class="row-sub">Идентификатор устройства для привязки подписки</div>
               </div>
-              <div class="flex-row" style="flex-wrap:nowrap;flex-shrink:0">
-                <input id="inp-hwid" type="text" class="input mono" style="width:clamp(165px,22vw,228px);font-size:12px" value="${esc(snap.device_hwid)}">
+              <div class="settings-inline-ctrl">
+                <input id="inp-hwid" type="text" class="input mono" style="width:clamp(155px,22vw,224px);font-size:12px" value="${esc(snap.device_hwid)}" aria-label="Device HWID">
                 <button id="btn-save-hwid" type="button" class="btn btn-sm">Сохранить</button>
                 <button id="btn-reset-hwid" type="button" class="btn btn-sm">Сбросить</button>
               </div>
@@ -1129,14 +1509,14 @@
             <div class="panel-row">
               <div class="row-meta">
                 <div class="row-title">Разрешить небезопасный TLS (allowInsecure)</div>
-                <div class="row-sub">Отключает проверку сертификата для серверов с allowInsecure=1. Включайте только при доверии к провайдеру.</div>
+                <div class="row-sub">Отключает проверку сертификата для серверов с allowInsecure=1</div>
               </div>
-              <input id="sw-allow-insecure" type="checkbox" class="switch-input" ${snap.allow_insecure_tls ? "checked" : ""}>
+              <input id="sw-allow-insecure" type="checkbox" class="switch-input" aria-label="Разрешить небезопасный TLS" ${snap.allow_insecure_tls ? "checked" : ""}>
             </div>
             <div class="panel-row" style="flex-direction:column;align-items:stretch;gap:10px">
               <div class="flex-row" style="justify-content:space-between;align-items:flex-start">
                 <div class="row-meta">
-                  <div class="row-title">Локальный прокси для программ (HTTP / SOCKS5)</div>
+                  <div class="row-title">Локальный прокси (HTTP / SOCKS5)</div>
                   <div class="row-sub">${esc(proxySub)}</div>
                 </div>
                 <button id="btn-regen-proxy" type="button" class="btn btn-sm">Сгенерировать заново</button>
@@ -1148,131 +1528,139 @@
               </div>
               ` : ""}
               <div class="proxy-field-row">
-                <span style="color:var(--text-secondary)">Адрес (Hostname)</span>
+                <span style="color:var(--text-secondary);font-size:13px">Адрес (Hostname)</span>
                 <div class="flex-row" style="flex-wrap:nowrap;min-width:0">
                   <span class="mono proxy-field-val selectable">127.0.0.1</span>
                   <button type="button" class="btn btn-sm" data-copy="127.0.0.1" data-copy-lbl="Адрес скопирован">Копировать</button>
                 </div>
               </div>
               <div class="proxy-field-row">
-                <span style="color:var(--text-secondary)">Порт (Port)</span>
+                <span style="color:var(--text-secondary);font-size:13px">Порт (Port)</span>
                 <div class="flex-row" style="flex-wrap:nowrap;min-width:0">
                   <span class="mono proxy-field-val selectable">${mixedPort}</span>
                   <button type="button" class="btn btn-sm" data-copy="${mixedPort}" data-copy-lbl="Порт скопирован">Копировать</button>
                 </div>
               </div>
               <div class="proxy-field-row">
-                <span style="color:var(--text-secondary)">Логин (Username)</span>
+                <span style="color:var(--text-secondary);font-size:13px">Логин (Username)</span>
                 <div class="flex-row" style="flex-wrap:nowrap;min-width:0">
                   <span class="mono proxy-field-val selectable">${esc(lpUser || "—")}</span>
                   <button type="button" class="btn btn-sm" data-copy="${esc(lpUser)}" data-copy-lbl="Логин скопирован" ${lpUser ? "" : "disabled"}>Копировать</button>
                 </div>
               </div>
               <div class="proxy-field-row">
-                <span style="color:var(--text-secondary)">Пароль (Password)</span>
+                <span style="color:var(--text-secondary);font-size:13px">Пароль (Password)</span>
                 <div class="flex-row" style="flex-wrap:nowrap;min-width:0">
                   <span class="mono proxy-field-val selectable">${esc(lpPass || "—")}</span>
                   <button type="button" class="btn btn-sm" data-copy="${esc(lpPass)}" data-copy-lbl="Пароль скопирован" ${lpPass ? "" : "disabled"}>Копировать</button>
                 </div>
               </div>
               <div class="proxy-field-row">
-                <span style="color:var(--text-secondary)">SOCKS5 прокси</span>
-                <div class="flex-row" style="flex-wrap:nowrap;min-width:0;max-width:70%">
+                <span style="color:var(--text-secondary);font-size:13px">SOCKS5 прокси</span>
+                <div class="flex-row" style="flex-wrap:nowrap;min-width:0;max-width:65%">
                   <span class="mono proxy-field-val selectable" title="${esc(socksUrl)}">${esc(socksUrl)}</span>
                   <button type="button" class="btn btn-sm" data-copy="${esc(socksUrl)}" data-copy-lbl="SOCKS5-прокси скопирован">Копировать</button>
                 </div>
               </div>
               <div class="proxy-field-row">
-                <span style="color:var(--text-secondary)">HTTP прокси</span>
-                <div class="flex-row" style="flex-wrap:nowrap;min-width:0;max-width:70%">
+                <span style="color:var(--text-secondary);font-size:13px">HTTP прокси</span>
+                <div class="flex-row" style="flex-wrap:nowrap;min-width:0;max-width:65%">
                   <span class="mono proxy-field-val selectable" title="${esc(httpUrl)}">${esc(httpUrl)}</span>
                   <button type="button" class="btn btn-sm" data-copy="${esc(httpUrl)}" data-copy-lbl="HTTP-прокси скопирован">Копировать</button>
                 </div>
               </div>
             </div>
           </div>
-
-          <button id="btn-toggle-diag" type="button" class="collapsible-header">
-            <span>Диагностика, Zashboard и логи ядер</span>
-            <span style="color:var(--text-muted);font-weight:500;font-size:12.5px">${diagExpanded ? "Свернуть" : "Открыть"}</span>
+        </div>
+        ` : ""}
+        <div class="panel-row" style="padding:0">
+          <button id="btn-toggle-diag" type="button" class="panel-row panel-disclosure" aria-expanded="${diagExpanded}">
+            <div class="row-meta">
+              <div class="row-title">Диагностика и логи</div>
+              <div class="row-sub">Ядра, отчёт, сброс сети</div>
+            </div>
+            <span class="panel-disclosure-chevron">${SVG_CHEVRON_RIGHT}</span>
           </button>
-    `;
-
-    if (diagExpanded) {
-      const pidStr = snap.runner_pid ?? "—";
-      const portsStr = snap.mixed_port && snap.clash_port
-        ? `mixed=${snap.mixed_port}, clash=${snap.clash_port}`
-        : "не активны";
-      const logMap = {
-        runner: diagLogs?.runner_log,
-        singbox: diagLogs?.singbox_log,
-        xray: diagLogs?.xray_log,
-        tray: diagLogs?.tray_log,
-      };
-      const shownLog = (logMap[diagLogKind] || "").trim() || "Лог пуст";
-      html += `
-          <div class="panel" style="display:flex;flex-direction:column;gap:10px">
-            <div class="row-sub">Ядра: <span class="mono">sing-box ${esc(snap.singbox_version)} · Xray ${esc(snap.xray_version)} · TUN: ${esc(tunMgr)}</span></div>
-            <div class="row-sub">Адаптер: ${esc(snap.adapter_summary)}</div>
-            <div class="row-sub">Папка данных: <span class="mono">${esc(snap.data_root)}</span></div>
-            <div class="row-sub num">PID ядра: ${pidStr} · Админ: ${snap.elevated_runner ? "да" : "нет"} · Xray-мост: ${snap.has_xray_bridge ? "активен" : "не требуется"} · Порты: ${portsStr}</div>
-            <div class="flex-row">
-              <button id="btn-open-data" type="button" class="btn btn-sm">Открыть папку данных</button>
-              <button id="btn-open-zash" type="button" class="btn btn-sm">Открыть Zashboard</button>
-              <button id="btn-copy-diag" type="button" class="btn btn-primary btn-sm">Скопировать отчёт</button>
-              <button id="btn-reset-net" type="button" class="btn btn-danger btn-sm">Сбросить сеть</button>
-            </div>
-            <div class="flex-row" style="justify-content:space-between">
-              <div class="pills">
-                ${[
-                  ["runner", "runner.log"],
-                  ["singbox", "sing-box.log"],
-                  ["xray", "xray.log"],
-                  ["tray", "tray.log"],
-                ].map(([k, lbl]) => `<button type="button" class="pill-btn ${diagLogKind === k ? "is-active" : ""}" data-log-kind="${k}">${lbl}</button>`).join("")}
-              </div>
-              <button id="btn-reload-logs" type="button" class="btn btn-sm">Обновить логи</button>
-            </div>
-            <pre class="log-box selectable">${esc(shownLog)}</pre>
-          </div>
-      `;
-    }
-
-    html += `
         </div>
-      </details>
-    `;
-
-    const updBtnHtml = availableUpdate
-      ? `<button id="btn-about-upd" type="button" class="btn btn-primary btn-sm" ${updateInstalling ? "disabled" : ""}>${updateInstalling ? "Установка…" : `Обновить до v${esc(availableUpdate.latestVersion)}`}</button>`
-      : `<button id="btn-about-check" type="button" class="btn btn-sm" ${updateChecking ? "disabled" : ""}>${updateChecking ? "Проверка…" : "Проверить обновления"}</button>`;
-
-    html += `
-      <div class="panel about-card">
-        <div class="about-top">
-          <img src="http://ambi.localhost/mascot/normal.svg" width="34" height="24" alt="">
-          <div class="row-meta">
-            <div class="row-title">Ambi v${esc(appVersion)} · ${esc(pkgLabel)}</div>
-            <div class="row-sub">Умная маршрутизация трафика для Windows</div>
-          </div>
-        </div>
-        <div class="about-actions">
-          ${updBtnHtml}
+        ${diagExpanded ? `
+        <div class="disclosure-body">
+          <div class="row-sub">Ядра: <span class="mono">sing-box ${esc(snap.singbox_version)} · Xray ${esc(snap.xray_version)} · TUN: ${esc(tunMgr)}</span></div>
+          <div class="row-sub">Адаптер: ${esc(snap.adapter_summary)}</div>
+          <div class="row-sub">Папка данных: <span class="mono">${esc(snap.data_root)}</span></div>
+          <div class="row-sub num">PID: ${pidStr} · Админ: ${snap.elevated_runner ? "да" : "нет"} · Xray-мост: ${snap.has_xray_bridge ? "активен" : "не требуется"} · Порты: ${portsStr}</div>
           <div class="flex-row">
-            <button id="btn-licenses" type="button" class="btn btn-sm">Лицензии</button>
-            <button id="btn-exit-app" type="button" class="btn btn-sm">Выйти из Ambi</button>
+            <button id="btn-open-data" type="button" class="btn btn-sm">Папка данных</button>
+            <button id="btn-open-zash" type="button" class="btn btn-sm">Zashboard</button>
+            <button id="btn-copy-diag" type="button" class="btn btn-primary btn-sm">Скопировать отчёт</button>
+            <button id="btn-reset-net" type="button" class="btn btn-outline-danger btn-sm">Сбросить сеть</button>
           </div>
+          <div class="flex-row" style="justify-content:space-between">
+            <div class="segmented on-surface">
+              ${[
+                ["runner", "runner.log"],
+                ["singbox", "sing-box.log"],
+                ["xray", "xray.log"],
+                ["tray", "tray.log"],
+              ].map(([k, lbl]) => `<button type="button" class="seg-btn ${diagLogKind === k ? "is-active" : ""}" data-log-kind="${k}">${lbl}</button>`).join("")}
+            </div>
+            <button id="btn-reload-logs" type="button" class="btn btn-sm">Обновить логи</button>
+          </div>
+          <pre class="log-box selectable">${esc(shownLog)}</pre>
         </div>
-      </div>
+        ` : ""}
+      </section>
+
+      <div class="section-label">О программе</div>
+      <section class="panel-list">
+        <div class="panel-row">
+          <div class="row-meta">
+            <div class="row-title">Ambi <span class="mono">${esc(appVersion)}</span></div>
+            <div class="row-sub">${esc(versionSub)}</div>
+          </div>
+          ${updBtnHtml}
+        </div>
+        <div class="panel-row" style="padding:0">
+          <button id="btn-licenses" type="button" class="panel-row panel-disclosure">
+            <div class="row-meta">
+              <div class="row-title">Лицензии</div>
+            </div>
+            <span class="panel-disclosure-chevron">${SVG_CHEVRON_RIGHT}</span>
+          </button>
+        </div>
+        <div class="panel-row">
+          <div class="row-meta">
+            <div class="row-title">Выйти из Ambi</div>
+          </div>
+          <button id="btn-exit-app" type="button" class="btn">Выйти</button>
+        </div>
+      </section>
+
+      <div class="section-label">Опасная зона</div>
+      <section class="panel-list">
+        <div class="panel-row">
+          <div class="row-meta">
+            <div class="row-title">Сбросить настройки</div>
+            <div class="row-sub">Параметры, программы и домены вернутся к исходным</div>
+          </div>
+          <button id="btn-reset-all" type="button" class="btn btn-outline-danger">Сбросить</button>
+        </div>
+        <div class="panel-row">
+          <div class="row-meta">
+            <div class="row-title">Удалить Ambi</div>
+            <div class="row-sub">${snap.has_uninstaller ? "Служба, ядра и данные будут удалены" : "Отключить автозапуск и открыть папку программы"}</div>
+          </div>
+          <button id="btn-uninstall" type="button" class="btn btn-danger">Удалить Ambi</button>
+        </div>
+      </section>
     `;
 
     withPreservedFocusAndScroll(el, () => {
       el.innerHTML = html;
     });
 
-    const advDetails = $("adv-settings-details");
-    advDetails?.addEventListener("toggle", () => {
-      advancedExpanded = advDetails.open;
+    $("btn-toggle-adv").addEventListener("click", () => {
+      advancedExpanded = !advancedExpanded;
+      renderSettings();
     });
     el.querySelectorAll("[data-mode]").forEach((b) => {
       b.addEventListener("click", () => runAction("set_mode", { mode: b.dataset.mode }));
@@ -1396,21 +1784,34 @@
   // ── MODALS ─────────────────────────────────────────────────────────────────
   function openNodePicker(target) {
     if (!snap) return;
-    const isAi = target === "ai";
-    const title = isAi ? "Выбор сервера для ИИ и сервисов" : "Выбор основного сервера";
-    const currentSel = isAi
-      ? snap.selected_ai_tag
-      : (snap.selected_bypass_tag || snap.selected_main_tag);
+    let currentTarget = target === "ai" ? "ai" : "main";
     let searchVal = "";
 
-    const renderList = (root) => {
+    const renderPickerContent = (root) => {
+      const isAi = currentTarget === "ai";
+      const currentSel = isAi
+        ? snap.selected_ai_tag
+        : (snap.selected_bypass_tag || snap.selected_main_tag);
+
+      root.querySelectorAll("[data-picker-target]").forEach((b) => {
+        const on = b.dataset.pickerTarget === currentTarget;
+        b.classList.toggle("is-active", on);
+        b.setAttribute("aria-pressed", String(on));
+      });
+      root.querySelector("#picker-note").textContent = isAi
+        ? "Через этот сервер пойдут запросы к ИИ-сервисам."
+        : (snap.route_policy === "variant_a"
+          ? "Через этот сервер пойдёт всё, что выбрано в «Программах и сайтах»."
+          : "Через этот сервер пойдёт весь трафик, кроме исключений.");
+
       const q = searchVal.trim().toLowerCase();
       let items = (snap.nodes || []).filter((n) => n.role !== "direct");
       if (q) {
         items = items.filter((n) =>
           n.displayName.toLowerCase().includes(q) ||
           n.countryNameRu.toLowerCase().includes(q) ||
-          n.countryCode.toLowerCase().includes(q)
+          n.countryCode.toLowerCase().includes(q) ||
+          n.subscriptionName.toLowerCase().includes(q)
         );
       }
       items.sort((a, b) => {
@@ -1430,30 +1831,36 @@
       const listEl = root.querySelector(".picker-list");
       let h = `
         <button type="button" class="picker-item ${!currentSel ? "is-selected" : ""}" data-pick-tag="">
-          ${isAi ? `<span class="badge">AI</span>` : `<img src="http://ambi.localhost/flag/GLOBE.svg" width="18" height="18" alt="">`}
-          <div style="flex:1">
-            <div class="row-title">Автовыбор (пинг и скорость)</div>
-            <div class="row-sub">${isAi ? "Лучший из Топ-5 для ИИ и сервисов" : "Лучший из Топ-5 + автообход при блокировке"}</div>
+          ${flagOrGlobeHtml("GLOBE", "", 28)}
+          <div class="row-meta">
+            <div class="row-title">${isAi ? "Автовыбор ИИ" : "Автовыбор"}</div>
+            <div class="row-sub-ellipsis">${isAi ? "Лучший из Топ-5 для ИИ и сервисов" : "Лучший из топ-5 · автообход при блокировке"}</div>
           </div>
         </button>
       `;
       for (const n of items) {
         const m = nodeMetrics(n);
-        const g = geminiBadgeLabel(m);
+        const roleHint = n.isReserve
+          ? "Резерв"
+          : n.role === "bypass"
+            ? "Обход"
+            : n.role === "aius"
+              ? "ИИ"
+              : (isGeminiOk(m) ? (geminiBadgeLabel(m) || "ИИ") : roleLabelRu(n.role));
+        const metricsParts = [];
+        if (m?.ttfb_ms != null) metricsParts.push(`${m.ttfb_ms} мс`);
+        if (m?.phase2_mbps != null) metricsParts.push(m.phase2_mbps.toFixed(1));
+        const metricsText = metricsParts.join(" · ");
+
         h += `
           <button type="button" class="picker-item ${currentSel === n.tag ? "is-selected" : ""}" data-pick-tag="${esc(n.tag)}">
-            <img src="http://ambi.localhost/flag/${encodeURIComponent(n.countryCode)}.svg" width="20" height="20" alt="">
-            <div style="flex:1;min-width:0">
+            ${flagOrGlobeHtml(n.countryCode, n.countryNameRu || n.countryCode, 28)}
+            <div class="row-meta">
               <div class="row-title">${esc(n.displayName)}</div>
-              <div class="row-sub">${esc(n.subscriptionName)}</div>
+              <div class="row-sub-ellipsis">${esc(n.subscriptionName)} <span class="mono" style="font-size:12px">${esc(n.protocol.toUpperCase())}</span></div>
             </div>
-            <div class="flex-row">
-              ${n.role === "bypass" ? `<span class="badge">Обход</span>` : ""}
-              ${g ? `<span class="badge is-ok">${esc(g)}</span>` : ""}
-              ${m?.phase2_mbps != null ? `<span class="num" style="font-size:12px;color:var(--link)">${m.phase2_mbps.toFixed(1)} Мбит/с</span>` : ""}
-              ${m?.ttfb_ms != null ? `<span class="num" style="font-size:12px;color:var(--ok-text)">${m.ttfb_ms} мс</span>` : ""}
-              ${n.isReserve ? `<span class="badge is-warn">Резерв</span>` : ""}
-            </div>
+            ${roleHint ? `<span class="picker-role-hint">${esc(roleHint)}</span>` : ""}
+            ${metricsText ? `<span class="picker-metrics mono">${esc(metricsText)}</span>` : ""}
           </button>
         `;
       }
@@ -1468,15 +1875,28 @@
     };
 
     showModal(
-      title,
-      `<input id="picker-q" type="search" class="input" placeholder="Поиск по названию или стране…" autofocus>
-       <div class="picker-list scroller"></div>`,
+      "Выбор сервера",
+      `
+        <div class="segmented is-full" role="group" aria-label="Маршрут для выбора">
+          <button type="button" class="seg-btn" data-picker-target="main" aria-pressed="${currentTarget === "main"}">Основной трафик</button>
+          <button type="button" class="seg-btn" data-picker-target="ai" aria-pressed="${currentTarget === "ai"}">ИИ-сервисы</button>
+        </div>
+        <p id="picker-note" class="dialog-note"></p>
+        ${searchFieldHtml("picker-q", "Поиск сервера или страны", searchVal)}
+        <div class="picker-list scroller"></div>
+      `,
       {
         onMount: (root) => {
-          renderList(root);
+          renderPickerContent(root);
+          root.querySelectorAll("[data-picker-target]").forEach((b) => {
+            b.addEventListener("click", () => {
+              currentTarget = b.dataset.pickerTarget;
+              renderPickerContent(root);
+            });
+          });
           root.querySelector("#picker-q").addEventListener("input", (e) => {
             searchVal = e.target.value;
-            renderList(root);
+            renderPickerContent(root);
           });
         },
       }
@@ -1513,9 +1933,9 @@
       `
         ${
           !isEdit
-            ? `<div class="pills">
-                 <button type="button" class="pill-btn ${sourceType === "url" ? "is-active" : ""}" data-src="url">Ссылка / incy://</button>
-                 <button type="button" class="pill-btn ${sourceType === "raw" ? "is-active" : ""}" data-src="raw">Список узлов вручную</button>
+            ? `<div class="segmented is-full">
+                 <button type="button" class="seg-btn ${sourceType === "url" ? "is-active" : ""}" data-src="url">Ссылка / incy://</button>
+                 <button type="button" class="seg-btn ${sourceType === "raw" ? "is-active" : ""}" data-src="raw">Список узлов вручную</button>
                </div>`
             : ""
         }
@@ -1526,8 +1946,8 @@
         <div>
           <label id="sub-url-lbl" class="field-label" for="sub-url">${isEdit ? "Новая ссылка (оставьте пустым, чтобы не менять)" : sourceType === "raw" ? "Строки vless://, vmess://, ss://, trojan://, hy2:// или JSON" : "Ссылка подписки (https://... или incy://crypt1/...)"}</label>
           <div class="field-row">
-            <input id="sub-url" class="input" placeholder="https://... или incy://crypt1/..." value="${esc(prefillUrl)}">
-            <button id="sub-paste" type="button" class="btn btn-sm">Вставить</button>
+            <input id="sub-url" class="input mono" placeholder="https://... или incy://crypt1/..." value="${esc(prefillUrl)}">
+            <button id="sub-paste" type="button" class="btn">Вставить</button>
           </div>
         </div>
         <div class="field-row">
@@ -1555,12 +1975,12 @@
         </div>
         <div id="sub-custom-ua-wrap" ${uaInit === "custom" ? "" : "hidden"}>
           <label class="field-label" for="sub-custom-ua">Свой User-Agent</label>
-          <input id="sub-custom-ua" class="input" style="width:100%" value="${esc(sub?.custom_ua || "")}">
+          <input id="sub-custom-ua" class="input mono" style="width:100%" value="${esc(sub?.custom_ua || "")}">
         </div>
         <div id="sub-err" class="alert-banner is-err" hidden></div>
         <div class="dialog-actions">
-          <button id="sub-cancel" type="button" class="btn btn-sm">Отмена</button>
-          <button id="sub-save" type="button" class="btn btn-primary btn-sm">${isEdit ? "Сохранить" : "Добавить"}</button>
+          <button id="sub-cancel" type="button" class="btn">Отмена</button>
+          <button id="sub-save" type="button" class="btn btn-primary">${isEdit ? "Сохранить" : "Добавить"}</button>
         </div>
       `,
       {
@@ -1687,10 +2107,10 @@
       }
       listEl.innerHTML = filtered.map((p) => `
         <button type="button" class="picker-item" data-exe="${esc(p.exeName)}" data-lbl="${esc(p.displayName)}">
-          <img class="app-icon-img" src="http://ambi.localhost/icon/${encodeURIComponent(p.exeName)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">
-          <div style="flex:1;min-width:0">
+          <img class="app-icon-bare" width="24" height="24" src="http://ambi.localhost/icon/${encodeURIComponent(p.exeName)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">
+          <div class="row-meta">
             <div class="row-title">${esc(p.displayName)}</div>
-            <div class="row-sub">${esc(p.exeName)}</div>
+            <div class="row-sub-ellipsis mono">${esc(p.exeName)}</div>
           </div>
           ${p.isSystem ? `<span class="badge">Системный</span>` : ""}
         </button>
@@ -1706,8 +2126,8 @@
     showModal(
       "Запущенные программы",
       `<div class="field-row">
-         <input id="proc-q" type="search" class="input" placeholder="Поиск процесса…" autofocus>
-         <label class="flex-row" style="font-size:12.5px;color:var(--text-secondary);cursor:pointer">
+         ${searchFieldHtml("proc-q", "Поиск процесса", search)}
+         <label class="flex-row" style="font-size:13px;color:var(--text-secondary);cursor:pointer;flex:none">
            <input id="proc-sys" type="checkbox" class="switch-input">
            <span>Системные</span>
          </label>
@@ -1715,7 +2135,9 @@
        <div class="picker-list scroller"><div class="muted-empty">Загрузка процессов…</div></div>`,
       {
         onMount: async (root) => {
-          root.querySelector("#proc-q").addEventListener("input", (e) => {
+          const pq = root.querySelector("#proc-q");
+          pq.focus();
+          pq.addEventListener("input", (e) => {
             search = e.target.value;
             renderProcs(root);
           });
@@ -1737,10 +2159,10 @@
   function openConfirmModal(title, message, confirmLabel, isDanger, onConfirm) {
     showModal(
       title,
-      `<p style="margin:0;color:var(--text-secondary)">${esc(message)}</p>
+      `<p class="dialog-note">${esc(message)}</p>
        <div class="dialog-actions">
-         <button id="conf-cancel" type="button" class="btn btn-sm" autofocus>Отмена</button>
-         <button id="conf-ok" type="button" class="btn ${isDanger ? "btn-danger" : "btn-primary"} btn-sm">${esc(confirmLabel)}</button>
+         <button id="conf-cancel" type="button" class="btn" autofocus>Отмена</button>
+         <button id="conf-ok" type="button" class="btn ${isDanger ? "btn-danger" : "btn-primary"}">${esc(confirmLabel)}</button>
        </div>`,
       {
         onMount: (root) => {
@@ -1763,8 +2185,8 @@
        </label>
        <div class="row-sub">Если выключено, сохранятся только настройки, правила программ, домены и роли серверов.</div>
        <div class="dialog-actions">
-         <button id="exp-cancel" type="button" class="btn btn-sm">Отмена</button>
-         <button id="exp-save" type="button" class="btn btn-primary btn-sm">Сохранить файл…</button>
+         <button id="exp-cancel" type="button" class="btn">Отмена</button>
+         <button id="exp-save" type="button" class="btn btn-primary">Сохранить файл…</button>
        </div>`,
       {
         onMount: (root) => {
@@ -1793,8 +2215,8 @@
        <div class="row-sub">Программы: ${s.apps_count} · Домены: ${s.domains_count} · Роли серверов: ${s.overrides_count}</div>
        <div class="row-sub">${esc(subsNote)}</div>
        <div class="dialog-actions">
-         <button id="imp-cancel" type="button" class="btn btn-sm">Отмена</button>
-         <button id="imp-ok" type="button" class="btn btn-primary btn-sm">Импортировать</button>
+         <button id="imp-cancel" type="button" class="btn">Отмена</button>
+         <button id="imp-ok" type="button" class="btn btn-primary">Импортировать</button>
        </div>`,
       {
         onMount: (root) => {
@@ -1818,26 +2240,26 @@
     };
     showModal(
       "Обнаружены конфликты перед запуском TUN",
-      `<div style="color:var(--text-secondary);font-size:13px">Перед запуском TUN найдены активные службы или программы, которые могут перехватывать трафик и мешать подключению:</div>
-       <div style="display:flex;flex-direction:column;gap:8px">
+      `<p class="dialog-note">Перед запуском TUN найдены активные службы или программы, которые могут перехватывать трафик и мешать подключению:</p>
+       <div class="panel-list">
          ${items.map((it) => {
            const [lbl, cls] = kindLabel(it.kind);
            return `
-             <div class="panel" style="padding:10px 12px">
+             <div class="panel-row" style="flex-direction:column;align-items:flex-start;gap:4px">
                <div class="flex-row">
                  <span class="badge ${cls}">${lbl}</span>
-                 <span style="font-weight:600">${esc(it.title)}</span>
+                 <span class="row-title">${esc(it.title)}</span>
                </div>
-               <div class="row-sub" style="margin-top:4px">${esc(it.detail)}</div>
+               <div class="row-sub">${esc(it.detail)}</div>
              </div>
            `;
          }).join("")}
        </div>
        <div id="conf-err" class="alert-banner is-err" hidden></div>
        <div class="dialog-actions">
-         <button id="tun-cancel" type="button" class="btn btn-sm">Отмена</button>
-         <button id="tun-ignore" type="button" class="btn btn-sm">Подключить всё равно</button>
-         <button id="tun-resolve" type="button" class="btn btn-primary btn-sm">Отключить и подключить</button>
+         <button id="tun-cancel" type="button" class="btn">Отмена</button>
+         <button id="tun-ignore" type="button" class="btn">Подключить всё равно</button>
+         <button id="tun-resolve" type="button" class="btn btn-primary">Отключить и подключить</button>
        </div>`,
       {
         onMount: (root) => {
@@ -1879,7 +2301,6 @@
     );
   }
 
-  // Keyboard shortcuts & native feel
   document.addEventListener("keydown", (e) => {
     if (e.key === "F5" || (e.ctrlKey && (e.key === "r" || e.key === "R" || e.key === "p" || e.key === "P"))) {
       e.preventDefault();
@@ -1899,7 +2320,6 @@
     }
   });
 
-  // Boot handshake
   rpc("ready")
     .then((res) => {
       if (res?.version) appVersion = res.version;

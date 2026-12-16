@@ -301,7 +301,7 @@ fn create_main_window(
     let window = WindowBuilder::new()
         .with_title("Ambi")
         .with_inner_size(LogicalSize::new(980.0, 680.0))
-        .with_min_inner_size(LogicalSize::new(820.0, 560.0))
+        .with_min_inner_size(LogicalSize::new(880.0, 560.0))
         .with_visible(false)
         .build(event_loop)
         .map_err(|e| format!("Не удалось создать окно: {e}"))?;
