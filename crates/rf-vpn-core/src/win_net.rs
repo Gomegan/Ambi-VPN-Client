@@ -15,7 +15,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_INCLUDE_GATEWAYS, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
 };
 use windows::Win32::Networking::WinSock::{
-    AF_INET, IN_ADDR, SOCKADDR_IN, SOCKADDR_INET,
+    AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::JobObjects::{
@@ -273,6 +273,43 @@ pub fn list_up_ipv4_adapters() -> Result<Vec<ActiveAdapterInfo>, String> {
     }
 }
 
+/// Returns true if the given physical Windows adapter currently has a working global unicast
+/// IPv6 default route (not loopback, link-local `fe80::`, or ULA `fc00::/7`).
+fn detect_nic_has_global_ipv6(if_idx: u32) -> bool {
+    unsafe {
+        // 2606:4700:4700::1111 (Cloudflare global IPv6)
+        let dst_bytes: [u8; 16] = [
+            0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x11, 0x11,
+        ];
+        let mut dest = SOCKADDR_INET::default();
+        dest.Ipv6 = SOCKADDR_IN6 {
+            sin6_family: AF_INET6,
+            sin6_port: 0,
+            sin6_flowinfo: 0,
+            sin6_addr: IN6_ADDR {
+                u: IN6_ADDR_0 { Byte: dst_bytes },
+            },
+            Anonymous: Default::default(),
+        };
+        let mut best_row = MIB_IPFORWARD_ROW2::default();
+        let mut best_src = SOCKADDR_INET::default();
+        if GetBestRoute2(None, if_idx, None, &dest, 0, &mut best_row, &mut best_src).is_err() {
+            return false;
+        }
+        if best_row.InterfaceIndex != if_idx || best_src.si_family != AF_INET6 {
+            return false;
+        }
+        let src_bytes = best_src.Ipv6.sin6_addr.u.Byte;
+        let ip = std::net::Ipv6Addr::from(src_bytes);
+        !ip.is_unspecified()
+            && !ip.is_loopback()
+            && !ip.is_multicast()
+            && (src_bytes[0] & 0xfe) != 0xfc // not ULA fc00::/7
+            && !(src_bytes[0] == 0xfe && (src_bytes[1] & 0xc0) == 0x80) // not link-local fe80::/10
+    }
+}
+
 /// Finds the active default physical network adapter using Win32 IP Helper API
 /// (`GetBestRoute2` + `GetAdaptersAddresses`), completely independent of Windows UI locale/encoding.
 pub fn detect_physical_nic() -> Result<PhysicalNicInfo, String> {
@@ -385,6 +422,7 @@ pub fn detect_physical_nic() -> Result<PhysicalNicInfo, String> {
                         alias,
                         description: desc,
                         dns_servers,
+                        has_ipv6: detect_nic_has_global_ipv6(if_idx),
                     },
                 ));
             }

@@ -463,6 +463,31 @@ a:focus-visible,
   text-overflow: ellipsis;
 }
 
+.srv-udp-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 16px;
+  vertical-align: middle;
+  color: var(--text-secondary);
+  background: var(--elevated);
+}
+
+.srv-udp-tag.is-ok {
+  color: var(--success);
+}
+
+.srv-udp-tag.is-warn {
+  color: var(--warning);
+}
+
+.srv-udp-tag.is-err {
+  color: var(--danger);
+}
+
 /* Flags & Icons */
 .flag-wrap {
   position: relative;

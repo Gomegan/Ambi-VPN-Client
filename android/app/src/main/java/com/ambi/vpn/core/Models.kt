@@ -141,6 +141,7 @@ data class NodeScanMetrics(
     @SerialName("udp_rtt_ms") val udpRttMs: Long? = null,
     @SerialName("udp_jitter_ms") val udpJitterMs: Long? = null,
     @SerialName("udp_loss_pct") val udpLossPct: Int? = null,
+    @SerialName("needs_fragment") val needsFragment: Boolean? = null,
 )
 
 @Serializable
@@ -169,6 +170,7 @@ data class AppSnapshot(
     val subUpdateIntervalHours: Int = 24,
     val allowInsecureTls: Boolean = false,
     val forceTlsFragment: Boolean = false,
+    val tunMtu: Int? = null,
     val hasInsecureNodes: Boolean = false,
     val selectedMainTag: String? = null,
     val selectedBypassTag: String? = null,
@@ -176,6 +178,7 @@ data class AppSnapshot(
     val resolvedEuNow: String? = null,
     val resolvedAiNow: String? = null,
     val resolvedUdpNow: String? = null,
+    val aiDelayMs: Long? = null,
     val autoAiTag: String? = null,
     val androidSelectedPackages: List<String> = emptyList(),
     val androidExcludedPackages: List<String> = emptyList(),
@@ -214,6 +217,7 @@ data class PreparedTunnelPlan(
     val resolvedUdpTarget: String = "auto-udp",
     val autoModeActive: Boolean = false,
     val autoAiModeActive: Boolean = false,
+    val tunMtu: Int = 1280,
     val androidSelectedPackages: List<String> = emptyList(),
     val androidExcludedPackages: List<String> = emptyList(),
 )
@@ -294,5 +298,6 @@ data class TunnelRuntimeState(
     val upBps: Long = 0L,
     val activeScenario: String = TrafficScenarios.NORMAL,
     val hasXrayBridge: Boolean = false,
+    val bypassReason: String? = null,
     val lastError: String? = null,
 )

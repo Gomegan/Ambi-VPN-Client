@@ -57,6 +57,48 @@ fn strip_insecure_tls_from_stream(stream_map: &mut serde_json::Map<String, Value
     }
 }
 
+fn migrate_deprecated_transport_host(stream_map: &mut serde_json::Map<String, Value>) {
+    for key in ["wsSettings", "httpupgradeSettings"] {
+        let Some(tr_map) = stream_map.get_mut(key).and_then(|v| v.as_object_mut()) else {
+            continue;
+        };
+        let mut extracted_host: Option<String> = None;
+        let mut remove_headers_obj = false;
+        if let Some(headers) = tr_map.get_mut("headers").and_then(|v| v.as_object_mut()) {
+            let host_keys: Vec<String> = headers
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case("host"))
+                .cloned()
+                .collect();
+            for hk in host_keys {
+                if let Some(v) = headers.remove(&hk) {
+                    if extracted_host.is_none() {
+                        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            extracted_host = Some(s.to_string());
+                        }
+                    }
+                }
+            }
+            if headers.is_empty() {
+                remove_headers_obj = true;
+            }
+        }
+        if remove_headers_obj {
+            tr_map.remove("headers");
+        }
+        if let Some(host) = extracted_host {
+            let has_host = tr_map
+                .get("host")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !has_host {
+                tr_map.insert("host".to_string(), json!(host));
+            }
+        }
+    }
+}
+
 fn sanitize_outbound_stream_settings(
     ob: &mut Value,
     keep_dialer_proxy: Option<&str>,
@@ -70,6 +112,37 @@ fn sanitize_outbound_stream_settings(
     ob_map.remove("proxySettings");
     ob_map.remove("sendThrough");
 
+    // Xray strictly requires `"encryption": "none"` on every VLESS user entry;
+    // some subscription JSON profiles omit it (sing-box tolerates omission, Xray fails `-test`).
+    if ob_map
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .is_some_and(|p| p.eq_ignore_ascii_case("vless"))
+    {
+        if let Some(vnext) = ob_map
+            .get_mut("settings")
+            .and_then(|v| v.get_mut("vnext"))
+            .and_then(|v| v.as_array_mut())
+        {
+            for srv in vnext {
+                if let Some(users) = srv.get_mut("users").and_then(|v| v.as_array_mut()) {
+                    for user in users {
+                        if let Some(u_map) = user.as_object_mut() {
+                            let missing_enc = u_map
+                                .get("encryption")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().is_empty())
+                                .unwrap_or(true);
+                            if missing_enc {
+                                u_map.insert("encryption".to_string(), json!("none"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let stream_val = ob_map
         .entry("streamSettings".to_string())
         .or_insert_with(|| json!({}));
@@ -80,6 +153,37 @@ fn sanitize_outbound_stream_settings(
         sanitize_xray_sockopt(sockopt_val, keep_dialer_proxy, is_ipv6_host);
         if !allow_insecure_tls {
             strip_insecure_tls_from_stream(stream_map);
+        }
+        migrate_deprecated_transport_host(stream_map);
+
+        // Xray 26.x rejects `finalmask.tcp` fragment entries without an explicit non-zero `length`/`lengths`.
+        if let Some(tcp_masks) = stream_map
+            .get_mut("finalmask")
+            .and_then(|v| v.get_mut("tcp"))
+            .and_then(|v| v.as_array_mut())
+        {
+            for mask in tcp_masks {
+                let is_frag = mask
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t.eq_ignore_ascii_case("fragment"));
+                if is_frag {
+                    let settings = mask
+                        .as_object_mut()
+                        .map(|m| m.entry("settings".to_string()).or_insert_with(|| json!({})));
+                    if let Some(s_map) = settings.and_then(|v| v.as_object_mut()) {
+                        let has_len = s_map.contains_key("length") || s_map.contains_key("lengths");
+                        if !has_len {
+                            s_map.insert("length".to_string(), json!("10-20"));
+                        }
+                        let has_int =
+                            s_map.contains_key("interval") || s_map.contains_key("intervals");
+                        if !has_int {
+                            s_map.insert("interval".to_string(), json!("10-20"));
+                        }
+                    }
+                }
+            }
         }
 
         // Also sanitize nested `downloadSettings.sockopt` and TLS for XHTTP / SplitHTTP XMUX profiles
@@ -114,6 +218,55 @@ fn sanitize_outbound_stream_settings(
             }
         }
     }
+}
+
+/// Returns true if an Xray outbound can safely be wrapped with client-side TCP `tlshello`
+/// fragmentation (no `dialerProxy`, no existing `finalmask.tcp`, TCP-like TLS/REALITY transport).
+pub fn xray_outbound_supports_frag_retry(ob: &Value) -> bool {
+    let proto = ob
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(proto.as_str(), "vless" | "trojan" | "vmess") {
+        return false;
+    }
+    let Some(stream_map) = ob.get("streamSettings").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    let has_dialer = stream_map
+        .get("sockopt")
+        .and_then(|so| so.get("dialerProxy"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_dialer {
+        return false;
+    }
+    let security = stream_map
+        .get("security")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(security.as_str(), "tls" | "reality") {
+        return false;
+    }
+    let net = stream_map
+        .get("network")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "tcp".to_string());
+    if !matches!(
+        net.as_str(),
+        "" | "tcp" | "raw" | "ws" | "websocket" | "httpupgrade" | "grpc" | "xhttp" | "splithttp"
+    ) {
+        return false;
+    }
+    let already_has_tcp_fm = stream_map
+        .get("finalmask")
+        .and_then(|fm| fm.get("tcp"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    !already_has_tcp_fm
 }
 
 fn maybe_inject_tls_fragment_finalmask(ob: &mut Value, has_dialer_proxy: bool) {
@@ -200,6 +353,8 @@ fn is_safe_freedom_dialer_helper(helper: &Value) -> bool {
 pub struct XrayGenOptions<'a> {
     pub allow_insecure_tls: bool,
     pub force_tls_fragment: bool,
+    /// Optional set of node IDs that passed Phase 1 only with client-side TLS fragmentation.
+    pub per_node_fragment_ids: Option<&'a std::collections::HashSet<String>>,
     /// Optional ordered list of working `https+local://.../dns-query` URLs discovered by startup DoH probe.
     pub probed_doh_urls: Option<&'a [String]>,
     /// Optional ordered list of failed `https+local://.../dns-query` URLs placed after UDP fallbacks.
@@ -257,9 +412,11 @@ pub fn generate_xray_config_ex(
     let mut outbounds = Vec::new();
     let mut rules = Vec::new();
     let mut routes = Vec::new();
+    let mut account_seq = 0usize;
 
-    for (idx, node) in xray_nodes.iter().enumerate() {
-        let user = format!("xuser-{idx}");
+    for node in &xray_nodes {
+        let user = format!("xuser-{account_seq}");
+        account_seq += 1;
         let pass = random_pass();
         let out_tag = format!("xray-{}", node.tag);
 
@@ -315,7 +472,22 @@ pub fn generate_xray_config_ex(
                 is_ipv6_host,
                 allow_insecure_tls,
             );
-            if opts.force_tls_fragment {
+            let node_needs_frag = opts
+                .per_node_fragment_ids
+                .is_some_and(|set| set.contains(&node.id));
+            let can_emit_frag_variant = !opts.force_tls_fragment
+                && !node_needs_frag
+                && resolved_dialer_tag.is_none()
+                && xray_outbound_supports_frag_retry(&ob);
+            let frag_ob_opt = if can_emit_frag_variant {
+                let mut f = ob.clone();
+                f["tag"] = json!(format!("xray-frag-{}", node.tag));
+                maybe_inject_tls_fragment_finalmask(&mut f, false);
+                Some(f)
+            } else {
+                None
+            };
+            if opts.force_tls_fragment || node_needs_frag {
                 maybe_inject_tls_fragment_finalmask(&mut ob, resolved_dialer_tag.is_some());
             }
             outbounds.push(ob);
@@ -337,12 +509,93 @@ pub fn generate_xray_config_ex(
                 username: user,
                 password: pass,
                 port: bridge_port,
+                is_fallback: false,
+                is_frag_variant: false,
             });
+
+            if let Some(frag_ob) = frag_ob_opt {
+                let f_user = format!("xuser-{account_seq}");
+                account_seq += 1;
+                let f_pass = random_pass();
+                let f_tag = format!("xray-frag-{}", node.tag);
+                outbounds.push(frag_ob);
+                accounts.push(json!({
+                    "user": f_user,
+                    "pass": f_pass
+                }));
+                rules.push(json!({
+                    "type": "field",
+                    "user": [f_user],
+                    "outboundTag": f_tag
+                }));
+                routes.push(XrayBridgeRoute {
+                    node_id: node.id.clone(),
+                    outbound_tag: f_tag,
+                    username: f_user,
+                    password: f_pass,
+                    port: bridge_port,
+                    is_fallback: false,
+                    is_frag_variant: true,
+                });
+            }
         }
     }
 
     if outbounds.is_empty() {
         return None;
+    }
+
+    // Emit Xray fallback bridge routes for dual-capable native nodes (e.g. converted Hysteria2 / VLESS+TLS)
+    // only when Xray is already running for primary bridge nodes (zero extra RAM on pure-native configs).
+    for node in nodes {
+        if node.needs_xray_bridge || node.role == NodeRole::Direct {
+            continue;
+        }
+        let Some(ref fb_raw) = node.fallback_xray_outbound else {
+            continue;
+        };
+        let mut fb_ob = fb_raw.clone();
+        // Never use dialerProxy helpers in fallback routes (converted native nodes don't have them).
+        if fb_ob.get("_ambi_dialer_proxy_outbound").is_some() {
+            continue;
+        }
+        let is_ipv6_host = node
+            .server
+            .trim()
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok();
+        let fb_tag = format!("xray-fb-{}", node.tag);
+        fb_ob["tag"] = json!(fb_tag);
+        sanitize_outbound_stream_settings(&mut fb_ob, None, is_ipv6_host, allow_insecure_tls);
+        let node_needs_frag = opts
+            .per_node_fragment_ids
+            .is_some_and(|set| set.contains(&node.id));
+        if opts.force_tls_fragment || node_needs_frag {
+            maybe_inject_tls_fragment_finalmask(&mut fb_ob, false);
+        }
+        let fb_user = format!("xuser-{account_seq}");
+        account_seq += 1;
+        let fb_pass = random_pass();
+        outbounds.push(fb_ob);
+        accounts.push(json!({
+            "user": fb_user,
+            "pass": fb_pass
+        }));
+        rules.push(json!({
+            "type": "field",
+            "user": [fb_user],
+            "outboundTag": fb_tag
+        }));
+        routes.push(XrayBridgeRoute {
+            node_id: node.id.clone(),
+            outbound_tag: fb_tag,
+            username: fb_user,
+            password: fb_pass,
+            port: bridge_port,
+            is_fallback: true,
+            is_frag_variant: false,
+        });
     }
 
     // MUST be `outbounds[0]` so any internal Xray DNS/dialer fallback defaults to `direct`
@@ -497,6 +750,7 @@ mod tests {
                     "settings": { "vnext": [] }
                 }),
             },
+            fallback_xray_outbound: None,
         }];
 
         let (cfg, routes) = generate_xray_config(&nodes, DEFAULT_XRAY_BRIDGE_PORT, "77.88.8.8")
@@ -609,6 +863,7 @@ mod tests {
                     }
                 }),
             },
+            fallback_xray_outbound: None,
         }];
 
         let (cfg, _) = generate_xray_config(&nodes, DEFAULT_XRAY_BRIDGE_PORT, "77.88.8.8")
@@ -651,6 +906,7 @@ mod tests {
                     "settings": { "vnext": [] }
                 }),
             },
+            fallback_xray_outbound: None,
         }];
 
         let (cfg, _) = generate_xray_config(&nodes, DEFAULT_XRAY_BRIDGE_PORT, "77.88.8.8")
@@ -723,6 +979,7 @@ mod tests {
             bridge_reason: Some("xhttp_transport".into()),
             insecure_tls: true,
             backend: NodeBackend::XrayJson { outbound: profile },
+            fallback_xray_outbound: None,
         }];
 
         let working = vec![
@@ -733,6 +990,7 @@ mod tests {
         let opts = XrayGenOptions {
             allow_insecure_tls: false,
             force_tls_fragment: true,
+            per_node_fragment_ids: None,
             probed_doh_urls: Some(&working),
             failed_doh_urls: Some(&failed),
         };

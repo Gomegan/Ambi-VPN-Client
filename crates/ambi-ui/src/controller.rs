@@ -14,8 +14,10 @@ use rf_vpn_core::backup::{
 };
 use rf_vpn_core::clash_api::{
     apply_selector_plan_via_clash, close_connections_by_chains, close_connections_for_domain,
-    format_group_delays_line, get_connections, get_proxies_state, is_proxied_udp_connection,
-    is_telemetry_connection, probe_proxy_group_delay, resolve_clash_chain, select_proxy_group,
+    compute_per_conn_byte_deltas, format_group_delays_line, get_connections, get_proxies_state,
+    is_dual_backend_selector, is_proxied_udp_connection, is_telemetry_connection,
+    lookup_proxy_delay_ms, probe_proxy_group_delay, probe_proxy_group_delay_ms,
+    resolve_clash_chain, select_proxy_group,
 };
 use rf_vpn_core::conflicts::{detect_tun_conflicts, resolve_conflicts_system, ConflictReport};
 use rf_vpn_core::geo_update::{read_geo_rules_updated_at, update_rf_geo_databases};
@@ -30,7 +32,7 @@ use rf_vpn_core::runner::{
     start_background_from_state_with_conflict_plan, stop_active, zashboard_url, CoreVersions,
     Paths,
 };
-use rf_vpn_core::scanner::{probe_node_128kb, ScannerManager};
+use rf_vpn_core::scanner::{probe_node_128kb, probe_udp_stun_burst, ScannerManager};
 use rf_vpn_core::service_ipc::{
     is_service_available, try_service_resolve_conflicts, try_service_sync_user_rules,
     ServiceResolveOutcome,
@@ -112,6 +114,7 @@ pub struct ResolvedRoutesCache {
     pub eu_now: Option<String>,
     pub ai_now: Option<String>,
     pub udp_now: Option<String>,
+    pub ai_delay_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -134,12 +137,14 @@ pub struct AppSnapshot {
     pub route_policy: RoutePolicy,
     pub active_scenario: TrafficScenario,
     pub auto_failover_bypass: bool,
+    pub bypass_failover_reason: Option<String>,
     pub selected_main_tag: Option<String>,
     pub selected_bypass_tag: Option<String>,
     pub selected_ai_tag: Option<String>,
     pub resolved_eu_now: Option<String>,
     pub resolved_ai_now: Option<String>,
     pub resolved_udp_now: Option<String>,
+    pub ai_delay_ms: Option<u64>,
     pub auto_ai_tag: Option<String>,
     pub direct_dns: String,
     pub device_hwid: String,
@@ -149,6 +154,7 @@ pub struct AppSnapshot {
     pub sub_update_interval_hours: u32,
     pub allow_insecure_tls: bool,
     pub force_tls_fragment: bool,
+    pub tun_mtu: Option<u16>,
     pub has_insecure_nodes: bool,
     pub autostart_enabled: bool,
     pub is_portable: bool,
@@ -194,6 +200,7 @@ pub struct SharedApp {
     pub traffic_stats: Mutex<(u64, u64)>,
     pub failover_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub auto_failover_bypass: AtomicBool,
+    pub bypass_failover_reason: Mutex<Option<String>>,
     pub udp_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub udp_timeline: Mutex<VecDeque<String>>,
     pub app_icons_cache: Mutex<AppIconCache>,
@@ -345,12 +352,20 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
         active_scenario: st.active_scenario,
         auto_failover_bypass: ctrl.is_some()
             && shared.auto_failover_bypass.load(Ordering::Relaxed),
+        bypass_failover_reason: if ctrl.is_some()
+            && shared.auto_failover_bypass.load(Ordering::Relaxed)
+        {
+            lock_or_recover(&shared.bypass_failover_reason).clone()
+        } else {
+            None
+        },
         selected_main_tag: st.selected_main_tag.clone(),
         selected_bypass_tag: st.selected_bypass_tag.clone(),
         selected_ai_tag: st.selected_ai_tag.clone(),
         resolved_eu_now: if ctrl.is_some() { resolved.eu_now } else { None },
         resolved_ai_now: if ctrl.is_some() { resolved.ai_now } else { None },
         resolved_udp_now: if ctrl.is_some() { resolved.udp_now } else { None },
+        ai_delay_ms: if ctrl.is_some() { resolved.ai_delay_ms } else { None },
         auto_ai_tag,
         direct_dns: st.direct_dns.clone(),
         device_hwid: st.device_hwid.clone(),
@@ -360,6 +375,7 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
         sub_update_interval_hours: st.sub_update_interval_hours.clamp(1, 168),
         allow_insecure_tls: st.allow_insecure_tls,
         force_tls_fragment: st.force_tls_fragment,
+        tun_mtu: st.tun_mtu,
         has_insecure_nodes,
         autostart_enabled,
         is_portable: shared.paths.is_portable(),
@@ -414,6 +430,7 @@ pub async fn refresh_clash_resolved_routes(shared: &SharedApp, ctrl: &ControlInf
         eu_now: resolve_clash_chain(&proxies, "proxy-eu"),
         ai_now: resolve_clash_chain(&proxies, "proxy-ai"),
         udp_now: resolve_clash_chain(&proxies, "proxy-udp"),
+        ai_delay_ms: lookup_proxy_delay_ms(&proxies, "proxy-ai"),
     };
     *lock_or_recover(&shared.resolved_routes) = cache;
 }
@@ -490,6 +507,7 @@ pub async fn connect_vpn_with_conflict_plan(
             (s, m)
         };
         sh_block.auto_failover_bypass.store(false, Ordering::SeqCst);
+        *lock_or_recover(&sh_block.bypass_failover_reason) = None;
         lock_or_recover(&sh_block.udp_timeline).clear();
         if read_active_control(&sh_block.paths).is_some() {
             stop_active(&sh_block.paths)?;
@@ -623,6 +641,7 @@ pub async fn disconnect_vpn(shared: Arc<SharedApp>) -> Result<(), String> {
             prev.store(true, Ordering::SeqCst);
         }
         sh_block.auto_failover_bypass.store(false, Ordering::SeqCst);
+        *lock_or_recover(&sh_block.bypass_failover_reason) = None;
         if let Some(prev) = lock_or_recover(&sh_block.failover_cancel).take() {
             prev.store(true, Ordering::SeqCst);
         }
@@ -721,6 +740,7 @@ pub fn stop_auto_failover_watcher(shared: &SharedApp) {
         prev.store(true, Ordering::SeqCst);
     }
     shared.auto_failover_bypass.store(false, Ordering::SeqCst);
+    *lock_or_recover(&shared.bypass_failover_reason) = None;
 }
 
 pub fn stop_udp_telemetry_watcher(shared: &SharedApp) {
@@ -752,8 +772,10 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
         };
         let mut last_nic: Option<(u32, String)> = detect_nic();
         let mut last_leaf: Option<String> = None;
-        let mut last_bytes: Option<(u64, u64)> = None;
+        let mut last_bytes_by_id: std::collections::HashMap<String, (u64, u64)> =
+            std::collections::HashMap::new();
         let mut udp_active = false;
+        let mut udp_ticks_active: u32 = 0;
         let mut telemetry_client: Option<reqwest::Client> = None;
         let mut needs_warmup = true;
 
@@ -799,15 +821,11 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
 
             let mut proxied_udp_count = 0usize;
             if let Ok(conns) = get_connections(&ctrl_c).await {
-                let mut rx_bytes = 0u64;
-                let mut tx_bytes = 0u64;
-                for c in &conns {
-                    if is_proxied_udp_connection(c) {
-                        proxied_udp_count += 1;
-                        rx_bytes = rx_bytes.saturating_add(c.download);
-                        tx_bytes = tx_bytes.saturating_add(c.upload);
-                    }
-                }
+                let proxied_udp_conns: Vec<_> = conns
+                    .iter()
+                    .filter(|c| is_proxied_udp_connection(c))
+                    .collect();
+                proxied_udp_count = proxied_udp_conns.len();
                 if proxied_udp_count > 0 {
                     let proxies_opt = get_proxies_state(&ctrl_c).await.ok();
                     let udp_now = proxies_opt
@@ -822,13 +840,9 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                 .or_else(|| resolve_clash_chain(p, "proxy-eu"))
                         })
                         .unwrap_or_else(|| "proxy-udp".to_string());
-                    let (drx_kb, dtx_kb) = match last_bytes {
-                        Some((prx, ptx)) if rx_bytes >= prx && tx_bytes >= ptx => {
-                            ((rx_bytes - prx) / 1024, (tx_bytes - ptx) / 1024)
-                        }
-                        _ => (rx_bytes / 1024, tx_bytes / 1024),
-                    };
-                    last_bytes = Some((rx_bytes, tx_bytes));
+                    let (drx_bytes, dtx_bytes) =
+                        compute_per_conn_byte_deltas(&mut last_bytes_by_id, &proxied_udp_conns);
+                    let (drx_kb, dtx_kb) = (drx_bytes / 1024, dtx_bytes / 1024);
                     if let Some(ref prev_l) = last_leaf {
                         if prev_l != &leaf {
                             telemetry_client = None;
@@ -867,6 +881,31 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                     } else {
                         String::new()
                     };
+                    udp_ticks_active = udp_ticks_active.saturating_add(1);
+                    let stun_suffix = if udp_ticks_active == 1 || udp_ticks_active.is_multiple_of(6)
+                    {
+                        match probe_udp_stun_burst(
+                            &ctrl_c.telemetry_socks_user,
+                            &ctrl_c.telemetry_socks_password,
+                            ctrl_c.telemetry_socks_port,
+                            5,
+                            30,
+                            &cancel,
+                        )
+                        .await
+                        {
+                            Some(u) if u.ok => format!(
+                                " · STUN {}ms/{}%/jit{}ms",
+                                u.rtt_ms.unwrap_or(0),
+                                u.loss_pct.unwrap_or(0),
+                                u.jitter_ms.unwrap_or(0)
+                            ),
+                            Some(_) => " · STUN FAIL".to_string(),
+                            None => String::new(),
+                        }
+                    } else {
+                        String::new()
+                    };
                     match outcome {
                         TelemetryProbeOutcome::WarmupDone => {
                             needs_warmup = false;
@@ -876,7 +915,7 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                             push_udp_timeline(
                                 &sh,
                                 format!(
-                                    "UDP({proxied_udp_count}x) -> {leaf}{via}: {ms}ms (+rx={drx_kb}KB, +tx={dtx_kb}KB)"
+                                    "UDP({proxied_udp_count}x) -> {leaf}{via}: {ms}ms{stun_suffix} (+rx={drx_kb}KB, +tx={dtx_kb}KB)"
                                 ),
                             );
                         }
@@ -886,7 +925,7 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                             push_udp_timeline(
                                 &sh,
                                 format!(
-                                    "UDP({proxied_udp_count}x) -> {leaf}{via}: timeout (+rx={drx_kb}KB, +tx={dtx_kb}KB)"
+                                    "UDP({proxied_udp_count}x) -> {leaf}{via}: timeout{stun_suffix} (+rx={drx_kb}KB, +tx={dtx_kb}KB)"
                                 ),
                             );
                         }
@@ -895,9 +934,10 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                 } else if udp_active {
                     push_udp_timeline(&sh, "UDP завершён".to_string());
                     udp_active = false;
+                    udp_ticks_active = 0;
                     telemetry_client = None;
                     needs_warmup = true;
-                    last_bytes = None;
+                    last_bytes_by_id.clear();
                     last_leaf = None;
                 }
             }
@@ -1013,10 +1053,36 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                             .await
                                             .is_ok()
                                         {
-                                            // Tier 2 -> Tier 3: regular Top-5 EU failed while `auto-bypass` is reachable (BS white-lists)
+                                            // Tier 2 -> Tier 3: regular Top-5 EU failed while `auto-bypass` is reachable.
+                                            // Probe direct RU vs foreign DoH to distinguish ISP white-lists (БС) from general upstream outage.
+                                            let bs_reason = tokio::task::spawn_blocking(
+                                                rf_vpn_core::doh_probe::probe_bootstrap_doh_blocking,
+                                            )
+                                            .await
+                                            .ok()
+                                            .map(|rep| {
+                                                let has_ru = rep
+                                                    .working_xray_urls
+                                                    .iter()
+                                                    .any(|u| u.contains("77.88.8."));
+                                                let has_foreign = rep
+                                                    .working_xray_urls
+                                                    .iter()
+                                                    .any(|u| !u.contains("77.88.8."));
+                                                if has_ru && !has_foreign {
+                                                    "whitelist".to_string()
+                                                } else {
+                                                    "upstream_down".to_string()
+                                                }
+                                            })
+                                            .unwrap_or_else(|| "whitelist".to_string());
+                                            *lock_or_recover(&sh.bypass_failover_reason) =
+                                                Some(bs_reason.clone());
                                             push_udp_timeline(
                                                 &sh,
-                                                "FAILOVER_BYPASS: обычные узлы недоступны, включён auto-bypass (БС)".to_string(),
+                                                format!(
+                                                    "FAILOVER_BYPASS ({bs_reason}): обычные узлы недоступны, включён auto-bypass"
+                                                ),
                                             );
                                             if proxies.contains_key("proxy-ai") {
                                                 let _ = select_proxy_group(
@@ -1113,6 +1179,7 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                         )
                                         .await;
                                         sh.auto_failover_bypass.store(false, Ordering::SeqCst);
+                                        *lock_or_recover(&sh.bypass_failover_reason) = None;
                                         refresh_clash_resolved_routes(&sh, &ctrl_c).await;
                                     }
                                 }
@@ -1203,30 +1270,72 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                         )
                                         .await;
                                         if !ok_second {
-                                            demoted_until.insert(
-                                                cur_leaf.clone(),
-                                                Instant::now() + Duration::from_secs(1800),
-                                            );
-                                            let next_cand = pool
-                                                .iter()
-                                                .find(|t| {
-                                                    *t != &cur_leaf
-                                                        && !demoted_until.contains_key(*t)
-                                                        && sel_entry.all.iter().any(|a| a == *t)
-                                                })
-                                                .cloned();
-                                            if let Some(cand) = next_cand {
-                                                if probe_proxy_group_delay(&ctrl_c, &cand, 4000).await
-                                                    && select_proxy_group(&ctrl_c, sel_name, &cand)
-                                                        .await
-                                                        .is_ok()
+                                            // Per-node dual-backend fallback: if `<cur_leaf>` is a dual selector currently on
+                                            // `<cur_leaf>-native`, switch it live to `<cur_leaf>-bridge` (Xray) before demoting!
+                                            let switched_to_bridge = if let Some(node_sel) =
+                                                proxies.get(&cur_leaf)
+                                            {
+                                                let nat_tag = format!("{cur_leaf}-native");
+                                                let br_tag = format!("{cur_leaf}-bridge");
+                                                if is_dual_backend_selector(node_sel, &cur_leaf)
+                                                    && node_sel.now.as_deref() == Some(nat_tag.as_str())
+                                                    && select_proxy_group(
+                                                        &ctrl_c, &cur_leaf, &br_tag,
+                                                    )
+                                                    .await
+                                                    .is_ok()
                                                 {
+                                                    push_udp_timeline(
+                                                        &sh,
+                                                        format!(
+                                                            "FALLBACK_BRIDGE: {cur_leaf} ({nat_tag} -> {br_tag})"
+                                                        ),
+                                                    );
                                                     let _ = close_connections_by_chains(
                                                         &ctrl_c,
                                                         &[cur_leaf.as_str()],
                                                     )
                                                     .await;
-                                                    refresh_clash_resolved_routes(&sh, &ctrl_c).await;
+                                                    refresh_clash_resolved_routes(&sh, &ctrl_c)
+                                                        .await;
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            };
+
+                                            if !switched_to_bridge {
+                                                demoted_until.insert(
+                                                    cur_leaf.clone(),
+                                                    Instant::now() + Duration::from_secs(1800),
+                                                );
+                                                let next_cand = pool
+                                                    .iter()
+                                                    .find(|t| {
+                                                        *t != &cur_leaf
+                                                            && !demoted_until.contains_key(*t)
+                                                            && sel_entry.all.iter().any(|a| a == *t)
+                                                    })
+                                                    .cloned();
+                                                if let Some(cand) = next_cand {
+                                                    if probe_proxy_group_delay(&ctrl_c, &cand, 4000)
+                                                        .await
+                                                        && select_proxy_group(
+                                                            &ctrl_c, sel_name, &cand,
+                                                        )
+                                                        .await
+                                                        .is_ok()
+                                                    {
+                                                        let _ = close_connections_by_chains(
+                                                            &ctrl_c,
+                                                            &[cur_leaf.as_str()],
+                                                        )
+                                                        .await;
+                                                        refresh_clash_resolved_routes(&sh, &ctrl_c)
+                                                            .await;
+                                                    }
                                                 }
                                             }
                                         }
@@ -1271,15 +1380,21 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                     .filter(|t| *t != "auto-bypass" && *t != "proxy-eu")
                                     .map(str::to_string);
                                 if let Some(probe_target) = ai_probe {
-                                    if !probe_proxy_group_delay(&ctrl_c, &probe_target, 5000).await
-                                    {
+                                    let ai_ms_1 =
+                                        probe_proxy_group_delay_ms(&ctrl_c, &probe_target, 5000)
+                                            .await;
+                                    if ai_ms_1.is_none_or(|ms| ms > 2500) {
                                         tokio::time::sleep(Duration::from_secs(2)).await;
                                         if cancel.load(Ordering::Relaxed) {
                                             break;
                                         }
-                                        if !probe_proxy_group_delay(&ctrl_c, &probe_target, 5000)
-                                            .await
-                                        {
+                                        let ai_ms_2 = probe_proxy_group_delay_ms(
+                                            &ctrl_c,
+                                            &probe_target,
+                                            5000,
+                                        )
+                                        .await;
+                                        if ai_ms_2.is_none_or(|ms| ms > 2500) {
                                             let fallback_ai = if probe_target != "auto-ai"
                                                 && has_auto_ai
                                                 && proxy_ai.all.iter().any(|x| x == "auto-ai")
@@ -1353,6 +1468,7 @@ pub async fn select_main_node_impl(
         s.selected_main_tag = None;
         s.selected_bypass_tag = None;
         shared.auto_failover_bypass.store(false, Ordering::SeqCst);
+    *lock_or_recover(&shared.bypass_failover_reason) = None;
         return save_state(&shared.paths, &s);
     }
 
@@ -1387,6 +1503,7 @@ pub async fn select_main_node_impl(
     };
 
     shared.auto_failover_bypass.store(false, Ordering::SeqCst);
+    *lock_or_recover(&shared.bypass_failover_reason) = None;
     if let Some(ctrl) = ctrl {
         apply_selector_plan_via_clash(&ctrl, &plan).await?;
         refresh_clash_resolved_routes(&shared, &ctrl).await;
@@ -2025,6 +2142,22 @@ pub fn set_force_tls_fragment_impl(shared: &SharedApp, enabled: bool) -> Result<
     save_state(&shared.paths, &s)
 }
 
+pub fn set_tun_mtu_impl(shared: &SharedApp, mtu: Option<u16>) -> Result<(), String> {
+    let validated = match mtu {
+        None | Some(0) => None,
+        Some(v) if (1280..=1500).contains(&v) => Some(v),
+        Some(v) => {
+            return Err(format!(
+                "Некорректный TUN MTU {v}: допустимый диапазон 1280–1500 (или Авто)"
+            ));
+        }
+    };
+    let _g = shared.lock_state();
+    let mut s = load_state(&shared.paths);
+    s.tun_mtu = validated;
+    save_state(&shared.paths, &s)
+}
+
 pub async fn auto_refresh_due_subscriptions_impl(shared: Arc<SharedApp>) -> usize {
     if shared
         .auto_sub_updating
@@ -2354,10 +2487,64 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
             if let Some(audp) = proxies.get("auto-udp").and_then(|e| e.now.as_deref()) {
                 live_lines.push(format!("auto-udp -> now: {}", describe_node(audp)));
             }
-            for grp in ["auto-eu", "auto-udp"] {
+            if let Some(voice) = resolve_clash_chain(&proxies, "proxy-voice") {
+                let sel = proxies
+                    .get("proxy-voice")
+                    .and_then(|e| e.now.as_deref())
+                    .unwrap_or("—");
+                let v_delay = lookup_proxy_delay_ms(&proxies, "proxy-voice")
+                    .map(|ms| format!(" ({ms}ms)"))
+                    .unwrap_or_default();
+                live_lines.push(format!("proxy-voice ({sel}) -> {}{v_delay}", describe_node(&voice)));
+            }
+            if let Some(ai) = resolve_clash_chain(&proxies, "proxy-ai") {
+                let sel = proxies
+                    .get("proxy-ai")
+                    .and_then(|e| e.now.as_deref())
+                    .unwrap_or("—");
+                let pin_note = if st.selected_ai_tag.is_some() {
+                    "вручную"
+                } else {
+                    "авто"
+                };
+                let ai_delay = lookup_proxy_delay_ms(&proxies, "proxy-ai")
+                    .map(|ms| format!(" ({ms}ms)"))
+                    .unwrap_or_default();
+                live_lines.push(format!(
+                    "proxy-ai ({sel}, {pin_note}) -> {}{ai_delay}",
+                    describe_node(&ai)
+                ));
+            }
+            for grp in ["auto-eu", "auto-udp", "auto-ai"] {
                 if let Some(line) = format_group_delays_line(&proxies, grp, 12) {
                     live_lines.push(line);
                 }
+            }
+            // Show cached UDP STUN metrics for active auto-udp members
+            let scan_cache = rf_vpn_core::store::load_scan_cache_at(&paths.runtime_dir);
+            let mut udp_stun_parts = Vec::new();
+            if let Some(audp_entry) = proxies.get("auto-udp") {
+                for tag in audp_entry.all.iter().take(6) {
+                    if let Some(n) = node_by_tag.get(tag.as_str()) {
+                        if let Some(m) = scan_cache.get(&n.key).or_else(|| scan_cache.get(&n.tag)) {
+                            if let Some(u_ok) = m.udp_ok {
+                                if u_ok {
+                                    udp_stun_parts.push(format!(
+                                        "{tag}:{}ms/{}%/jit{}ms",
+                                        m.udp_rtt_ms.unwrap_or(0),
+                                        m.udp_loss_pct.unwrap_or(0),
+                                        m.udp_jitter_ms.unwrap_or(0)
+                                    ));
+                                } else {
+                                    udp_stun_parts.push(format!("{tag}:FAIL"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !udp_stun_parts.is_empty() {
+                live_lines.push(format!("UDP STUN кэш: {}", udp_stun_parts.join(", ")));
             }
         }
         if let Ok(conns) = handle.block_on(get_connections(c)) {
@@ -2403,9 +2590,18 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
         }
     };
 
-    let adapter = detect_physical_nic()
-        .map(|n| format!("{} ({})", n.alias, n.description))
-        .unwrap_or_else(|_| "Не определён".to_string());
+    let nic_info = detect_physical_nic().ok();
+    let adapter = nic_info
+        .as_ref()
+        .map(|n| {
+            format!(
+                "{} ({}, IPv6={})",
+                n.alias,
+                n.description,
+                if n.has_ipv6 { "да" } else { "нет" }
+            )
+        })
+        .unwrap_or_else(|| "Не определён".to_string());
     let status_line = if ctrl.is_some() { "Подключено" } else { "Отключено" };
     let mode_line = match ctrl.as_ref().map(|c| c.mode).unwrap_or(st.mode) {
         AppMode::Tun => "TUN",
@@ -2414,6 +2610,13 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
     let stack_line = match st.stack {
         TunStack::Gvisor => "gVisor",
         TunStack::Mixed => "Mixed",
+        TunStack::System => "System",
+    };
+    let mtu_eff = rf_vpn_core::singbox_gen::resolve_effective_tun_mtu(&st, false);
+    let mtu_line = if st.tun_mtu.is_some() {
+        format!("{mtu_eff} (вручную)")
+    } else {
+        format!("{mtu_eff} (Авто)")
     };
     let policy_line = match st.route_policy {
         RoutePolicy::VariantA => "Выбранные программы",
@@ -2428,7 +2631,7 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
     let report_text = format!(
         "Ambi v{APP_VERSION} ({pkg_kind}) — Диагностический отчёт\n\
          Статус: {status_line}\n\
-         Режим: {mode_line} (стек TUN: {stack_line})\n\
+         Режим: {mode_line} (стек TUN: {stack_line}, MTU: {mtu_line})\n\
          Охват: {policy_line}\n\
          Прямой РФ DNS: {}\n\
          Адаптер: {adapter}\n\

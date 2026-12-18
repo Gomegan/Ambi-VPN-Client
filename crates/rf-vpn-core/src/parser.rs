@@ -1163,6 +1163,7 @@ fn make_parsed_node(
         bridge_reason,
         insecure_tls,
         backend,
+        fallback_xray_outbound: None,
     };
     populate_node_display_metadata(&mut node);
     Box::new(node)
@@ -1230,31 +1231,36 @@ fn parse_xray_outbound_obj(
     } else {
         proto_low.clone()
     };
-    let bridge_reason = match crate::xray_convert::xray_outbound_to_singbox(
+    let (bridge_reason, backend, fallback_xray) = match crate::xray_convert::xray_outbound_to_singbox(
         outbound,
         &node_tag,
         &crate::xray_convert::ConvertOptions::default(),
     ) {
-        crate::xray_convert::ConvertOutcome::Native { outbound: sb } => {
-            (None, NodeBackend::SingBox(sb))
-        }
+        crate::xray_convert::ConvertOutcome::Native { outbound: sb } => (
+            None,
+            NodeBackend::SingBox(sb),
+            Some(outbound.clone()),
+        ),
         crate::xray_convert::ConvertOutcome::Bridge { reason } => (
             Some(reason),
             NodeBackend::XrayJson {
                 outbound: outbound.clone(),
             },
+            None,
         ),
     };
 
-    Some(ParsedItem::Node(make_parsed_node(
+    let mut node = make_parsed_node(
         index,
         remarks,
         server,
         port,
         normalized_proto,
-        bridge_reason.0,
-        bridge_reason.1,
-    )))
+        bridge_reason,
+        backend,
+    );
+    node.fallback_xray_outbound = fallback_xray;
+    Some(ParsedItem::Node(node))
 }
 
 fn sanitize_singbox_tls(tls_val: &Value, default_sni: &str) -> Option<Value> {
@@ -2395,18 +2401,17 @@ fn parse_uri_line(line: &str, index: usize) -> Option<ParsedItem> {
                         stream["xhttpSettings"] = xhttp_s;
                     }
                     "ws" => {
-                        let mut headers = serde_json::Map::new();
+                        let mut ws_obj = json!({
+                            "path": query.get("path").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "/".to_string()),
+                        });
                         if let Some(h) = query
                             .get("host")
                             .map(|s| sanitize_header_str(s))
                             .filter(|s| !s.is_empty())
                         {
-                            headers.insert("Host".to_string(), json!(h));
+                            ws_obj["host"] = json!(h);
                         }
-                        stream["wsSettings"] = json!({
-                            "path": query.get("path").map(|s| sanitize_header_str(s)).filter(|s| !s.is_empty()).unwrap_or_else(|| "/".to_string()),
-                            "headers": headers
-                        });
+                        stream["wsSettings"] = ws_obj;
                     }
                     "httpupgrade" => {
                         let mut hu = json!({

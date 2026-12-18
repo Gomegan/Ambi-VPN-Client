@@ -85,6 +85,7 @@ fun SettingsScreen(
     onSetSubIntervalHours: (Int) -> Unit,
     onRequestAllowInsecureTls: (Boolean) -> Unit,
     onSetForceTlsFragment: (Boolean) -> Unit,
+    onSetTunMtu: (Int?) -> Unit,
     onUpdateGeoRules: () -> Unit,
     onOpenExportBackup: () -> Unit,
     onTriggerImportBackup: () -> Unit,
@@ -251,6 +252,27 @@ fun SettingsScreen(
                             text = "gVisor",
                             style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium).ambiMono(),
                             color = AmbiColors.TextSecondary,
+                        )
+                    }
+
+                    AmbiPanelDivider()
+
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("TUN MTU", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = AmbiColors.TextPrimary)
+                        Text("Размер пакета туннеля (применится после переподключения)", fontSize = 12.sp, color = AmbiColors.TextMuted)
+                        AmbiSegmentedControl(
+                            items = listOf(
+                                0 to "Авто",
+                                1280 to "1280",
+                                1360 to "1360",
+                                1400 to "1400",
+                                1420 to "1420",
+                            ),
+                            selected = snapshot.tunMtu ?: 0,
+                            onSelect = { v -> onSetTunMtu(if (v == 0) null else v) },
                         )
                     }
 

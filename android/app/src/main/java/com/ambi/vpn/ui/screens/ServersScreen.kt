@@ -670,6 +670,22 @@ private fun ServerTableRow(
                         append(node.protocol.uppercase())
                     }
                     if (node.needsXrayBridge) append(" · Xray")
+                    if (metrics?.udpOk == false) {
+                        withStyle(SpanStyle(color = AmbiColors.DangerText)) {
+                            append(" · UDP ✗")
+                        }
+                    } else if (metrics?.udpOk == true) {
+                        val loss = metrics.udpLossPct ?: 0
+                        val rtt = metrics.udpRttMs ?: 0L
+                        val udpTone = if (loss >= 3) AmbiColors.AmberText else AmbiColors.AccentConnect
+                        withStyle(SpanStyle(color = udpTone)) {
+                            if (loss >= 3) append(" · UDP $loss%")
+                            else append(" · UDP ${rtt}мс")
+                        }
+                    }
+                    if (metrics?.needsFragment == true) {
+                        append(" · фрагм.")
+                    }
                 },
                 fontSize = 11.5.sp,
                 color = AmbiColors.TextMuted,

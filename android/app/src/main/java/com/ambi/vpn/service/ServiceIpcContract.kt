@@ -19,6 +19,7 @@ object ServiceIpcContract {
     const val EXTRA_UP_BPS = "extra_up_bps"
     const val EXTRA_SCENARIO = "extra_scenario"
     const val EXTRA_HAS_XRAY_BRIDGE = "extra_has_xray_bridge"
+    const val EXTRA_BYPASS_REASON = "extra_bypass_reason"
     const val EXTRA_ERROR = "extra_error"
 
     const val NOTIF_CHANNEL_TUNNEL = "ambi_tunnel_channel"

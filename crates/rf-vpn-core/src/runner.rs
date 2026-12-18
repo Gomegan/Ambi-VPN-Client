@@ -498,9 +498,27 @@ fn generate_for_nodes_inner(
         );
     }
 
+    let scan_cache = crate::store::load_scan_cache_at(&paths.runtime_dir);
+    let per_node_frag_ids: std::collections::HashSet<String> = nodes
+        .iter()
+        .filter(|n| {
+            scan_cache
+                .get(&n.key)
+                .or_else(|| scan_cache.get(&n.tag))
+                .and_then(|m| m.needs_fragment)
+                == Some(true)
+        })
+        .map(|n| n.id.clone())
+        .collect();
+
     let xray_opts = XrayGenOptions {
         allow_insecure_tls: state.allow_insecure_tls,
         force_tls_fragment: state.force_tls_fragment,
+        per_node_fragment_ids: if !per_node_frag_ids.is_empty() {
+            Some(&per_node_frag_ids)
+        } else {
+            None
+        },
         probed_doh_urls: if !doh_report.working_xray_urls.is_empty() {
             Some(doh_report.working_xray_urls.as_slice())
         } else {
@@ -540,8 +558,10 @@ fn generate_for_nodes_inner(
         append_runner_log(
             paths,
             &format!(
-                "[INFO] Физический адаптер для исходящего трафика TUN: '{}' [IfIndex={}]",
-                nic.alias, nic.interface_index
+                "[INFO] Физический адаптер для исходящего трафика TUN: '{}' [IfIndex={}, IPv6={}]",
+                nic.alias,
+                nic.interface_index,
+                if nic.has_ipv6 { "да" } else { "нет" }
             ),
         );
     }
@@ -558,6 +578,7 @@ fn generate_for_nodes_inner(
         clash_secret,
         physical_nic.as_ref().map(|n| n.alias.as_str()),
         doh_report.best_bootstrap_ip.as_deref(),
+        physical_nic.as_ref().is_some_and(|n| n.has_ipv6),
     )?;
     let sb_text = serde_json::to_string_pretty(&sb_gen.config)
         .map_err(|e| format!("Ошибка сериализации sing-box.json: {e}"))?;
@@ -841,6 +862,7 @@ fn start_background_inner(
         let stack_arg = match state.stack {
             TunStack::Gvisor => "gvisor",
             TunStack::Mixed => "mixed",
+            TunStack::System => "system",
         };
         let safe_dns: std::net::Ipv4Addr = state
             .direct_dns
@@ -877,6 +899,7 @@ fn start_background_inner(
             .arg(match state.stack {
                 TunStack::Gvisor => "gvisor",
                 TunStack::Mixed => "mixed",
+                TunStack::System => "system",
             })
             .arg("--dns")
             .arg(safe_dns.to_string())
@@ -979,6 +1002,7 @@ pub fn start_orchestrated(
         let stack_arg = match stack {
             TunStack::Gvisor => "gvisor",
             TunStack::Mixed => "mixed",
+            TunStack::System => "system",
         };
         let safe_dns: std::net::Ipv4Addr = direct_dns_ip
             .trim()

@@ -385,6 +385,7 @@ impl ScannerManager {
                         udp_rtt_ms: None,
                         udp_jitter_ms: None,
                         udp_loss_pct: None,
+                        needs_fragment: None,
                     });
                 }
             }
@@ -422,6 +423,7 @@ impl ScannerManager {
                         udp_rtt_ms: prev_metrics.as_ref().and_then(|m| m.udp_rtt_ms),
                         udp_jitter_ms: prev_metrics.as_ref().and_then(|m| m.udp_jitter_ms),
                         udp_loss_pct: prev_metrics.as_ref().and_then(|m| m.udp_loss_pct),
+                        needs_fragment: prev_metrics.as_ref().and_then(|m| m.needs_fragment),
                     },
                 );
             }
@@ -502,6 +504,7 @@ impl ScannerManager {
                         udp_rtt_ms: None,
                         udp_jitter_ms: None,
                         udp_loss_pct: None,
+                        needs_fragment: None,
                     },
                 };
                 if cancel.load(Ordering::Relaxed) {
@@ -947,6 +950,7 @@ async fn run_phase1_node(
         udp_rtt_ms: None,
         udp_jitter_ms: None,
         udp_loss_pct: None,
+        needs_fragment: None,
     };
 
     let client = match build_socks_client(&node.tag, password, socks_port, 12) {
@@ -959,12 +963,39 @@ async fn run_phase1_node(
     };
 
     // 1. Anti-TSPU 128 KB stream probe (detects 16-64 KB DPI hangs!)
-    let (probe_ok, ttfb, got_bytes, probe_msg) = probe_128kb(&client, cancel).await;
+    let (mut probe_ok, mut ttfb, mut got_bytes, mut probe_msg) = probe_128kb(&client, cancel).await;
     if cancel.load(Ordering::Relaxed) {
         out.status_text = "Отменено".to_string();
         out.anti_tspu_ok = None;
         return out;
     }
+
+    let mut active_probe_tag = node.tag.clone();
+    let mut active_client = client;
+
+    // 1b. Adaptive per-node anti-TSPU: if an eligible TLS/Xray node failed without fragmentation,
+    // retry via the pre-emitted `<tag>-frag` outbound and persist `needs_fragment = true` on success.
+    if !probe_ok && crate::singbox_gen::node_supports_frag_retry(node) {
+        let frag_tag = format!("{}-frag", node.tag);
+        if let Ok(frag_client) = build_socks_client(&frag_tag, password, socks_port, 12) {
+            let (f_ok, f_ttfb, f_bytes, _f_msg) = probe_128kb(&frag_client, cancel).await;
+            if cancel.load(Ordering::Relaxed) {
+                out.status_text = "Отменено".to_string();
+                out.anti_tspu_ok = None;
+                return out;
+            }
+            if f_ok {
+                probe_ok = true;
+                ttfb = f_ttfb;
+                got_bytes = f_bytes;
+                probe_msg = "Фаза 1 ОК (128 КБ · фрагм.)".to_string();
+                out.needs_fragment = Some(true);
+                active_probe_tag = frag_tag;
+                active_client = frag_client;
+            }
+        }
+    }
+
     out.ttfb_ms = ttfb;
     out.probe_bytes = got_bytes;
     out.anti_tspu_ok = Some(probe_ok);
@@ -974,11 +1005,11 @@ async fn run_phase1_node(
         return out;
     }
 
-    // 2. Exit IP + Country + Gemini + OpenAI + real UDP STUN probe concurrently for alive nodes
-    let trace_fut = fetch_trace(&client);
-    let gemini_fut = check_gemini(&node.tag, password, socks_port);
-    let openai_fut = check_openai(&client);
-    let udp_fut = probe_udp_stun(&node.tag, password, socks_port, cancel);
+    // 2. Exit IP + Country + Gemini + OpenAI + real 20-pkt UDP STUN burst concurrently for alive nodes
+    let trace_fut = fetch_trace(&active_client);
+    let gemini_fut = check_gemini(&active_probe_tag, password, socks_port);
+    let openai_fut = check_openai(&active_client);
+    let udp_fut = probe_udp_stun(&active_probe_tag, password, socks_port, cancel);
 
     let (trace_res, gem_res, oai_res, udp_res) =
         tokio::join!(trace_fut, gemini_fut, openai_fut, udp_fut);
@@ -1219,28 +1250,31 @@ async fn stun_ping_once(
     None
 }
 
-/// Runs a lightweight real UDP STUN probe (5 packets total) through sing-box `socks-test`
-/// (`UDP ASSOCIATE`) to verify UDP forwarding actually works and measure median RTT, jitter,
-/// and packet loss for `auto-udp` ranking.
-pub async fn probe_udp_stun(
-    tag: &str,
+/// Runs a pipelined real UDP STUN burst probe (`count` packets spaced `interval_ms` apart)
+/// through a SOCKS5 `UDP ASSOCIATE` inbound (either `socks-test` or `socks-telemetry`) to
+/// measure real UDP forwarding, packet loss under gaming/VoIP pacing, median RTT, and jitter.
+pub async fn probe_udp_stun_burst(
+    user: &str,
     password: &str,
     socks_port: u16,
+    count: usize,
+    interval_ms: u64,
     cancel: &AtomicBool,
 ) -> Option<UdpProbeResult> {
+    let total_packets = count.clamp(1, 40);
     if cancel.load(Ordering::Relaxed) || socks_port == 0 {
         return None;
     }
-    let Some((_ctrl_tcp, relay_addr)) = open_socks5_udp_associate(tag, password, socks_port).await
+    let Some((_ctrl_tcp, relay_addr)) = open_socks5_udp_associate(user, password, socks_port).await
     else {
-        return Some(summarize_udp_rtts(5, &[]));
+        return Some(summarize_udp_rtts(total_packets, &[]));
     };
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.ok()?;
     udp.connect(relay_addr).await.ok()?;
 
     let targets = [("stun.cloudflare.com", 3478u16), ("stun.l.google.com", 19302u16)];
     let mut chosen_target: Option<(&str, u16)> = None;
-    let mut rtts: Vec<u64> = Vec::with_capacity(5);
+    let mut seq_rtts: Vec<(usize, u64)> = Vec::with_capacity(total_packets);
 
     for &(host, port) in &targets {
         if cancel.load(Ordering::Relaxed) {
@@ -1248,27 +1282,117 @@ pub async fn probe_udp_stun(
         }
         if let Some(ms) = stun_ping_once(&udp, host, port, Duration::from_millis(850)).await {
             chosen_target = Some((host, port));
-            rtts.push(ms);
+            seq_rtts.push((0, ms));
             break;
         }
     }
 
     let Some((host, port)) = chosen_target else {
-        return Some(summarize_udp_rtts(5, &[]));
+        return Some(summarize_udp_rtts(total_packets, &[]));
     };
+    if total_packets == 1 {
+        return Some(summarize_udp_rtts(1, &[seq_rtts[0].1]));
+    }
 
+    use rand::Rng;
+    let mut in_flight: HashMap<[u8; 12], (usize, Instant)> = HashMap::with_capacity(total_packets);
     let mut sent = 1usize;
-    for _ in 0..4 {
+    let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms.max(10)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // First tick fires immediately — consume it so packet #2 waits `interval_ms`.
+    ticker.tick().await;
+
+    let mut drain_deadline: Option<Instant> = None;
+    let mut buf = [0u8; 512];
+
+    loop {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        sent += 1;
-        if let Some(ms) = stun_ping_once(&udp, host, port, Duration::from_millis(900)).await {
-            rtts.push(ms);
+        if sent >= total_packets && in_flight.is_empty() {
+            break;
+        }
+        if let Some(dl) = drain_deadline {
+            if Instant::now() >= dl {
+                break;
+            }
+        }
+
+        if sent < total_packets {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let tx_id: [u8; 12] = rand::thread_rng().gen();
+                    let stun = build_stun_binding_request(tx_id);
+                    let dgram = wrap_socks5_udp_domain(host, port, &stun);
+                    let now = Instant::now();
+                    if udp.send(&dgram).await.is_ok() {
+                        in_flight.insert(tx_id, (sent, now));
+                    }
+                    sent += 1;
+                    if sent >= total_packets {
+                        drain_deadline = Some(Instant::now() + Duration::from_millis(650));
+                    }
+                }
+                recv_res = udp.recv(&mut buf) => {
+                    if let Ok(n) = recv_res {
+                        if let Some(payload) = unwrap_socks5_udp_payload(&buf[..n]) {
+                            if payload.len() >= 20
+                                && payload[0] == 0x01
+                                && payload[1] == 0x01
+                                && payload[4..8] == STUN_MAGIC_COOKIE
+                            {
+                                let mut rx_tx = [0u8; 12];
+                                rx_tx.copy_from_slice(&payload[8..20]);
+                                if let Some((seq, t0)) = in_flight.remove(&rx_tx) {
+                                    seq_rtts.push((seq, t0.elapsed().as_millis().max(1) as u64));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let rem = drain_deadline
+                .unwrap_or_else(Instant::now)
+                .saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, udp.recv(&mut buf)).await {
+                Ok(Ok(n)) => {
+                    if let Some(payload) = unwrap_socks5_udp_payload(&buf[..n]) {
+                        if payload.len() >= 20
+                            && payload[0] == 0x01
+                            && payload[1] == 0x01
+                            && payload[4..8] == STUN_MAGIC_COOKIE
+                        {
+                            let mut rx_tx = [0u8; 12];
+                            rx_tx.copy_from_slice(&payload[8..20]);
+                            if let Some((seq, t0)) = in_flight.remove(&rx_tx) {
+                                seq_rtts.push((seq, t0.elapsed().as_millis().max(1) as u64));
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
         }
     }
-    Some(summarize_udp_rtts(sent, &rtts))
+
+    seq_rtts.sort_by_key(|(seq, _)| *seq);
+    let ordered_rtts: Vec<u64> = seq_rtts.into_iter().map(|(_, ms)| ms).collect();
+    Some(summarize_udp_rtts(sent, &ordered_rtts))
+}
+
+/// Runs a 20-packet fast UDP STUN burst (40 pkt/s, ~0.8s total) through sing-box `socks-test`
+/// (`UDP ASSOCIATE`) to detect gaming/VoIP packet loss (5%+) and jitter for `auto-udp` ranking.
+pub async fn probe_udp_stun(
+    tag: &str,
+    password: &str,
+    socks_port: u16,
+    cancel: &AtomicBool,
+) -> Option<UdpProbeResult> {
+    probe_udp_stun_burst(tag, password, socks_port, 20, 25, cancel).await
 }
 
 pub async fn probe_node_128kb(
@@ -1738,6 +1862,7 @@ mod tests {
             bridge_reason: None,
             insecure_tls: false,
             backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
+            fallback_xray_outbound: None,
         };
 
         let nodes = vec![
@@ -1781,6 +1906,7 @@ mod tests {
             bridge_reason: None,
             insecure_tls: false,
             backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
+            fallback_xray_outbound: None,
         };
         let mk_metric = |tag: &str, ok: bool, ping_ms: u64| NodeScanMetrics {
             tag: tag.into(),
@@ -1800,6 +1926,7 @@ mod tests {
             udp_rtt_ms: None,
             udp_jitter_ms: None,
             udp_loss_pct: None,
+            needs_fragment: None,
         };
 
         let nodes = vec![
@@ -1862,6 +1989,7 @@ mod tests {
             bridge_reason: None,
             insecure_tls: false,
             backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
+            fallback_xray_outbound: None,
         };
         let mk_metric = |tag: &str, ping_ms: u64| NodeScanMetrics {
             tag: tag.into(),
@@ -1881,6 +2009,7 @@ mod tests {
             udp_rtt_ms: None,
             udp_jitter_ms: None,
             udp_loss_pct: None,
+            needs_fragment: None,
         };
 
         let nodes = vec![
@@ -1954,6 +2083,7 @@ mod tests {
             bridge_reason: None,
             insecure_tls: false,
             backend: crate::models::NodeBackend::SingBox(serde_json::json!({})),
+            fallback_xray_outbound: None,
         };
         let mk_metric = |tag: &str, ping_ms: u64, gemini: Option<&str>| NodeScanMetrics {
             tag: tag.into(),
@@ -1973,6 +2103,7 @@ mod tests {
             udp_rtt_ms: None,
             udp_jitter_ms: None,
             udp_loss_pct: None,
+            needs_fragment: None,
         };
 
         let nodes = vec![

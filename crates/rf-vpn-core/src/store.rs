@@ -341,6 +341,7 @@ impl Default for AppState {
             auto_connect_on_launch: false,
             allow_insecure_tls: false,
             force_tls_fragment: false,
+            tun_mtu: None,
             auto_update_subscriptions: true,
             sub_update_interval_hours: 24,
             active_scenario: TrafficScenario::Normal,

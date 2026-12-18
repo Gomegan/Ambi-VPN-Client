@@ -118,6 +118,7 @@ private data class CmdUpdateSettings(
     val sub_update_interval_hours: Int? = null,
     val allow_insecure_tls: Boolean? = null,
     val force_tls_fragment: Boolean? = null,
+    val tun_mtu: Int? = null,
 )
 
 @Serializable
@@ -313,6 +314,7 @@ object AmbiCoreBridge {
         subUpdateIntervalHours: Int? = null,
         allowInsecureTls: Boolean? = null,
         forceTlsFragment: Boolean? = null,
+        tunMtu: Int? = null,
     ): AppSnapshot = invokeTyped(
         CmdUpdateSettings(
             direct_dns = directDns,
@@ -323,6 +325,7 @@ object AmbiCoreBridge {
             sub_update_interval_hours = subUpdateIntervalHours,
             allow_insecure_tls = allowInsecureTls,
             force_tls_fragment = forceTlsFragment,
+            tun_mtu = tunMtu,
         ),
     )
 

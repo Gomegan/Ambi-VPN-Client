@@ -26,7 +26,7 @@ use controller::{
     set_device_hwid_impl, set_direct_dns_impl, set_force_tls_fragment_impl,
     set_minimize_to_tray_impl, set_mode_impl,
     set_node_role_impl, set_route_policy_impl, set_stack_impl, set_sub_update_interval_hours_impl,
-    start_auto_failover_watcher, start_ping_scan_impl, start_primary_scan_impl,
+    set_tun_mtu_impl, start_auto_failover_watcher, start_ping_scan_impl, start_primary_scan_impl,
     start_reserve_scan_impl, start_single_speed_test_impl, start_udp_telemetry_watcher,
     stop_auto_failover_watcher, stop_scan_impl, stop_udp_telemetry_watcher, toggle_app_rule_impl,
     try_classify_clipboard_subscription, uninstall_ambi_impl,
@@ -364,6 +364,7 @@ fn parse_stack_str(s: Option<&str>) -> Option<TunStack> {
     match s?.trim().to_ascii_lowercase().as_str() {
         "gvisor" => Some(TunStack::Gvisor),
         "mixed" => Some(TunStack::Mixed),
+        "system" => Some(TunStack::System),
         _ => None,
     }
 }
@@ -862,6 +863,17 @@ async fn dispatch_ipc(
             r.map(|_| Value::Null)
         }
 
+        "set_tun_mtu" => {
+            let mtu_opt = p
+                .get("mtu")
+                .and_then(|v| v.as_u64())
+                .filter(|&v| v > 0)
+                .map(|v| v as u16);
+            let r = set_tun_mtu_impl(&shared, mtu_opt);
+            push_snapshot_bg(shared, proxy.clone());
+            r.map(|_| Value::Null)
+        }
+
         "update_geo_databases" => {
             let r = update_rf_geo_databases_impl(Arc::clone(&shared)).await;
             push_snapshot_bg(shared, proxy.clone());
@@ -1063,6 +1075,7 @@ fn main() {
         traffic_stats: Mutex::new((0, 0)),
         failover_cancel: Mutex::new(None),
         auto_failover_bypass: AtomicBool::new(false),
+        bypass_failover_reason: Mutex::new(None),
         udp_cancel: Mutex::new(None),
         udp_timeline: Mutex::new(VecDeque::new()),
         app_icons_cache: Mutex::new(AppIconCache::new()),
@@ -1230,6 +1243,11 @@ fn main() {
                     let (up_bps, down_bps) = *lock_or_recover(&sh_mon.traffic_stats);
                     let resolved = lock_or_recover(&sh_mon.resolved_routes).clone();
                     let failover = sh_mon.auto_failover_bypass.load(Ordering::Relaxed);
+                    let failover_reason = if failover {
+                        lock_or_recover(&sh_mon.bypass_failover_reason).clone()
+                    } else {
+                        None
+                    };
                     push_event_js(
                         &px_mon,
                         "traffic",
@@ -1238,8 +1256,10 @@ fn main() {
                             "up_bps": up_bps,
                             "down_bps": down_bps,
                             "auto_failover_bypass": failover,
+                            "bypass_failover_reason": failover_reason,
                             "resolved_eu_now": resolved.eu_now,
                             "resolved_ai_now": resolved.ai_now,
+                            "ai_delay_ms": resolved.ai_delay_ms,
                         }),
                     );
                 }

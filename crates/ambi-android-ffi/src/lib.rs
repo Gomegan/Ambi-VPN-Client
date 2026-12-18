@@ -7,7 +7,7 @@ use rf_vpn_core::backup::{
 use rf_vpn_core::clash_api::{
     apply_selector_plan_via_clash, close_connections_for_domain, format_group_delays_line,
     get_connections, get_proxies_state, is_proxied_udp_connection, is_telemetry_connection,
-    resolve_clash_chain,
+    lookup_proxy_delay_ms, resolve_clash_chain,
 };
 use rf_vpn_core::geo_update::{read_geo_rules_updated_at, update_rf_geo_databases};
 use rf_vpn_core::models::{
@@ -16,16 +16,16 @@ use rf_vpn_core::models::{
 };
 use rf_vpn_core::parser::parse_subscription_text;
 use rf_vpn_core::paths::{read_control_file_checked, Paths};
-use rf_vpn_core::scanner::{probe_node_128kb, ScannerManager};
+use rf_vpn_core::scanner::{probe_node_128kb, probe_udp_stun_burst, ScannerManager};
 use rf_vpn_core::singbox_gen::{
     allocate_runtime_ports, build_selector_plan_for_paths, generate_singbox_config_android,
-    load_or_create_clash_secret, random_hex, SelectorPlan,
+    load_or_create_clash_secret, random_hex, resolve_effective_tun_mtu, SelectorPlan,
 };
 use rf_vpn_core::store::{
-    add_user_rule_domain, build_node_public_views, generate_local_proxy_credentials, load_state,
-    read_sanitized_log_tail, read_user_rule_domains, remove_user_rule_domain,
-    reset_user_rule_files_to_defaults, resolve_nodes_and_report_from_state,
-    resolve_nodes_from_state, sanitize_log_line, save_state,
+    add_user_rule_domain, build_node_public_views, generate_local_proxy_credentials,
+    load_scan_cache, load_state, read_sanitized_log_tail, read_user_rule_domains,
+    remove_user_rule_domain, reset_user_rule_files_to_defaults,
+    resolve_nodes_and_report_from_state, resolve_nodes_from_state, sanitize_log_line, save_state,
 };
 use rf_vpn_core::updater::{updater_download_file, updater_fetch_text, updater_resolve_latest_url};
 use rf_vpn_core::subscriptions::{
@@ -103,6 +103,7 @@ struct PreparedTunnelPlan {
     resolved_udp_target: String,
     auto_mode_active: bool,
     auto_ai_mode_active: bool,
+    tun_mtu: u16,
     android_selected_packages: Vec<String>,
     android_excluded_packages: Vec<String>,
 }
@@ -201,6 +202,8 @@ enum ApiCommand {
         allow_insecure_tls: Option<bool>,
         #[serde(default)]
         force_tls_fragment: Option<bool>,
+        #[serde(default)]
+        tun_mtu: Option<u16>,
     },
     RegenLocalProxy,
     UpdaterResolveLatestUrl {
@@ -243,6 +246,7 @@ enum ApiCommand {
     ProbeNode128Kb {
         tag: String,
     },
+    ProbeTelemetryUdpStun,
     ReadDiagnostics {
         #[serde(default = "default_diag_lines")]
         max_lines: usize,
@@ -454,23 +458,25 @@ impl AndroidCore {
     fn build_snapshot(&self, refresh_live: bool) -> Result<Value, String> {
         let ctrl = read_control_file_checked(&self.paths);
         let tunnel_running = ctrl.as_ref().is_some_and(|c| is_local_port_open(c.clash_port));
-        let (resolved_eu_now, resolved_ai_now, resolved_udp_now) = if refresh_live && tunnel_running {
-            if let Some(ref c) = ctrl {
-                let c_clone = c.clone();
-                if let Ok(proxies) = self.runtime.block_on(get_proxies_state(&c_clone)) {
-                    let eu = resolve_clash_chain(&proxies, "proxy-eu");
-                    let ai = resolve_clash_chain(&proxies, "proxy-ai");
-                    let udp = resolve_clash_chain(&proxies, "proxy-udp");
-                    (eu, ai, udp)
+        let (resolved_eu_now, resolved_ai_now, resolved_udp_now, ai_delay_ms) =
+            if refresh_live && tunnel_running {
+                if let Some(ref c) = ctrl {
+                    let c_clone = c.clone();
+                    if let Ok(proxies) = self.runtime.block_on(get_proxies_state(&c_clone)) {
+                        let eu = resolve_clash_chain(&proxies, "proxy-eu");
+                        let ai = resolve_clash_chain(&proxies, "proxy-ai");
+                        let udp = resolve_clash_chain(&proxies, "proxy-udp");
+                        let ai_ms = ai.as_deref().and_then(|t| lookup_proxy_delay_ms(&proxies, t));
+                        (eu, ai, udp, ai_ms)
+                    } else {
+                        (None, None, None, None)
+                    }
                 } else {
-                    (None, None, None)
+                    (None, None, None, None)
                 }
             } else {
-                (None, None, None)
-            }
-        } else {
-            (None, None, None)
-        };
+                (None, None, None, None)
+            };
 
         let _g = lock_or_recover(&self.state_lock);
         let state = load_state(&self.paths);
@@ -521,6 +527,7 @@ impl AndroidCore {
             "subUpdateIntervalHours": state.sub_update_interval_hours,
             "allowInsecureTls": state.allow_insecure_tls,
             "forceTlsFragment": state.force_tls_fragment,
+            "tunMtu": state.tun_mtu,
             "hasInsecureNodes": has_insecure_nodes,
             "selectedMainTag": state.selected_main_tag,
             "selectedBypassTag": state.selected_bypass_tag,
@@ -528,6 +535,7 @@ impl AndroidCore {
             "resolvedEuNow": resolved_eu_now,
             "resolvedAiNow": resolved_ai_now,
             "resolvedUdpNow": resolved_udp_now,
+            "aiDelayMs": ai_delay_ms,
             "autoAiTag": auto_ai_tag,
             "androidSelectedPackages": state.android_selected_packages,
             "androidExcludedPackages": state.android_excluded_packages,
@@ -613,9 +621,17 @@ impl AndroidCore {
                         state.direct_dns.trim()
                     };
 
+                    let per_node_fragment_ids: HashSet<String> =
+                        load_scan_cache(&self.paths)
+                            .into_iter()
+                            .filter(|(_, m)| m.needs_fragment == Some(true))
+                            .map(|(k, _)| k)
+                            .collect();
                     let xray_opts = XrayGenOptions {
                         allow_insecure_tls: state.allow_insecure_tls,
                         force_tls_fragment: state.force_tls_fragment,
+                        per_node_fragment_ids: (!per_node_fragment_ids.is_empty())
+                            .then_some(&per_node_fragment_ids),
                         probed_doh_urls: None,
                         failed_doh_urls: None,
                     };
@@ -728,6 +744,7 @@ impl AndroidCore {
                     resolved_udp_target: plan.udp_target,
                     auto_mode_active: plan.auto_mode_active,
                     auto_ai_mode_active: plan.ai_auto_mode_active,
+                    tun_mtu: resolve_effective_tun_mtu(&state, true),
                     android_selected_packages: state.android_selected_packages,
                     android_excluded_packages: state.android_excluded_packages,
                 };
@@ -1082,6 +1099,7 @@ impl AndroidCore {
                 sub_update_interval_hours,
                 allow_insecure_tls,
                 force_tls_fragment,
+                tun_mtu,
             } => {
                 let valid_dns = validate_ipv4_dns(&direct_dns)?;
                 let valid_hwid = match device_hwid {
@@ -1111,6 +1129,13 @@ impl AndroidCore {
                 }
                 if let Some(force_frag) = force_tls_fragment {
                     s.force_tls_fragment = force_frag;
+                }
+                if let Some(mtu) = tun_mtu {
+                    s.tun_mtu = if mtu == 0 {
+                        None
+                    } else {
+                        Some(mtu.clamp(1280, 1500))
+                    };
                 }
                 save_state(&self.paths, &s)?;
                 drop(_g);
@@ -1285,6 +1310,36 @@ impl AndroidCore {
                     "statusText": status_text,
                 }))
             }
+            ApiCommand::ProbeTelemetryUdpStun => {
+                let ctrl = read_control_file_checked(&self.paths)
+                    .ok_or_else(|| "Туннель не запущен".to_string())?;
+                if ctrl.telemetry_socks_port == 0 {
+                    return Err("Телеметрический SOCKS5-порт недоступен".to_string());
+                }
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let res = self.runtime.block_on(probe_udp_stun_burst(
+                    &ctrl.telemetry_socks_user,
+                    &ctrl.telemetry_socks_password,
+                    ctrl.telemetry_socks_port,
+                    5,
+                    30,
+                    &cancel,
+                ));
+                match res {
+                    Some(r) => Ok(json!({
+                        "ok": r.ok,
+                        "rttMs": r.rtt_ms,
+                        "jitterMs": r.jitter_ms,
+                        "lossPct": r.loss_pct,
+                    })),
+                    None => Ok(json!({
+                        "ok": false,
+                        "rttMs": null,
+                        "jitterMs": null,
+                        "lossPct": 100,
+                    })),
+                }
+            }
             ApiCommand::ReadDiagnostics { max_lines } => {
                 let ctrl = read_control_file_checked(&self.paths);
                 let (st, resolved_nodes, unsupported_reasons) = {
@@ -1311,6 +1366,12 @@ impl AndroidCore {
                 let stack_str = match st.stack {
                     TunStack::Gvisor => "gVisor",
                     TunStack::Mixed => "Mixed",
+                    TunStack::System => "System",
+                };
+                let effective_mtu = resolve_effective_tun_mtu(&st, true);
+                let mtu_label = match st.tun_mtu {
+                    Some(v) => format!("{v} (вручную)"),
+                    None => format!("{effective_mtu} (авто)"),
                 };
                 let policy_str = match st.route_policy {
                     RoutePolicy::VariantA => "Только выбранные",
@@ -1375,18 +1436,59 @@ impl AndroidCore {
                                 .get("proxy-udp")
                                 .and_then(|e| e.now.as_deref())
                                 .unwrap_or("—");
+                            let proxy_voice_sel = proxies
+                                .get("proxy-voice")
+                                .and_then(|e| e.now.as_deref())
+                                .unwrap_or("—");
+                            let voice_chain = resolve_clash_chain(&proxies, "proxy-voice")
+                                .map(|t| describe_node(&t))
+                                .unwrap_or_else(|| "—".to_string());
+                            let proxy_ai_sel = proxies
+                                .get("proxy-ai")
+                                .and_then(|e| e.now.as_deref())
+                                .unwrap_or("—");
+                            let ai_resolved_tag = resolve_clash_chain(&proxies, "proxy-ai");
+                            let ai_delay_str = ai_resolved_tag
+                                .as_deref()
+                                .and_then(|t| lookup_proxy_delay_ms(&proxies, t))
+                                .map(|ms| format!(" ({ms}ms)"))
+                                .unwrap_or_default();
 
                             live_route_lines.push(format!("proxy-eu ({proxy_eu_sel}) -> {eu_chain}"));
                             live_route_lines.push(format!("auto-eu -> now: {auto_eu_now}"));
                             live_route_lines.push(format!("proxy-udp ({proxy_udp_sel}) -> {udp_chain}"));
                             live_route_lines.push(format!("auto-udp -> now: {auto_udp_now}"));
-                            live_route_lines.push(format!("proxy-ai -> {ai_chain}"));
+                            live_route_lines.push(format!("proxy-voice ({proxy_voice_sel}) -> {voice_chain}"));
+                            live_route_lines.push(format!(
+                                "proxy-ai ({proxy_ai_sel}) -> {ai_chain}{ai_delay_str}"
+                            ));
 
-                            for grp in ["auto-eu", "auto-udp"] {
+                            for grp in ["auto-eu", "auto-udp", "auto-ai"] {
                                 if let Some(line) = format_group_delays_line(&proxies, grp, 12) {
                                     live_route_lines.push(line);
                                 }
                             }
+                        }
+
+                        let scan_cache = load_scan_cache(&self.paths);
+                        let udp_cache_parts: Vec<String> = resolved_nodes
+                            .iter()
+                            .filter_map(|n| {
+                                let m = scan_cache.get(&n.key)?;
+                                let ok = m.udp_ok?;
+                                if !ok {
+                                    Some(format!("{}:FAIL", n.tag))
+                                } else {
+                                    let loss = m.udp_loss_pct.unwrap_or(0);
+                                    let rtt = m.udp_rtt_ms.unwrap_or(0);
+                                    let jit = m.udp_jitter_ms.unwrap_or(0);
+                                    Some(format!("{}:{}ms/j{}/loss{}%", n.tag, rtt, jit, loss))
+                                }
+                            })
+                            .take(10)
+                            .collect();
+                        if !udp_cache_parts.is_empty() {
+                            live_route_lines.push(format!("UDP STUN кэш: {}", udp_cache_parts.join(", ")));
                         }
 
                         if let Ok(conns) = self.runtime.block_on(get_connections(c)) {
@@ -1441,6 +1543,9 @@ impl AndroidCore {
                         if let Some(dem) = wd.get("demoted").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                             watchdog_lines.push(format!("Пониженные узлы (30м): {}", sanitize_log_line(dem)));
                         }
+                        if let Some(br) = wd.get("bypassReason").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                            watchdog_lines.push(format!("Автообход (причина): {}", sanitize_log_line(br)));
+                        }
                         if let Some(arr) = wd.get("udpTimeline").and_then(|v| v.as_array()) {
                             for item in arr {
                                 if let Some(line) = item.as_str().filter(|s| !s.trim().is_empty()) {
@@ -1490,7 +1595,7 @@ impl AndroidCore {
                     "Ambi Android — Диагностический отчёт\n\
                      Статус: {status_str}\n\
                      Сценарий: {scenario_str}\n\
-                     Стек TUN: {stack_str}\n\
+                     Стек TUN: {stack_str} (MTU: {mtu_label})\n\
                      Охват приложений: {policy_str} ({pkg_info})\n\
                      Прямой РФ DNS: {}\n\
                      Подписок: {}\n\

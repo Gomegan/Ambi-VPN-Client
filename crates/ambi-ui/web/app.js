@@ -2,7 +2,7 @@
   "use strict";
 
   let snap = null;
-  let appVersion = "1.0.15";
+  let appVersion = "1.0.16";
   let lastScanRunning = false;
   let lastMascotState = "";
   let activeTab = "connect";
@@ -313,8 +313,12 @@
       snap.up_bps = data.up_bps || 0;
       snap.down_bps = data.down_bps || 0;
       snap.auto_failover_bypass = !!data.auto_failover_bypass;
+      if (data.bypass_failover_reason !== undefined) {
+        snap.bypass_failover_reason = data.bypass_failover_reason;
+      }
       if (data.resolved_eu_now !== undefined) snap.resolved_eu_now = data.resolved_eu_now;
       if (data.resolved_ai_now !== undefined) snap.resolved_ai_now = data.resolved_ai_now;
+      if (data.ai_delay_ms !== undefined) snap.ai_delay_ms = data.ai_delay_ms;
       renderSidebarStatusOnly();
     } else if (type === "notice") {
       showNotice(!!data.is_err, data.text || "");
@@ -485,6 +489,27 @@
     return "Gemini";
   }
 
+  function formatUdpBadgesHtml(m) {
+    if (!m) return "";
+    let out = "";
+    if (m.udp_ok === false) {
+      out += `<span class="srv-udp-tag is-err" title="UDP STUN не проходит (игры и голос через этот узел нестабильны)">UDP ✗</span>`;
+    } else if (m.udp_ok === true) {
+      const loss = Number(m.udp_loss_pct ?? 0);
+      const rtt = Number(m.udp_rtt_ms ?? 0);
+      const jit = Number(m.udp_jitter_ms ?? 0);
+      if (loss >= 3) {
+        out += `<span class="srv-udp-tag is-warn" title="UDP STUN: ${rtt} мс, джиттер ${jit} мс, потери ${loss}%">UDP ${loss}%</span>`;
+      } else {
+        out += `<span class="srv-udp-tag is-ok" title="UDP STUN: ${rtt} мс, джиттер ${jit} мс, потери ${loss}%">UDP ${rtt} мс</span>`;
+      }
+    }
+    if (m.needs_fragment === true) {
+      out += `<span class="srv-udp-tag" title="Включена автоматическая TLS-фрагментация для обхода ТСПУ">фрагм.</span>`;
+    }
+    return out;
+  }
+
   function roleLabelRu(role) {
     switch (role) {
       case "eu": return "Основной";
@@ -522,6 +547,9 @@
     const failoverBadge = $("hero-failover-badge");
     if (failoverBadge) {
       failoverBadge.hidden = !(snap.connected && snap.auto_failover_bypass);
+      failoverBadge.textContent = snap.bypass_failover_reason === "whitelist"
+        ? "Белые списки · Автообход"
+        : "Автообход активен";
     }
   }
 
@@ -707,7 +735,7 @@
         <div class="hero">
           ${mascotSvgHtml(mState, 118, sway, mascotLabel)}
           <h1 class="hero-status">${esc(snap.status_text)}</h1>
-          <span id="hero-failover-badge" class="badge is-warn" ${snap.connected && snap.auto_failover_bypass ? "" : "hidden"}>Автообход активен</span>
+          <span id="hero-failover-badge" class="badge is-warn" ${snap.connected && snap.auto_failover_bypass ? "" : "hidden"}>${snap.bypass_failover_reason === "whitelist" ? "Белые списки · Автообход" : "Автообход активен"}</span>
         </div>
 
         <button id="btn-connect-cta" type="button" class="${ctaClass}" ${snap.busy ? "disabled" : ""}>${ctaLabel}</button>
@@ -728,7 +756,11 @@
               ${flagOrGlobeHtml(aiCc, aiName, 22)}
               <span class="route-row-name">${esc(aiName)}</span>
             </span>
-            <span class="route-row-metrics">${formatRouteRightHtml(activeAi, "Gemini, ChatGPT")}</span>
+            <span class="route-row-metrics">${
+              snap.connected && snap.ai_delay_ms != null && snap.ai_delay_ms > 900
+                ? `<span class="num" style="color:var(--warning)" title="Высокий пинг ИИ-сервера — выберите более быстрый узел">${snap.ai_delay_ms} мс · медленно</span>${SVG_CHEVRON_RIGHT}`
+                : formatRouteRightHtml(activeAi, "Gemini, ChatGPT")
+            }</span>
           </button>
         </section>
 
@@ -1009,7 +1041,7 @@
                 <span class="srv-name-text">${esc(n.displayName)}</span>
                 ${selected ? `<span class="srv-active-dot" aria-label="Выбран"></span>` : ""}
               </div>
-              <div class="srv-sub-line">${esc(n.subscriptionName)} <span class="mono" style="font-size:11px">${esc(n.protocol.toUpperCase())}</span></div>
+              <div class="srv-sub-line">${esc(n.subscriptionName)} <span class="mono" style="font-size:11px">${esc(n.protocol.toUpperCase())}</span> ${formatUdpBadgesHtml(m)}</div>
             </div>
             <span class="srv-role-col${hasProblem ? " is-warn" : ""}" title="${esc(hasProblem && m?.status_text ? m.status_text : roleText)}">${esc(roleText)}</span>
             <span class="srv-speed-col mono">${speedText}</span>
@@ -1478,10 +1510,32 @@
               </div>
             </div>
             <div class="panel-row">
-              <div class="row-meta"><div class="row-title">Стек TUN</div></div>
+              <div class="row-meta">
+                <div class="row-title">Стек TUN</div>
+                <div class="row-sub">System — ниже задержка для игр; gVisor — выше совместимость</div>
+              </div>
               <div class="segmented on-surface">
                 <button type="button" class="seg-btn ${snap.stack === "gvisor" ? "is-active" : ""}" data-stack="gvisor">gVisor</button>
                 <button type="button" class="seg-btn ${snap.stack === "mixed" ? "is-active" : ""}" data-stack="mixed">Mixed</button>
+                <button type="button" class="seg-btn ${snap.stack === "system" ? "is-active" : ""}" data-stack="system">System</button>
+              </div>
+            </div>
+            <div class="panel-row" style="flex-wrap:wrap">
+              <div class="row-meta">
+                <div class="row-title">TUN MTU</div>
+                <div class="row-sub">Размер пакета туннеля (применится после переподключения)</div>
+              </div>
+              <div class="segmented on-surface">
+                ${[
+                  ["", "Авто (1400)"],
+                  ["1280", "1280"],
+                  ["1360", "1360"],
+                  ["1400", "1400"],
+                  ["1420", "1420"],
+                ].map(([val, lbl]) => {
+                  const cur = snap.tun_mtu == null ? "" : String(snap.tun_mtu);
+                  return `<button type="button" class="seg-btn ${cur === val ? "is-active" : ""}" data-mtu="${val}">${lbl}</button>`;
+                }).join("")}
               </div>
             </div>
             <div class="panel-row" style="flex-wrap:wrap">
@@ -1673,6 +1727,12 @@
     });
     el.querySelectorAll("[data-stack]").forEach((b) => {
       b.addEventListener("click", () => runAction("set_stack", { stack: b.dataset.stack }));
+    });
+    el.querySelectorAll("[data-mtu]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const raw = b.dataset.mtu;
+        runAction("set_tun_mtu", { mtu: raw ? Number(raw) : null });
+      });
     });
     $("btn-save-dns")?.addEventListener("click", () => runAction("set_direct_dns", { dns: $("inp-dns").value }, "Прямой DNS сохранён"));
     $("btn-save-hwid")?.addEventListener("click", () => runAction("set_hwid", { hwid: $("inp-hwid").value }, "Device HWID сохранён"));
@@ -1871,7 +1931,7 @@
             ${flagOrGlobeHtml(n.countryCode, n.countryNameRu || n.countryCode, 22)}
             <div class="row-meta">
               <div class="row-title">${esc(n.displayName)}</div>
-              <div class="row-sub-ellipsis">${esc(n.subscriptionName)} <span class="mono" style="font-size:11px">${esc(n.protocol.toUpperCase())}</span></div>
+              <div class="row-sub-ellipsis">${esc(n.subscriptionName)} <span class="mono" style="font-size:11px">${esc(n.protocol.toUpperCase())}</span> ${formatUdpBadgesHtml(m)}</div>
             </div>
             ${roleHint ? `<span class="picker-role-hint">${esc(roleHint)}</span>` : ""}
             ${metricsText ? `<span class="picker-metrics mono">${esc(metricsText)}</span>` : ""}

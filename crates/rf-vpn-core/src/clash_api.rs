@@ -242,7 +242,16 @@ pub async fn select_proxy_group(
     Ok(())
 }
 
-/// Resolves a selector/`urltest` outbound tag down to its active leaf outbound tag (up to 4 hops).
+/// Returns true when `entry` is an internal per-node dual-backend selector (`<tag>-native` / `<tag>-bridge`).
+pub fn is_dual_backend_selector(entry: &ClashProxyEntry, tag: &str) -> bool {
+    let nat = format!("{tag}-native");
+    let br = format!("{tag}-bridge");
+    entry.all.iter().any(|m| m == &nat) && entry.all.iter().any(|m| m == &br)
+}
+
+/// Resolves a selector/`urltest` outbound tag down to its active canonical node tag (up to 4 hops),
+/// stopping at per-node dual-backend selectors (`<tag>-native` / `<tag>-bridge`) so callers always
+/// receive the user-facing node tag `<tag>`.
 pub fn resolve_clash_chain(
     proxies: &HashMap<String, ClashProxyEntry>,
     group: &str,
@@ -256,6 +265,9 @@ pub fn resolve_clash_chain(
         .to_string();
     for _ in 0..4 {
         if let Some(sub) = proxies.get(&cur) {
+            if is_dual_backend_selector(sub, &cur) {
+                break;
+            }
             if let Some(inner) = sub.now.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 cur = inner.to_string();
                 continue;
@@ -266,7 +278,8 @@ pub fn resolve_clash_chain(
     Some(cur)
 }
 
-fn lookup_member_delay_ms(
+/// Returns the latest non-zero Clash delay (ms) for a proxy or selector/urltest group.
+pub fn lookup_proxy_delay_ms(
     proxies: &HashMap<String, ClashProxyEntry>,
     member: &str,
 ) -> Option<u64> {
@@ -278,15 +291,70 @@ fn lookup_member_delay_ms(
     {
         return Some(d);
     }
+    if let Some(sub_now) = proxies
+        .get(member)
+        .and_then(|m| m.now.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(d) = proxies
+            .get(sub_now)
+            .and_then(|m| m.history.last())
+            .map(|h| h.delay)
+            .filter(|&d| d > 0)
+        {
+            return Some(d);
+        }
+    }
     let leaf = resolve_clash_chain(proxies, member)?;
     if leaf == member {
         return None;
     }
-    proxies
+    if let Some(d) = proxies
         .get(&leaf)
         .and_then(|m| m.history.last())
         .map(|h| h.delay)
         .filter(|&d| d > 0)
+    {
+        return Some(d);
+    }
+    let sub_now = proxies
+        .get(&leaf)
+        .and_then(|m| m.now.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    proxies
+        .get(sub_now)
+        .and_then(|m| m.history.last())
+        .map(|h| h.delay)
+        .filter(|&d| d > 0)
+}
+
+/// Computes positive byte deltas `(delta_rx_bytes, delta_tx_bytes)` across a set of currently
+/// active connections tracked by `conn.id`, pruning closed IDs so closing a short UDP socket
+/// never causes a false cumulative jump in telemetry logs.
+pub fn compute_per_conn_byte_deltas(
+    prev_by_id: &mut HashMap<String, (u64, u64)>,
+    conns: &[&ClashConnectionInfo],
+) -> (u64, u64) {
+    let mut active_ids = std::collections::HashSet::with_capacity(conns.len());
+    let mut delta_rx = 0u64;
+    let mut delta_tx = 0u64;
+    for c in conns {
+        active_ids.insert(c.id.as_str());
+        if let Some(&(prx, ptx)) = prev_by_id.get(&c.id) {
+            delta_rx = delta_rx.saturating_add(c.download.saturating_sub(prx));
+            delta_tx = delta_tx.saturating_add(c.upload.saturating_sub(ptx));
+        } else {
+            delta_rx = delta_rx.saturating_add(c.download);
+            delta_tx = delta_tx.saturating_add(c.upload);
+        }
+    }
+    prev_by_id.retain(|id, _| active_ids.contains(id.as_str()));
+    for c in conns {
+        prev_by_id.insert(c.id.clone(), (c.download, c.upload));
+    }
+    (delta_rx, delta_tx)
 }
 
 /// Formats `{group} delays: ...` for diagnostic reports.
@@ -319,7 +387,7 @@ pub fn format_group_delays_line(
         .iter()
         .map(|&member| {
             let prefix = if active == Some(member) { "*" } else { "" };
-            match lookup_member_delay_ms(proxies, member) {
+            match lookup_proxy_delay_ms(proxies, member) {
                 Some(ms) => format!("{prefix}{member}:{ms}ms"),
                 None => format!("{prefix}{member}:—"),
             }
@@ -423,13 +491,13 @@ struct DelayProbeResponse {
     delay: u64,
 }
 
-async fn probe_proxy_group_delay_url(
+async fn probe_proxy_group_delay_url_ms(
     client: &reqwest::Client,
     ctrl: &ControlInfo,
     group: &str,
     timeout_ms: u64,
     encoded_probe_url: &str,
-) -> bool {
+) -> Option<u64> {
     let url = format!(
         "http://127.0.0.1:{}/proxies/{}/delay?timeout={}&url={}",
         ctrl.clash_port,
@@ -437,32 +505,33 @@ async fn probe_proxy_group_delay_url(
         timeout_ms,
         encoded_probe_url
     );
-    let Ok(resp) = client
+    let resp = client
         .get(url)
         .bearer_auth(&ctrl.clash_secret)
         .send()
         .await
-    else {
-        return false;
-    };
+        .ok()?;
     if !resp.status().is_success() {
-        return false;
+        return None;
     }
     resp.json::<DelayProbeResponse>()
         .await
-        .map(|d| d.delay > 0)
-        .unwrap_or(false)
+        .ok()
+        .map(|d| d.delay)
+        .filter(|&ms| ms > 0)
 }
 
 /// Probes a Clash proxy group or outbound via `GET /proxies/{group}/delay` using two independent
-/// probe targets (`cp.cloudflare.com` with fallback to `www.gstatic.com`) so a single CDN hiccup
-/// does not cause a false failover. Reserved for failover/watchdog only.
-pub async fn probe_proxy_group_delay(ctrl: &ControlInfo, group: &str, timeout_ms: u64) -> bool {
+/// probe targets (`cp.cloudflare.com` with fallback to `www.gstatic.com`) and returns the latency
+/// in milliseconds when reachable. Reserved for failover/watchdog only.
+pub async fn probe_proxy_group_delay_ms(
+    ctrl: &ControlInfo,
+    group: &str,
+    timeout_ms: u64,
+) -> Option<u64> {
     let client_timeout_secs = ((timeout_ms / 1000) + 2).max(3);
-    let Ok(client) = build_clash_client(Some(client_timeout_secs)) else {
-        return false;
-    };
-    if probe_proxy_group_delay_url(
+    let client = build_clash_client(Some(client_timeout_secs)).ok()?;
+    if let Some(ms) = probe_proxy_group_delay_url_ms(
         &client,
         ctrl,
         group,
@@ -471,9 +540,9 @@ pub async fn probe_proxy_group_delay(ctrl: &ControlInfo, group: &str, timeout_ms
     )
     .await
     {
-        return true;
+        return Some(ms);
     }
-    probe_proxy_group_delay_url(
+    probe_proxy_group_delay_url_ms(
         &client,
         ctrl,
         group,
@@ -481,6 +550,13 @@ pub async fn probe_proxy_group_delay(ctrl: &ControlInfo, group: &str, timeout_ms
         "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
     )
     .await
+}
+
+/// Boolean convenience wrapper over `probe_proxy_group_delay_ms`.
+pub async fn probe_proxy_group_delay(ctrl: &ControlInfo, group: &str, timeout_ms: u64) -> bool {
+    probe_proxy_group_delay_ms(ctrl, group, timeout_ms)
+        .await
+        .is_some()
 }
 
 /// Reads newline-delimited JSON ticks (`{"up":u64,"down":u64}`) from sing-box 1.12 Clash API
@@ -667,5 +743,64 @@ mod tests {
         assert!(!is_proxied_udp_connection(&tcp_proxy));
         assert!(is_telemetry_connection(&telemetry_conn));
         assert!(!is_telemetry_connection(&proxied_udp));
+    }
+
+    #[test]
+    fn per_conn_byte_deltas_ignore_closed_sockets_and_dual_selector_resolves_canonical_tag() {
+        let mut prev = HashMap::new();
+        let c1 = ClashConnectionInfo {
+            id: "c1".into(),
+            upload: 1000,
+            download: 5000,
+            start: None,
+            metadata: ClashMetadataInfo {
+                network: "udp".into(),
+                conn_type: None,
+                host: None,
+                destination_ip: None,
+                destination_port: None,
+            },
+            chains: vec!["EU-LT".into(), "auto-udp".into()],
+            rule: None,
+        };
+        let c2 = ClashConnectionInfo {
+            id: "c2".into(),
+            upload: 200,
+            download: 400,
+            ..c1.clone()
+        };
+        let (rx1, tx1) = compute_per_conn_byte_deltas(&mut prev, &[&c1, &c2]);
+        assert_eq!((rx1, tx1), (5400, 1200));
+
+        // Short socket c2 closes while c1 grows by only +500/+100 -> must NOT jump to 5500!
+        let c1_next = ClashConnectionInfo {
+            upload: 1100,
+            download: 5500,
+            ..c1.clone()
+        };
+        let (rx2, tx2) = compute_per_conn_byte_deltas(&mut prev, &[&c1_next]);
+        assert_eq!((rx2, tx2), (500, 100));
+        assert_eq!(prev.len(), 1);
+
+        // Dual-backend selector stops at canonical node tag and reads delay from `-native`
+        let mut proxies = HashMap::new();
+        proxies.insert(
+            "proxy-udp".into(),
+            proxy_entry("Selector", Some("auto-udp"), &["auto-udp"], None),
+        );
+        proxies.insert(
+            "auto-udp".into(),
+            proxy_entry("URLTest", Some("DE-HY2"), &["DE-HY2"], None),
+        );
+        proxies.insert(
+            "DE-HY2".into(),
+            proxy_entry("Selector", Some("DE-HY2-native"), &["DE-HY2-native", "DE-HY2-bridge"], None),
+        );
+        proxies.insert(
+            "DE-HY2-native".into(),
+            proxy_entry("Hysteria2", None, &[], Some(62)),
+        );
+        assert_eq!(resolve_clash_chain(&proxies, "proxy-udp").as_deref(), Some("DE-HY2"));
+        assert_eq!(lookup_proxy_delay_ms(&proxies, "DE-HY2"), Some(62));
     }
 }

@@ -105,6 +105,8 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     @Volatile
     private var activeFailoverBypass: Boolean = false
     @Volatile
+    private var activeFailoverBypassReason: String? = null
+    @Volatile
     private var lastNonBypassEuTarget: String? = null
     @Volatile
     private var lastNonBypassAiTarget: String? = null
@@ -130,8 +132,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
     private var lastNetworkSnapshotSummary: String? = null
     @Volatile
     private var lastUdpRouteLeaf: String? = null
-    @Volatile
-    private var lastUdpByteTotals: Pair<Long, Long>? = null
+    private val lastUdpConnBytes = HashMap<String, Pair<Long, Long>>()
     @Volatile
     private var udpSessionActive: Boolean = false
     private val demotedUntilMs = ConcurrentHashMap<String, Long>()
@@ -536,6 +537,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         val livePhase = if (scanOnly) TunnelPhase.SCAN_ONLY else TunnelPhase.CONNECTED
         currentPhase = livePhase
         activeFailoverBypass = false
+        activeFailoverBypassReason = null
         lastNonBypassEuTarget = null
         lastNonBypassAiTarget = null
         lastNonBypassUdpTarget = null
@@ -549,7 +551,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         if (!scanOnly) {
             synchronized(udpTimelineLock) { udpTimeline.clear() }
             lastUdpRouteLeaf = null
-            lastUdpByteTotals = null
+            synchronized(lastUdpConnBytes) { lastUdpConnBytes.clear() }
             udpSessionActive = false
             networkTracker?.currentSnapshot()?.let { snap ->
                 val netHandle = snap.network?.networkHandle ?: 0L
@@ -613,6 +615,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         udpTelemetryJob?.cancel()
         udpTelemetryJob = null
         activeFailoverBypass = false
+        activeFailoverBypassReason = null
         lastNonBypassEuTarget = null
         lastNonBypassAiTarget = null
         lastNonBypassUdpTarget = null
@@ -624,7 +627,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             udpSessionActive = false
         }
         lastUdpRouteLeaf = null
-        lastUdpByteTotals = null
+        synchronized(lastUdpConnBytes) { lastUdpConnBytes.clear() }
         demotedUntilMs.clear()
         connProgress.clear()
         lastNotifText = null
@@ -672,7 +675,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         // ULA IPv6 address + `::/0` breaks Mixed stack IPv6 NAT and Telegram IPv6 on IPv4-only relays.
         val builder = Builder()
             .setSession("Ambi VPN")
-            .setMtu(1280)
+            .setMtu(plan.tunMtu.coerceIn(1280, 1500))
             .addAddress("172.19.10.1", 30)
             .addDnsServer("172.19.10.2")
             .addRoute("0.0.0.0", 0)
@@ -1218,8 +1221,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                 while (isActive && activePlan != null && currentPhase == TunnelPhase.CONNECTED && isScreenInteractive) {
                     val conns = fetchClashConnections(plan.clashPort, plan.clashSecret)
                     var proxiedUdpCount = 0
-                    var rxBytes = 0L
-                    var txBytes = 0L
+                    val currentConnBytes = HashMap<String, Pair<Long, Long>>()
                     if (conns != null) {
                         for (i in 0 until conns.length()) {
                             val c = conns.optJSONObject(i) ?: continue
@@ -1229,8 +1231,8 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                             val chains = c.optJSONArray("chains") ?: continue
                             if (!hasProxyChain(chains)) continue
                             proxiedUdpCount++
-                            rxBytes += c.optLong("download", 0L)
-                            txBytes += c.optLong("upload", 0L)
+                            val id = c.optString("id", "").ifBlank { "udp-$i" }
+                            currentConnBytes[id] = c.optLong("download", 0L) to c.optLong("upload", 0L)
                         }
                     }
                     if (proxiedUdpCount > 0) {
@@ -1239,18 +1241,27 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                         val leaf = proxies?.let {
                             resolveLeafProxy(it, "proxy-udp") ?: resolveLeafProxy(it, "proxy-eu")
                         } ?: "proxy-udp"
-                        val prevBytes = lastUdpByteTotals
-                        val deltaRxKb = if (prevBytes != null && rxBytes >= prevBytes.first) {
-                            (rxBytes - prevBytes.first) / 1024L
-                        } else {
-                            rxBytes / 1024L
+                        var deltaRxBytes = 0L
+                        var deltaTxBytes = 0L
+                        synchronized(lastUdpConnBytes) {
+                            val hadPrev = lastUdpConnBytes.isNotEmpty()
+                            if (hadPrev) {
+                                for ((id, pair) in currentConnBytes) {
+                                    val prev = lastUdpConnBytes[id]
+                                    if (prev != null) {
+                                        if (pair.first > prev.first) deltaRxBytes += (pair.first - prev.first)
+                                        if (pair.second > prev.second) deltaTxBytes += (pair.second - prev.second)
+                                    } else {
+                                        deltaRxBytes += pair.first
+                                        deltaTxBytes += pair.second
+                                    }
+                                }
+                            }
+                            lastUdpConnBytes.clear()
+                            lastUdpConnBytes.putAll(currentConnBytes)
                         }
-                        val deltaTxKb = if (prevBytes != null && txBytes >= prevBytes.second) {
-                            (txBytes - prevBytes.second) / 1024L
-                        } else {
-                            txBytes / 1024L
-                        }
-                        lastUdpByteTotals = rxBytes to txBytes
+                        val deltaRxKb = deltaRxBytes / 1024L
+                        val deltaTxKb = deltaTxBytes / 1024L
                         val prevLeaf = lastUdpRouteLeaf
                         if (prevLeaf != null && prevLeaf != leaf) {
                             prober.reset()
@@ -1284,7 +1295,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                         prober.reset()
                         recordUdpTimelineEvent("UDP завершён", persistAsync = false)
                         udpSessionActive = false
-                        lastUdpByteTotals = null
+                        synchronized(lastUdpConnBytes) { lastUdpConnBytes.clear() }
                         lastUdpRouteLeaf = null
                     }
                     delay(if (proxiedUdpCount > 0) 5_000L else 12_000L)
@@ -1315,6 +1326,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                     lastXrayDohSummary?.takeIf { it.isNotBlank() }?.let { put("dohSummary", it) }
                     last128KbSummary?.takeIf { it.isNotBlank() }?.let { put("last128kb", it) }
                     if (demStr.isNotBlank()) put("demoted", demStr)
+                    activeFailoverBypassReason?.takeIf { it.isNotBlank() }?.let { put("bypassReason", it) }
                     if (timelineCopy.isNotEmpty()) put("udpTimeline", JSONArray(timelineCopy))
                 }
                 tmp.writeText(obj.toString(), Charsets.UTF_8)
@@ -1374,9 +1386,17 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         return false
     }
 
+    private fun isDualBackendSelector(proxies: JSONObject, tag: String): Boolean {
+        val all = proxies.optJSONObject(tag)?.optJSONArray("all") ?: return false
+        return jsonArrayContains(all, "$tag-native") && jsonArrayContains(all, "$tag-bridge")
+    }
+
     private fun resolveLeafProxy(proxies: JSONObject, group: String): String? {
         var cur = proxies.optJSONObject(group)?.optString("now", "")?.takeIf { it.isNotBlank() } ?: return null
         for (i in 0 until 4) {
+            if (isDualBackendSelector(proxies, cur)) {
+                break
+            }
             val sub = proxies.optJSONObject(cur)?.optString("now", "")?.takeIf { it.isNotBlank() }
             if (sub != null) {
                 cur = sub
@@ -1490,6 +1510,25 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             }
 
             statusParts.add("$selectorName($activeLeaf):$secondMsg")
+            // v1.0.16: If this server is a dual-backend selector currently on `-native`,
+            // try switching it to `-bridge` (Xray) first before demoting the whole server.
+            if (isDualBackendSelector(proxies, activeLeaf)) {
+                val innerNow = proxies.optJSONObject(activeLeaf)?.optString("now", "").orEmpty()
+                val nativeTag = "$activeLeaf-native"
+                val bridgeTag = "$activeLeaf-bridge"
+                if (innerNow == nativeTag && putClashSelector(plan.clashPort, plan.clashSecret, activeLeaf, bridgeTag)) {
+                    closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, nativeTag)
+                    val (bridgeOk, _) = probeSocks128Kb(plan.testSocksPort, plan.testSocksPassword, activeLeaf)
+                    if (bridgeOk) {
+                        statusParts.add("bridge_fallback:$activeLeaf->$bridgeTag")
+                        recordUdpTimelineEvent(
+                            "FALLBACK_BRIDGE: $activeLeaf -> $bridgeTag (native 128KB stall)",
+                            persistAsync = true,
+                        )
+                        continue
+                    }
+                }
+            }
             demotedUntilMs[activeLeaf] = System.currentTimeMillis() + 1_800_000L
             val autoMembers = proxies.optJSONObject(autoGroupName)?.optJSONArray("all")
             val selMembers = selObj.optJSONArray("all")
@@ -1559,8 +1598,14 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                             }
                         } else if (probeClashGroupDelay(plan.clashPort, plan.clashSecret, "auto-bypass")) {
                             // Tier 2 -> Tier 3: regular EU nodes unreachable while `auto-bypass` IS reachable (BS white-lists)
+                            val reason = detectBypassFailoverReason()
+                            val reasonLabel = if (reason == "whitelist") {
+                                "похоже на белые списки (БС)"
+                            } else {
+                                "обычные серверы недоступны"
+                            }
                             recordUdpTimelineEvent(
-                                "FAILOVER_BYPASS: обычные узлы недоступны, включён auto-bypass (БС)",
+                                "FAILOVER_BYPASS: $reasonLabel, включён auto-bypass",
                                 persistAsync = true,
                             )
                             if (primaryProbe != "auto-bypass") {
@@ -1586,10 +1631,13 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                                 closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, "proxy-eu")
                                 closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, "proxy-udp")
                                 activeFailoverBypass = true
+                                activeFailoverBypassReason = reason
+                                writeWatchdogDiagSnapshot()
                                 broadcastStatus(
                                     phase = TunnelPhase.CONNECTED,
                                     scenario = TrafficScenarios.BYPASS,
                                     hasXrayBridge = plan.hasXrayBridge,
+                                    bypassReason = reason,
                                 )
                                 updateForegroundNotificationIfChanged(
                                     if (isScreenInteractive) {
@@ -1645,13 +1693,16 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                         }
                         closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, "auto-bypass")
                         activeFailoverBypass = false
+                        activeFailoverBypassReason = null
                         lastNonBypassEuTarget = null
                         lastNonBypassAiTarget = null
                         lastNonBypassUdpTarget = null
+                        writeWatchdogDiagSnapshot()
                         broadcastStatus(
                             phase = TunnelPhase.CONNECTED,
                             scenario = plan.activeScenario,
                             hasXrayBridge = plan.hasXrayBridge,
+                            bypassReason = null,
                         )
                         updateForegroundNotificationIfChanged(
                             if (isScreenInteractive) {
@@ -1674,10 +1725,12 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
 
         // Independent health check for Auto AI (`proxy-ai`) when not in BS failover
         if (plan.autoAiModeActive && !activeFailoverBypass && proxyAiObj != null && currentAiNow != null) {
-            if (!probeClashGroupDelay(plan.clashPort, plan.clashSecret, currentAiNow)) {
+            val aiDelay1 = probeClashGroupDelayMs(plan.clashPort, plan.clashSecret, currentAiNow)
+            if (aiDelay1 == null || aiDelay1 > 2_500L) {
                 Thread.sleep(2_000L)
                 if (activePlan == null || currentPhase != TunnelPhase.CONNECTED) return
-                if (!probeClashGroupDelay(plan.clashPort, plan.clashSecret, currentAiNow)) {
+                val aiDelay2 = probeClashGroupDelayMs(plan.clashPort, plan.clashSecret, currentAiNow)
+                if (aiDelay2 == null || aiDelay2 > 2_500L) {
                     val fallbackAi = when {
                         currentAiNow != "auto-ai" && hasAutoAi &&
                             (proxyAiAll == null || proxyAiAll.length() == 0 || jsonArrayContains(proxyAiAll, "auto-ai")) &&
@@ -1694,6 +1747,13 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                 }
             }
         }
+    }
+
+    private fun detectBypassFailoverReason(): String {
+        val doh = lastXrayDohSummary.orEmpty().lowercase(Locale.US)
+        val hasYandexOk = doh.contains("yandex") && !doh.contains("yandex:fail")
+        val cfBlocked = doh.contains("cf:fail") || (doh.isNotBlank() && !doh.contains("cf:"))
+        return if (hasYandexOk && cfBlocked) "whitelist" else "upstream_down"
     }
 
     private fun fetchClashProxies(clashPort: Int, secret: String): JSONObject? {
@@ -1714,12 +1774,12 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         }
     }
 
-    private fun probeClashGroupDelayUrl(
+    private fun probeClashGroupDelayUrlMs(
         clashPort: Int,
         secret: String,
         groupName: String,
         targetUrl: String,
-    ): Boolean {
+    ): Long? {
         var conn: HttpURLConnection? = null
         return try {
             val encodedGroup = URLEncoder.encode(groupName, "UTF-8")
@@ -1730,21 +1790,24 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                 readTimeout = 5_000
                 setRequestProperty("Authorization", "Bearer $secret")
             }
-            if (conn.responseCode !in 200..299) return false
+            if (conn.responseCode !in 200..299) return null
             val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            JSONObject(raw).optInt("delay", 0) > 0
+            val delayVal = JSONObject(raw).optLong("delay", 0L)
+            if (delayVal > 0L) delayVal else null
         } catch (_: Throwable) {
-            false
+            null
         } finally {
             runCatching { conn?.disconnect() }
         }
     }
 
+    private fun probeClashGroupDelayMs(clashPort: Int, secret: String, groupName: String): Long? {
+        return probeClashGroupDelayUrlMs(clashPort, secret, groupName, "https://cp.cloudflare.com/generate_204")
+            ?: probeClashGroupDelayUrlMs(clashPort, secret, groupName, "https://www.gstatic.com/generate_204")
+    }
+
     private fun probeClashGroupDelay(clashPort: Int, secret: String, groupName: String): Boolean {
-        if (probeClashGroupDelayUrl(clashPort, secret, groupName, "https://cp.cloudflare.com/generate_204")) {
-            return true
-        }
-        return probeClashGroupDelayUrl(clashPort, secret, groupName, "https://www.gstatic.com/generate_204")
+        return probeClashGroupDelayMs(clashPort, secret, groupName) != null
     }
 
     private fun fetchClashConnections(clashPort: Int, secret: String): JSONArray? {
@@ -2029,6 +2092,7 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         upBps: Long = 0L,
         scenario: String = activePlan?.let { currentEffectiveScenario(it) } ?: TrafficScenarios.NORMAL,
         hasXrayBridge: Boolean = activePlan?.hasXrayBridge ?: false,
+        bypassReason: String? = activeFailoverBypassReason,
         error: String? = null,
     ) {
         val phaseChanged = (phase != lastBroadcastPhase)
@@ -2051,6 +2115,9 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             putExtra(ServiceIpcContract.EXTRA_UP_BPS, upBps)
             putExtra(ServiceIpcContract.EXTRA_SCENARIO, scenario)
             putExtra(ServiceIpcContract.EXTRA_HAS_XRAY_BRIDGE, hasXrayBridge)
+            if (!bypassReason.isNullOrBlank()) {
+                putExtra(ServiceIpcContract.EXTRA_BYPASS_REASON, bypassReason)
+            }
             if (!error.isNullOrBlank()) {
                 putExtra(ServiceIpcContract.EXTRA_ERROR, error)
             }

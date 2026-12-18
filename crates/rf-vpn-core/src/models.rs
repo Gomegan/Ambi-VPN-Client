@@ -14,6 +14,7 @@ pub enum AppMode {
 pub enum TunStack {
     Gvisor,
     Mixed,
+    System,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -172,6 +173,10 @@ pub struct Node {
     #[serde(default)]
     pub insecure_tls: bool,
     pub backend: NodeBackend,
+    /// Original Xray outbound JSON retained when a profile converted cleanly to native `sing-box`
+    /// so `sing-box` + watchdog can provide live per-node `native <-> bridge` fallback without restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_xray_outbound: Option<serde_json::Value>,
 }
 
 impl Node {
@@ -240,6 +245,12 @@ pub struct XrayBridgeRoute {
     pub username: String,
     pub password: String,
     pub port: u16,
+    /// True when this route serves as the Xray fallback backend for a dual-capable native node.
+    #[serde(default)]
+    pub is_fallback: bool,
+    /// True when this route is a test-only fragmented variant (`<tag>-frag`) for Phase 1 auto-detect.
+    #[serde(default)]
+    pub is_frag_variant: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,6 +321,8 @@ pub struct PhysicalNicInfo {
     pub alias: String,
     pub description: String,
     pub dns_servers: Vec<String>,
+    #[serde(default)]
+    pub has_ipv6: bool,
 }
 
 fn default_true() -> bool {
@@ -352,6 +365,8 @@ pub struct AppState {
     pub allow_insecure_tls: bool,
     #[serde(default)]
     pub force_tls_fragment: bool,
+    #[serde(default)]
+    pub tun_mtu: Option<u16>,
     #[serde(default = "default_true")]
     pub auto_update_subscriptions: bool,
     #[serde(default = "default_sub_update_interval_hours")]
@@ -399,6 +414,8 @@ pub struct NodeScanMetrics {
     pub udp_jitter_ms: Option<u64>,
     #[serde(default)]
     pub udp_loss_pct: Option<u8>,
+    #[serde(default)]
+    pub needs_fragment: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

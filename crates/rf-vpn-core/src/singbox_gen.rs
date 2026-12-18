@@ -659,18 +659,18 @@ pub fn build_selector_plan_with_cache(
     } else {
         &non_bypass_active_tags
     };
-    let udp_protocol_tier = |n: &Node| -> u8 {
+    let udp_protocol_bonus_ms = |n: &Node| -> u64 {
         if !n.needs_xray_bridge
             && matches!(
                 n.protocol.as_str(),
                 "hysteria2" | "hysteria" | "tuic" | "shadowsocks"
             )
         {
-            0
+            20
         } else if !n.needs_xray_bridge {
-            1
+            10
         } else {
-            2
+            0
         }
     };
     let has_alive_udp = scan_cache.is_some_and(|cache| {
@@ -684,7 +684,7 @@ pub fn build_selector_plan_with_cache(
                 .is_some_and(|m| m.anti_tspu_ok == Some(true))
         })
     });
-    let mut udp_ranked: Vec<(bool, u8, u8, u64, usize, String)> = udp_base_pool
+    let mut udp_ranked: Vec<(bool, u8, u64, u8, usize, String)> = udp_base_pool
         .iter()
         .enumerate()
         .filter_map(|(idx, tag)| {
@@ -708,27 +708,39 @@ pub fn build_selector_plan_with_cache(
                     2u8
                 }
             };
-            let udp_broken = metric.and_then(|m| m.udp_ok) == Some(false);
+            let loss_pct = metric.and_then(|m| m.udp_loss_pct).unwrap_or(0);
+            let udp_broken_or_lossy =
+                metric.and_then(|m| m.udp_ok) == Some(false) || loss_pct >= 3;
             let udp_health_rank = match metric.and_then(|m| m.udp_ok) {
-                Some(true) => 0u8,
+                Some(true) if loss_pct < 3 => 0u8,
                 None => alive_rank + 1,
+                Some(true) => 3u8, // working UDP but >=3% packet loss
                 Some(false) => 4u8,
             };
             let ttfb = metric.and_then(|m| m.ttfb_ms).unwrap_or(u64::MAX);
-            let udp_score_ms = if metric.and_then(|m| m.udp_ok) == Some(true) {
+            let raw_score_ms = if metric.and_then(|m| m.udp_ok) == Some(true) {
                 let rtt = metric.and_then(|m| m.udp_rtt_ms).unwrap_or(ttfb);
                 let jitter = metric.and_then(|m| m.udp_jitter_ms).unwrap_or(0);
-                let loss = metric.and_then(|m| m.udp_loss_pct).unwrap_or(0) as u64;
                 rtt.saturating_add(jitter.saturating_mul(3))
-                    .saturating_add(loss.saturating_mul(25))
+                    .saturating_add((loss_pct as u64).saturating_mul(50))
             } else {
                 ttfb
             };
+            let proto_bonus = udp_protocol_bonus_ms(node);
+            // Soft bonus for native UDP / native sing-box ONLY when there is zero measured packet loss
+            // so a laggy or lossy Hysteria2 never outranks a clean, lower-latency VLESS/TUIC node.
+            let effective_score_ms = if !udp_broken_or_lossy && loss_pct == 0 && raw_score_ms < u64::MAX {
+                raw_score_ms.saturating_sub(proto_bonus)
+            } else {
+                raw_score_ms
+            };
+            // Cold-start / exact-tie tiebreaker prefers native UDP > native sing-box > Xray bridge.
+            let proto_tie_rank = 255u8.saturating_sub(proto_bonus.min(255) as u8);
             Some((
-                udp_broken,
-                udp_protocol_tier(node),
+                udp_broken_or_lossy,
                 udp_health_rank,
-                udp_score_ms,
+                effective_score_ms,
+                proto_tie_rank,
                 idx,
                 tag.clone(),
             ))
@@ -741,17 +753,20 @@ pub fn build_selector_plan_with_cache(
             .then_with(|| a.3.cmp(&b.3))
             .then_with(|| a.4.cmp(&b.4))
     });
-    let mut auto_udp_tags: Vec<String> = Vec::new();
-    let mut non_tier0_udp = 0usize;
-    for (udp_broken, tier, _, _, _, tag) in udp_ranked {
-        if tier == 0 && !udp_broken {
-            auto_udp_tags.push(tag);
-        } else if non_tier0_udp < TOP5_SPEED_POOL_SIZE {
-            auto_udp_tags.push(tag);
-            non_tier0_udp += 1;
+    let auto_udp_tags: Vec<String> = udp_ranked
+        .into_iter()
+        .take(TOP5_SPEED_POOL_SIZE + 1)
+        .map(|(_, _, _, _, _, tag)| tag)
+        .collect();
+    let has_auto_udp = !auto_udp_tags.is_empty();
+    if has_auto_udp {
+        // Place `auto-udp` at the front of `voice_outbounds` (after `auto-bypass`) so Discord voice
+        // uses live loss/jitter-aware `urltest` instead of sticking to a degraded static Voice node.
+        let insert_pos = if has_auto_bypass { 1 } else { 0 };
+        if voice_seen.insert("auto-udp".to_string()) {
+            voice_outbounds.insert(insert_pos, "auto-udp".to_string());
         }
     }
-    let has_auto_udp = !auto_udp_tags.is_empty();
     let mut udp_outbounds = Vec::new();
     let mut udp_seen = HashSet::new();
     if has_auto_udp {
@@ -889,9 +904,18 @@ pub fn build_selector_plan_with_cache(
                 Some(manual) if udp_outbounds.iter().any(|x| x == manual) => manual.to_string(),
                 _ => fallback_normal_udp,
             };
+            let voice = match manual_main_tag.as_deref() {
+                Some(manual) if voice_outbounds.iter().any(|x| x == manual) => manual.to_string(),
+                _ => {
+                    if has_auto_udp {
+                        "auto-udp".to_string()
+                    } else {
+                        best_voice_tag.unwrap_or_else(|| "proxy-eu".to_string())
+                    }
+                }
+            };
             let eu = manual_main_tag.unwrap_or(norm_fallback);
             let ai = manual_ai_tag.unwrap_or(fallback_normal_ai);
-            let voice = best_voice_tag.unwrap_or_else(|| "proxy-eu".to_string());
             (eu, ai, voice, udp)
         }
         TrafficScenario::Bypass => {
@@ -995,8 +1019,52 @@ enum ConfigTarget<'a> {
         rules_dir: Option<&'a Path>,
         bind_interface: Option<&'a str>,
         bootstrap_doh_ip: Option<&'a str>,
+        has_ipv6: bool,
     },
     Android,
+}
+
+/// Returns true if a node can be retried with client-side TLS ClientHello fragmentation
+/// (`<tag>-frag`) in Phase 1 when unfragmented probing fails.
+pub fn node_supports_frag_retry(node: &Node) -> bool {
+    if node.needs_xray_bridge {
+        if let NodeBackend::XrayJson { outbound } = &node.backend {
+            return crate::xray_gen::xray_outbound_supports_frag_retry(outbound);
+        }
+        return false;
+    }
+    let NodeBackend::SingBox(val) = &node.backend else {
+        return false;
+    };
+    let ob_type = val
+        .get("type")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ob_type.as_str(), "vless" | "trojan" | "vmess" | "anytls") {
+        return false;
+    }
+    let Some(tls) = val.get("tls").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if tls.get("enabled").and_then(|b| b.as_bool()) != Some(true) {
+        return false;
+    }
+    let is_reality = tls
+        .get("reality")
+        .and_then(|r| r.get("enabled"))
+        .and_then(|b| b.as_bool())
+        == Some(true);
+    let already_frag = tls.get("fragment").and_then(|b| b.as_bool()) == Some(true);
+    !is_reality && !already_frag
+}
+
+/// Resolves effective TUN MTU (validated `1280..=1500`) for Desktop (`1400` default) or Android (`1280` default).
+pub fn resolve_effective_tun_mtu(state: &AppState, is_android: bool) -> u16 {
+    state
+        .tun_mtu
+        .filter(|&m| (1280..=1500).contains(&m))
+        .unwrap_or(if is_android { 1280 } else { 1400 })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1074,6 +1142,7 @@ pub fn generate_singbox_config_desktop_with_rules(
         clash_secret,
         bind_interface,
         None,
+        false,
     )
 }
 
@@ -1090,6 +1159,7 @@ pub fn generate_singbox_config_desktop_ex(
     clash_secret: String,
     bind_interface: Option<&str>,
     bootstrap_doh_ip: Option<&str>,
+    has_ipv6: bool,
 ) -> Result<GeneratedSingBox, String> {
     generate_singbox_config_inner(
         project_root,
@@ -1098,6 +1168,7 @@ pub fn generate_singbox_config_desktop_ex(
             rules_dir: rules_dir_override,
             bind_interface,
             bootstrap_doh_ip,
+            has_ipv6,
         },
         nodes,
         xray_routes,
@@ -1141,18 +1212,20 @@ fn generate_singbox_config_inner(
     ports: RuntimePorts,
     clash_secret: String,
 ) -> Result<GeneratedSingBox, String> {
-    let (desktop_bind_iface, desktop_bootstrap_doh_ip): (Option<&str>, Option<&str>) = match target {
+    let (desktop_bind_iface, desktop_bootstrap_doh_ip, desktop_has_ipv6): (Option<&str>, Option<&str>, bool) = match target {
         ConfigTarget::Desktop {
             bind_interface,
             bootstrap_doh_ip,
+            has_ipv6,
             ..
         } => (
             bind_interface.map(str::trim).filter(|s| !s.is_empty()),
             bootstrap_doh_ip
                 .map(str::trim)
                 .filter(|s| s.parse::<IpAddr>().is_ok_and(crate::http_safe::is_public_routable_ip)),
+            has_ipv6,
         ),
-        ConfigTarget::Android => (None, None),
+        ConfigTarget::Android => (None, None, false),
     };
 
     let (local_proxy_user, local_proxy_password) = if crate::store::is_valid_local_proxy_token(
@@ -1174,11 +1247,25 @@ fn generate_singbox_config_inner(
     }
     let bridge_map: HashMap<&str, &XrayBridgeRoute> = xray_routes
         .iter()
+        .filter(|r| !r.is_fallback && !r.is_frag_variant)
+        .map(|r| (r.node_id.as_str(), r))
+        .collect();
+    let fallback_bridge_map: HashMap<&str, &XrayBridgeRoute> = xray_routes
+        .iter()
+        .filter(|r| r.is_fallback && !r.is_frag_variant)
+        .map(|r| (r.node_id.as_str(), r))
+        .collect();
+    let frag_bridge_map: HashMap<&str, &XrayBridgeRoute> = xray_routes
+        .iter()
+        .filter(|r| r.is_frag_variant)
         .map(|r| (r.node_id.as_str(), r))
         .collect();
 
+    let scan_cache = load_scan_cache_at(&project_root.join("runtime"));
+
     let mut outbounds: Vec<Value> = Vec::new();
     let mut all_tags: Vec<String> = Vec::new();
+    let mut frag_test_tags: Vec<String> = Vec::new();
 
     for node in nodes {
         if node.role == NodeRole::Direct {
@@ -1186,7 +1273,12 @@ fn generate_singbox_config_inner(
         }
 
         let sb_tag = node.tag.clone();
-        let outbound_val = if node.needs_xray_bridge {
+        let node_needs_frag = lookup_node_metric(&scan_cache, node)
+            .and_then(|m| m.needs_fragment)
+            == Some(true);
+        let apply_frag = state.force_tls_fragment || node_needs_frag;
+
+        if node.needs_xray_bridge {
             let route = bridge_map
                 .get(node.id.as_str())
                 .ok_or_else(|| format!("Отсутствует маршрут xray-моста для {}", node.tag))?;
@@ -1202,21 +1294,37 @@ fn generate_singbox_config_inner(
             if matches!(target, ConfigTarget::Android) {
                 socks_ob["inet4_bind_address"] = json!("127.0.0.1");
             }
-            socks_ob
+            outbounds.push(socks_ob);
+            if let Some(frag_route) = frag_bridge_map.get(node.id.as_str()) {
+                let frag_tag = format!("{sb_tag}-frag");
+                let mut f_ob = json!({
+                    "type": "socks",
+                    "tag": frag_tag,
+                    "server": "127.0.0.1",
+                    "server_port": frag_route.port,
+                    "version": "5",
+                    "username": frag_route.username,
+                    "password": frag_route.password
+                });
+                if matches!(target, ConfigTarget::Android) {
+                    f_ob["inet4_bind_address"] = json!("127.0.0.1");
+                }
+                outbounds.push(f_ob);
+                frag_test_tags.push(frag_tag);
+            }
         } else if let NodeBackend::SingBox(val) = &node.backend {
             let mut v = val.clone();
-            v["tag"] = json!(sb_tag);
             let ob_type = v
                 .get("type")
                 .and_then(|t| t.as_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            let mut can_emit_native_frag = false;
             if let Some(tls_map) = v.get_mut("tls").and_then(|t| t.as_object_mut()) {
                 if !state.allow_insecure_tls {
                     tls_map.remove("insecure");
                 }
-                if state.force_tls_fragment
-                    && matches!(ob_type.as_str(), "vless" | "trojan" | "vmess" | "anytls")
+                if matches!(ob_type.as_str(), "vless" | "trojan" | "vmess" | "anytls")
                     && tls_map.get("enabled").and_then(|b| b.as_bool()) == Some(true)
                 {
                     let is_reality = tls_map
@@ -1224,9 +1332,14 @@ fn generate_singbox_config_inner(
                         .and_then(|r| r.get("enabled"))
                         .and_then(|b| b.as_bool())
                         == Some(true);
+                    let already_frag = tls_map.get("fragment").and_then(|b| b.as_bool()) == Some(true);
                     if !is_reality {
-                        tls_map.insert("fragment".to_string(), json!(true));
-                        tls_map.insert("record_fragment".to_string(), json!(true));
+                        if apply_frag {
+                            tls_map.insert("fragment".to_string(), json!(true));
+                            tls_map.insert("record_fragment".to_string(), json!(true));
+                        } else if !already_frag {
+                            can_emit_native_frag = true;
+                        }
                     }
                 }
             }
@@ -1235,19 +1348,62 @@ fn generate_singbox_config_inner(
                     v["bind_interface"] = json!(iface);
                 }
             }
-            v
+
+            if can_emit_native_frag {
+                let frag_tag = format!("{sb_tag}-frag");
+                let mut f_v = v.clone();
+                f_v["tag"] = json!(frag_tag);
+                if let Some(tls_map) = f_v.get_mut("tls").and_then(|t| t.as_object_mut()) {
+                    tls_map.insert("fragment".to_string(), json!(true));
+                    tls_map.insert("record_fragment".to_string(), json!(true));
+                }
+                outbounds.push(f_v);
+                frag_test_tags.push(frag_tag);
+            }
+
+            if let Some(fb_route) = fallback_bridge_map.get(node.id.as_str()) {
+                // Dual-capable node: expose `<tag>` as a Selector (`<tag>-native` default -> `<tag>-bridge`)
+                // so watchdog can switch a stalled native node to Xray without restarting sing-box.
+                let native_tag = format!("{sb_tag}-native");
+                let bridge_tag = format!("{sb_tag}-bridge");
+                v["tag"] = json!(native_tag);
+                outbounds.push(v);
+
+                let mut b_ob = json!({
+                    "type": "socks",
+                    "tag": bridge_tag,
+                    "server": "127.0.0.1",
+                    "server_port": fb_route.port,
+                    "version": "5",
+                    "username": fb_route.username,
+                    "password": fb_route.password
+                });
+                if matches!(target, ConfigTarget::Android) {
+                    b_ob["inet4_bind_address"] = json!("127.0.0.1");
+                }
+                outbounds.push(b_ob);
+
+                outbounds.push(json!({
+                    "type": "selector",
+                    "tag": sb_tag,
+                    "outbounds": [native_tag, bridge_tag],
+                    "default": native_tag,
+                    "interrupt_exist_connections": false
+                }));
+            } else {
+                v["tag"] = json!(sb_tag);
+                outbounds.push(v);
+            }
         } else {
             return Err(format!(
                 "Внутренний бэкенд узла '{}' ({}) несовместим с прямым запуском sing-box",
                 node.display_name, node.tag
             ));
-        };
+        }
 
-        outbounds.push(outbound_val);
         all_tags.push(sb_tag);
     }
 
-    let scan_cache = load_scan_cache_at(&project_root.join("runtime"));
     let plan = build_selector_plan_with_cache(nodes, state, Some(&scan_cache))?;
 
     let (urltest_interval, urltest_idle_timeout) = match target {
@@ -1359,7 +1515,7 @@ fn generate_singbox_config_inner(
     // Dedicated socks-test inbound with shared per-run password for isolated node probes
     let mut test_users = Vec::new();
     let mut test_rules = Vec::new();
-    for tag in &all_tags {
+    for tag in all_tags.iter().chain(frag_test_tags.iter()) {
         test_users.push(json!({
             "username": tag,
             "password": test_socks_password
@@ -1420,36 +1576,46 @@ fn generate_singbox_config_inner(
         let stack_str = match state.stack {
             TunStack::Gvisor => "gvisor",
             TunStack::Mixed => "mixed",
+            TunStack::System => "system",
         };
+        let is_android = matches!(target, ConfigTarget::Android);
+        let tun_mtu = resolve_effective_tun_mtu(state, is_android);
         let tun_inbound = match target {
-            ConfigTarget::Desktop { .. } => json!({
-                "type": "tun",
-                "tag": "tun-in",
-                "interface_name": "rfvpn-tun",
-                "address": ["172.19.10.1/30", "fdfe:dcba:9876::1/126"],
-                "mtu": 1400,
-                "auto_route": true,
-                "strict_route": true,
-                "stack": stack_str,
-                "route_exclude_address": [
-                    "10.0.0.0/8",
-                    "172.16.0.0/12",
-                    "192.168.0.0/16",
-                    "169.254.0.0/16",
-                    "127.0.0.0/8",
-                    "224.0.0.0/4",
-                    "255.255.255.255/32",
-                    "::1/128",
-                    "fe80::/10",
-                    "fc00::/7",
-                    "ff00::/8"
-                ]
-            }),
+            ConfigTarget::Desktop { .. } => {
+                let tun_addrs = if desktop_has_ipv6 {
+                    json!(["172.19.10.1/30", "fdfe:dcba:9876::1/126"])
+                } else {
+                    json!(["172.19.10.1/30"])
+                };
+                json!({
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "interface_name": "rfvpn-tun",
+                    "address": tun_addrs,
+                    "mtu": tun_mtu,
+                    "auto_route": true,
+                    "strict_route": true,
+                    "stack": stack_str,
+                    "route_exclude_address": [
+                        "10.0.0.0/8",
+                        "172.16.0.0/12",
+                        "192.168.0.0/16",
+                        "169.254.0.0/16",
+                        "127.0.0.0/8",
+                        "224.0.0.0/4",
+                        "255.255.255.255/32",
+                        "::1/128",
+                        "fe80::/10",
+                        "fc00::/7",
+                        "ff00::/8"
+                    ]
+                })
+            }
             ConfigTarget::Android => json!({
                 "type": "tun",
                 "tag": "tun-in",
                 "address": ["172.19.10.1/30"],
-                "mtu": 1280,
+                "mtu": tun_mtu,
                 "auto_route": false,
                 "strict_route": false,
                 // Always use gVisor on unprivileged Android VpnService: Mixed/System TCP NAT
@@ -1560,7 +1726,7 @@ fn generate_singbox_config_inner(
 
     dns_rules.push(json!({
         "rule_set": ["user-eu"],
-        "server": "dns-proxy"
+        "server": "dns-proxy-backup"
     }));
     dns_rules.push(json!({
         "rule_set": ru_dns_rule_sets,
@@ -1611,6 +1777,13 @@ fn generate_singbox_config_inner(
         "type": "https",
         "tag": "dns-proxy",
         "server": "1.1.1.1",
+        "path": "/dns-query",
+        "detour": "proxy-eu"
+    }));
+    dns_servers_list.push(json!({
+        "type": "https",
+        "tag": "dns-proxy-backup",
+        "server": "8.8.8.8",
         "path": "/dns-query",
         "detour": "proxy-eu"
     }));
@@ -1733,10 +1906,28 @@ fn generate_singbox_config_inner(
         "outbound": "direct"
     }));
 
+    // Reject Discord HTTP/3 QUIC on UDP/443 BEFORE `proxy-voice` so Discord web/CDN requests
+    // fall back to TCP (`proxy-eu`) instead of mixing into voice UDP streams.
+    rules.push(json!({
+        "domain_suffix": ["discord.com", "discordapp.com", "discord.gg", "discordapp.net", "discord.media"],
+        "network": ["udp"],
+        "port": [443],
+        "action": "reject"
+    }));
     // Separate VOICE-UDP outbound for Discord UDP calls BEFORE `user-eu` so `discord.media`
     // in `user-eu` never swallows Discord voice UDP onto TCP-centric `proxy-eu`.
     match target {
         ConfigTarget::Desktop { .. } => {
+            rules.push(json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    {"network": ["udp"]},
+                    {"port": [443]},
+                    {"process_path_regex": [r"(?i).*\\discord\\.*\.exe$"]}
+                ],
+                "action": "reject"
+            }));
             rules.push(json!({
                 "type": "logical",
                 "mode": "and",
@@ -1757,6 +1948,16 @@ fn generate_singbox_config_inner(
                 && plan.voice_target != plan.eu_target
                 && plan.voice_target != plan.udp_target
             {
+                rules.push(json!({
+                    "type": "logical",
+                    "mode": "and",
+                    "rules": [
+                        {"network": ["udp"]},
+                        {"port": [443]},
+                        {"package_name": ["com.discord"]}
+                    ],
+                    "action": "reject"
+                }));
                 rules.push(json!({
                     "type": "logical",
                     "mode": "and",
@@ -1963,6 +2164,7 @@ mod tests {
                 "server_port": 443,
                 "uuid": "11111111-1111-4111-8111-111111111111"
             })),
+            fallback_xray_outbound: None,
         }
     }
 
@@ -2239,6 +2441,8 @@ mod tests {
             username: "xuser-0".to_string(),
             password: "secret".to_string(),
             port: 20170,
+            is_fallback: false,
+            is_frag_variant: false,
         }];
         let ports = RuntimePorts {
             mixed_port: 17808,
@@ -2287,6 +2491,8 @@ mod tests {
             username: "xuser-0".to_string(),
             password: "secret".to_string(),
             port: 20170,
+            is_fallback: false,
+            is_frag_variant: false,
         }];
         let ports = RuntimePorts {
             mixed_port: 17808,
@@ -2367,6 +2573,8 @@ mod tests {
             username: "xuser-0".to_string(),
             password: "secret".to_string(),
             port: 20170,
+            is_fallback: false,
+            is_frag_variant: false,
         }];
         let gen = generate_singbox_config_android(
             Path::new("/nonexistent/android/files"),
@@ -2433,6 +2641,7 @@ mod tests {
             udp_rtt_ms: None,
             udp_jitter_ms: None,
             udp_loss_pct: None,
+            needs_fragment: None,
         };
 
         let nodes = vec![
@@ -2499,6 +2708,7 @@ mod tests {
             },
             insecure_tls: false,
             backend: NodeBackend::SingBox(json!({ "type": "vless", "tag": tag })),
+            fallback_xray_outbound: None,
         };
 
         // Even when the Albania YouTube-no-ads relay is native sing-box (bridge=false)
@@ -2583,6 +2793,7 @@ mod tests {
                 udp_rtt_ms: None,
                 udp_jitter_ms: None,
                 udp_loss_pct: None,
+                needs_fragment: None,
             }
         };
 
@@ -2657,7 +2868,9 @@ mod tests {
         .unwrap();
         assert!(!has_pkg_rule(gen_eu.config["route"]["rules"].as_array().unwrap()));
 
-        // With dedicated Voice node, preserve com.discord UDP package matching
+        // Even with a Voice node present, Normal mode routes proxy-voice via auto-udp (same as
+        // proxy-udp), so Android omits unnecessary com.discord FindConnectionOwner IPC while still
+        // rejecting Discord QUIC udp/443 and routing discord.media UDP cleanly.
         let with_voice = vec![
             mk_node("n1", "DE-1", NodeRole::Eu, false),
             mk_node("n2", "VOICE-1", NodeRole::Voice, false),
@@ -2672,7 +2885,16 @@ mod tests {
             "secret1234567890".into(),
         )
         .unwrap();
-        assert!(has_pkg_rule(gen_voice.config["route"]["rules"].as_array().unwrap()));
+        let voice_rules = gen_voice.config["route"]["rules"].as_array().unwrap();
+        assert!(!has_pkg_rule(voice_rules));
+        assert!(voice_rules.iter().any(|r| {
+            r["action"] == "reject"
+                && r["network"] == json!(["udp"])
+                && r["port"] == json!([443])
+                && r["domain_suffix"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|d| d == "discord.com"))
+        }));
     }
 
     #[test]
@@ -2700,6 +2922,7 @@ mod tests {
             udp_rtt_ms: None,
             udp_jitter_ms: None,
             udp_loss_pct: None,
+            needs_fragment: None,
         };
 
         // Case 1: Comparable metrics -> direct sing-box beats Xray bridge even when Xray is slightly faster
@@ -2764,6 +2987,8 @@ mod tests {
             username: "xuser-0".to_string(),
             password: "secret".to_string(),
             port: 20170,
+            is_fallback: false,
+            is_frag_variant: false,
         }];
         let gen = generate_singbox_config_android(
             Path::new("/nonexistent/android/files"),
@@ -3101,7 +3326,7 @@ mod tests {
             "tls.insecure must be stripped when allow_insecure_tls=false"
         );
 
-        // Dual-stack IPv6 TUN address + mixed-in SSRF reject + user-block DNS NXDOMAIN
+        // IPv4-only default Desktop TUN address (no fake IPv6 when NIC lacks IPv6) + mixed-in SSRF reject + user-block DNS NXDOMAIN
         let tun_in = gen_strict.config["inbounds"]
             .as_array()
             .unwrap()
@@ -3109,8 +3334,7 @@ mod tests {
             .find(|i| i["tag"] == "tun-in")
             .unwrap();
         let tun_addrs = tun_in["address"].as_array().unwrap();
-        assert!(tun_addrs.iter().any(|a| a == "172.19.10.1/30"));
-        assert!(tun_addrs.iter().any(|a| a == "fdfe:dcba:9876::1/126"));
+        assert_eq!(tun_addrs, &vec![json!("172.19.10.1/30")]);
 
         let dns_rules = gen_strict.config["dns"]["rules"].as_array().unwrap();
         assert!(dns_rules
@@ -3301,6 +3525,7 @@ mod tests {
                 udp_rtt_ms: Some(80),
                 udp_jitter_ms: Some(5),
                 udp_loss_pct: Some(0),
+                needs_fragment: None,
             };
             if n.protocol == "hysteria2" {
                 // Broken UDP on HY2 must be demoted below working TUIC / VLESS
@@ -3368,7 +3593,7 @@ mod tests {
             .unwrap();
         }
 
-        // Desktop config: MTU 1400, dns-ai, dns-bootstrap, force_tls_fragment on TLS outbounds
+        // Desktop config: MTU 1400, dns-ai, dns-proxy-backup, dns-bootstrap, force_tls_fragment, has_ipv6=true
         let gen_desk = generate_singbox_config_desktop_ex(
             &tmp,
             &repo_root.join("ui"),
@@ -3381,6 +3606,7 @@ mod tests {
             "secret1234567890".into(),
             None,
             Some("1.1.1.1"),
+            true,
         )
         .unwrap();
         let desk_tun = gen_desk.config["inbounds"]
@@ -3390,12 +3616,18 @@ mod tests {
             .find(|i| i["tag"] == "tun-in")
             .unwrap();
         assert_eq!(desk_tun["mtu"], 1400);
+        assert_eq!(
+            desk_tun["address"],
+            json!(["172.19.10.1/30", "fdfe:dcba:9876::1/126"])
+        );
         assert_eq!(gen_desk.config["route"]["default_domain_resolver"], "dns-bootstrap");
         let dns_srvs = gen_desk.config["dns"]["servers"].as_array().unwrap();
         assert!(dns_srvs.iter().any(|s| s["tag"] == "dns-ai" && s["detour"] == "proxy-ai"));
+        assert!(dns_srvs.iter().any(|s| s["tag"] == "dns-proxy-backup" && s["server"] == "8.8.8.8" && s["detour"] == "proxy-eu"));
         assert!(dns_srvs.iter().any(|s| s["tag"] == "dns-bootstrap" && s["server"] == "1.1.1.1"));
         let dns_rules = gen_desk.config["dns"]["rules"].as_array().unwrap();
         assert!(dns_rules.iter().any(|r| r["rule_set"] == json!(["user-us"]) && r["server"] == "dns-ai"));
+        assert!(dns_rules.iter().any(|r| r["rule_set"] == json!(["user-eu"]) && r["server"] == "dns-proxy-backup"));
 
         let anytls_ob = gen_desk.config["outbounds"]
             .as_array()
@@ -3441,6 +3673,189 @@ mod tests {
                 "sing-box check failed on v2 config: {}{}",
                 String::from_utf8_lossy(&sb_out.stdout),
                 String::from_utf8_lossy(&sb_out.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v1_0_16_udp_lossy_hy2_demoted_voice_follows_auto_udp_system_stack_and_dual_backend() {
+        let sub = "\
+            hy2://pw@hy2.example.invalid:443?sni=hy2.example.invalid#DE-HY2\n\
+            vless://11111111-1111-4111-8111-111111111111@lt.example.invalid:443?type=xhttp&security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&sni=google.com#EU-Lithuania\n\
+            vless://22222222-2222-4222-8222-222222222222@nl.example.invalid:443?type=tcp&security=tls&sni=nl.example.invalid#NL-TLS\n";
+        let mut parsed = crate::parser::parse_subscription_text(sub).expect("parse v16 nodes");
+        parsed[0].fallback_xray_outbound = Some(json!({
+            "protocol": "hysteria",
+            "settings": { "version": 2, "address": "hy2.example.invalid", "port": 443 },
+            "streamSettings": {
+                "network": "hysteria",
+                "security": "tls",
+                "tlsSettings": { "serverName": "hy2.example.invalid" },
+                "hysteriaSettings": { "version": 2, "auth": "pw" }
+            }
+        }));
+
+        let mut cache = HashMap::new();
+        cache.insert(
+            parsed[0].key.clone(),
+            NodeScanMetrics {
+                tag: parsed[0].tag.clone(),
+                key: parsed[0].key.clone(),
+                name: parsed[0].display_name.clone(),
+                status_text: "OK".into(),
+                ttfb_ms: Some(150),
+                probe_bytes: 131_072,
+                anti_tspu_ok: Some(true),
+                exit_ip: None,
+                country: None,
+                gemini_status: None,
+                openai_status: None,
+                phase2_mbps: Some(80.0),
+                measured_via_bridge: Some(false),
+                udp_ok: Some(true),
+                udp_rtt_ms: Some(152),
+                udp_jitter_ms: Some(11),
+                udp_loss_pct: Some(5),
+                needs_fragment: None,
+            },
+        );
+        cache.insert(
+            parsed[1].key.clone(),
+            NodeScanMetrics {
+                tag: parsed[1].tag.clone(),
+                key: parsed[1].key.clone(),
+                name: parsed[1].display_name.clone(),
+                status_text: "OK".into(),
+                ttfb_ms: Some(180),
+                probe_bytes: 131_072,
+                anti_tspu_ok: Some(true),
+                exit_ip: None,
+                country: None,
+                gemini_status: None,
+                openai_status: None,
+                phase2_mbps: Some(95.0),
+                measured_via_bridge: Some(true),
+                udp_ok: Some(true),
+                udp_rtt_ms: Some(60),
+                udp_jitter_ms: Some(4),
+                udp_loss_pct: Some(0),
+                needs_fragment: None,
+            },
+        );
+
+        let state = AppState {
+            stack: TunStack::System,
+            tun_mtu: Some(1360),
+            ..AppState::default()
+        };
+        let plan = build_selector_plan_with_cache(&parsed, &state, Some(&cache)).unwrap();
+        assert_eq!(plan.auto_udp_tags.first().map(String::as_str), Some(parsed[1].tag.as_str()));
+        assert_eq!(plan.voice_target, "auto-udp");
+
+        let manual_state = AppState {
+            selected_main_tag: Some(parsed[1].tag.clone()),
+            ..state.clone()
+        };
+        let manual_plan = build_selector_plan_with_cache(&parsed, &manual_state, Some(&cache)).unwrap();
+        assert_eq!(manual_plan.udp_target, parsed[1].tag);
+        assert_eq!(manual_plan.voice_target, parsed[1].tag);
+
+        let xray_opts = crate::xray_gen::XrayGenOptions::default();
+        let (xray_cfg, xray_routes) = crate::xray_gen::generate_xray_config_ex(&parsed, 20170, "77.88.8.8", &xray_opts)
+            .expect("xray config must generate");
+        assert!(xray_routes.iter().any(|r| r.node_id == parsed[0].id && r.is_fallback));
+
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            sysproxy_port: None,
+            test_socks_port: 17899,
+            telemetry_socks_port: 17901,
+            clash_port: 19097,
+            xray_bridge_port: 20170,
+        };
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let tmp = std::env::temp_dir().join(format!("ambi-v16-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("runtime")).unwrap();
+        std::fs::create_dir_all(tmp.join("rules")).unwrap();
+        for f in ["geosite-category-ru.srs", "geoip-ru.srs"] {
+            let src = repo_root.join("rules").join(f);
+            if src.is_file() {
+                std::fs::copy(&src, tmp.join("rules").join(f)).unwrap();
+            }
+        }
+        for name in ["user-direct.json", "user-eu.json", "user-us.json", "user-block.json"] {
+            std::fs::write(
+                tmp.join("rules").join(name),
+                r#"{"version":2,"rules":[{"domain_suffix":["example.invalid"]}]}"#,
+            )
+            .unwrap();
+        }
+
+        let gen = generate_singbox_config_desktop_ex(
+            &tmp,
+            &repo_root.join("ui"),
+            Some(&tmp.join("rules")),
+            &parsed,
+            &xray_routes,
+            &state,
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+            None,
+            Some("8.8.8.8"),
+            false,
+        )
+        .unwrap();
+
+        let tun = gen.config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == "tun-in")
+            .unwrap();
+        assert_eq!(tun["stack"], "system");
+        assert_eq!(tun["mtu"], 1360);
+        assert_eq!(tun["address"], json!(["172.19.10.1/30"]));
+
+        let outbounds = gen.config["outbounds"].as_array().unwrap();
+        let hy2_sel = outbounds.iter().find(|o| o["tag"] == parsed[0].tag).expect("dual selector");
+        assert_eq!(hy2_sel["type"], "selector");
+        assert_eq!(hy2_sel["default"], format!("{}-native", parsed[0].tag));
+        assert!(outbounds.iter().any(|o| o["tag"] == format!("{}-bridge", parsed[0].tag)));
+        assert!(outbounds.iter().any(|o| o["tag"] == format!("{}-frag", parsed[2].tag)));
+
+        let singbox_exe = repo_root.join("bin").join("sing-box.exe");
+        if singbox_exe.is_file() && tmp.join("rules").join("geosite-category-ru.srs").is_file() {
+            let cfg_path = tmp.join("runtime").join("v16-sb.json");
+            std::fs::write(&cfg_path, serde_json::to_vec_pretty(&gen.config).unwrap()).unwrap();
+            let sb_out = std::process::Command::new(&singbox_exe)
+                .args(["check", "-c"])
+                .arg(&cfg_path)
+                .output()
+                .expect("run sing-box check");
+            assert!(
+                sb_out.status.success(),
+                "sing-box check failed on v16 config: {}{}",
+                String::from_utf8_lossy(&sb_out.stdout),
+                String::from_utf8_lossy(&sb_out.stderr)
+            );
+        }
+        let xray_exe = repo_root.join("bin").join("xray.exe");
+        if xray_exe.is_file() {
+            let x_path = tmp.join("runtime").join("v16-xray.json");
+            std::fs::write(&x_path, serde_json::to_vec_pretty(&xray_cfg).unwrap()).unwrap();
+            let xr_out = std::process::Command::new(&xray_exe)
+                .args(["run", "-test", "-config"])
+                .arg(&x_path)
+                .output()
+                .expect("run xray -test");
+            assert!(
+                xr_out.status.success(),
+                "xray run -test failed on v16 config: {}{}",
+                String::from_utf8_lossy(&xr_out.stdout),
+                String::from_utf8_lossy(&xr_out.stderr)
             );
         }
         let _ = std::fs::remove_dir_all(&tmp);

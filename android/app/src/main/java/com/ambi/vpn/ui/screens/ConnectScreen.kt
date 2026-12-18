@@ -163,7 +163,14 @@ fun ConnectScreen(
             )
 
             if (phase == TunnelPhase.CONNECTED && activeScenario == TrafficScenarios.BYPASS) {
-                AmbiBadge(text = "Автообход активен", tone = BadgeTone.WARN)
+                AmbiBadge(
+                    text = if (tunnelState.bypassReason == "whitelist") {
+                        "Белые списки · Автообход"
+                    } else {
+                        "Автообход активен"
+                    },
+                    tone = BadgeTone.WARN,
+                )
             }
 
             if (phase == TunnelPhase.CONNECTED) {
@@ -245,7 +252,10 @@ fun ConnectScreen(
                         (activeScenario == TrafficScenarios.BYPASS || n.role != NodeRoles.BYPASS)
                 }
             val aiName = aiNode?.displayName ?: "Автовыбор ИИ"
-            val aiMetricsText = if (aiNode != null) {
+            val aiDelayMs = snapshot.aiDelayMs
+            val aiMetricsText = if (phase == TunnelPhase.CONNECTED && aiDelayMs != null && aiDelayMs > 900L) {
+                "$aiDelayMs мс · медленно"
+            } else if (aiNode != null) {
                 buildPingSpeedLabel(snapshot, aiNode) ?: "ИИ · ${aiNode.countryCode}"
             } else {
                 "Gemini, ChatGPT"

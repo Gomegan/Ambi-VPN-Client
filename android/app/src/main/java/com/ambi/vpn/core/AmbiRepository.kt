@@ -76,6 +76,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
             val scenario = intent.getStringExtra(ServiceIpcContract.EXTRA_SCENARIO)
                 ?: _tunnelState.value.activeScenario
             val hasXray = intent.getBooleanExtra(ServiceIpcContract.EXTRA_HAS_XRAY_BRIDGE, false)
+            val bypassReason = intent.getStringExtra(ServiceIpcContract.EXTRA_BYPASS_REASON)
             val error = intent.getStringExtra(ServiceIpcContract.EXTRA_ERROR)
 
             val prevPhase = _tunnelState.value.phase
@@ -85,6 +86,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
                 upBps = upBps,
                 activeScenario = scenario,
                 hasXrayBridge = hasXray,
+                bypassReason = bypassReason,
                 lastError = error,
             )
 
@@ -352,6 +354,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
             downBps = 0L,
             upBps = 0L,
             hasXrayBridge = false,
+            bypassReason = null,
             lastError = null,
         )
         recomputeDirtyFlags()
@@ -556,6 +559,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
             subUpdateIntervalHours = 24,
             allowInsecureTls = false,
             forceTlsFragment = false,
+            tunMtu = 0,
         )
         prefs.edit().putBoolean(PREF_AUTO_CONNECT, false).apply()
         _autoConnectOnLaunch.value = false
@@ -590,6 +594,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
         subUpdateIntervalHours: Int? = null,
         allowInsecureTls: Boolean? = null,
         forceTlsFragment: Boolean? = null,
+        tunMtu: Int? = null,
     ): AppSnapshot {
         val snap = AmbiCoreBridge.updateSettings(
             directDns = directDns,
@@ -599,6 +604,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
             subUpdateIntervalHours = subUpdateIntervalHours,
             allowInsecureTls = allowInsecureTls,
             forceTlsFragment = forceTlsFragment,
+            tunMtu = tunMtu,
         )
         _snapshot.value = snap
         return snap

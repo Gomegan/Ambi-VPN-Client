@@ -852,6 +852,19 @@ private fun AmbiAppShell(
                             }.onFailure { showToast(it.message ?: "Ошибка сохранения") }
                         }
                     },
+                    onSetTunMtu = { mtu ->
+                        val dns = snapshot?.directDns ?: "77.88.8.8"
+                        scope.launch {
+                            runCatching {
+                                repository.updateSettings(directDns = dns, tunMtu = mtu ?: 0)
+                            }.onSuccess {
+                                showToast(
+                                    if (mtu == null) "TUN MTU: Авто (1280) — применится после переподключения"
+                                    else "TUN MTU: $mtu — применится после переподключения",
+                                )
+                            }.onFailure { showToast(it.message ?: "Ошибка сохранения") }
+                        }
+                    },
                     onUpdateGeoRules = {
                         if (!geoUpdating) {
                             geoUpdating = true
