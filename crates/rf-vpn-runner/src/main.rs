@@ -109,7 +109,21 @@ enum Commands {
     },
 }
 
+fn read_conflict_plan_checked(plan_path: &std::path::Path) -> Option<rf_vpn_core::conflicts::ConflictResolvePlan> {
+    if rf_vpn_core::win_util::check_ancestors_and_self_no_reparse(plan_path).is_err() {
+        return None;
+    }
+    let bytes = rf_vpn_core::win_util::read_file_no_reparse_bounded(plan_path, 32 * 1024).ok()?;
+    let _ = std::fs::remove_file(plan_path);
+    let text = String::from_utf8(bytes).ok()?;
+    serde_json::from_str::<rf_vpn_core::conflicts::ConflictResolvePlan>(
+        text.trim_start_matches('\u{feff}'),
+    )
+    .ok()
+}
+
 fn main() {
+    rf_vpn_core::win_util::set_default_dll_directories_system32();
     let cli = Cli::parse();
     if matches!(cli.command, Commands::Service) {
         if let Err(e) = service::run_windows_service() {
@@ -239,25 +253,18 @@ fn main() {
         } => {
             detach_console();
             if let Some(plan_path) = resolve_conflicts_file.as_deref() {
-                if let Ok(raw_plan) = std::fs::read_to_string(plan_path) {
-                    let _ = std::fs::remove_file(plan_path);
-                    if let Ok(plan) =
-                        serde_json::from_str::<rf_vpn_core::conflicts::ConflictResolvePlan>(
-                            raw_plan.trim_start_matches('\u{feff}'),
-                        )
-                    {
-                        let res = rf_vpn_core::conflicts::resolve_conflicts_system(
-                            &plan,
-                            &paths.bin_root,
-                        );
-                        rf_vpn_core::runner::append_runner_log(
-                            &paths,
-                            &format!(
-                                "[INFO] Устранение конфликтов перед TUN: службы={:?}, процессы={:?}, warnings={:?}",
-                                res.stopped_services, res.stopped_processes, res.warnings
-                            ),
-                        );
-                    }
+                if let Some(plan) = read_conflict_plan_checked(plan_path) {
+                    let res = rf_vpn_core::conflicts::resolve_conflicts_system(
+                        &plan,
+                        &paths.bin_root,
+                    );
+                    rf_vpn_core::runner::append_runner_log(
+                        &paths,
+                        &format!(
+                            "[INFO] Устранение конфликтов перед TUN: службы={:?}, процессы={:?}, warnings={:?}",
+                            res.stopped_services, res.stopped_processes, res.warnings
+                        ),
+                    );
                 }
             }
             run_runner_loop(
@@ -313,54 +320,46 @@ fn main() {
         Commands::Service => Ok(()),
         Commands::ResolveConflicts { plan_file } => {
             detach_console();
-            if let Ok(raw_plan) = std::fs::read_to_string(&plan_file) {
-                let _ = std::fs::remove_file(&plan_file);
-                if let Ok(plan) =
-                    serde_json::from_str::<rf_vpn_core::conflicts::ConflictResolvePlan>(
-                        raw_plan.trim_start_matches('\u{feff}'),
-                    )
-                {
-                    let res = rf_vpn_core::conflicts::resolve_conflicts_system(
-                        &plan,
-                        &paths.bin_root,
-                    );
-                    rf_vpn_core::runner::append_runner_log(
-                        &paths,
-                        &format!(
-                            "[INFO] Устранение конфликтов перед TUN: службы={:?}, процессы={:?}, warnings={:?}",
-                            res.stopped_services, res.stopped_processes, res.warnings
-                        ),
-                    );
-                }
+            if let Some(plan) = read_conflict_plan_checked(&plan_file) {
+                let res = rf_vpn_core::conflicts::resolve_conflicts_system(
+                    &plan,
+                    &paths.bin_root,
+                );
+                rf_vpn_core::runner::append_runner_log(
+                    &paths,
+                    &format!(
+                        "[INFO] Устранение конфликтов перед TUN: службы={:?}, процессы={:?}, warnings={:?}",
+                        res.stopped_services, res.stopped_processes, res.warnings
+                    ),
+                );
             }
             Ok(())
         }
         Commands::Reset => {
-            let bin_script = paths.bin_root.join("reset-network.ps1");
-            let script = if bin_script.is_file() {
-                bin_script
+            let script = paths.bin_root.join("reset-network.ps1");
+            if !script.is_file() {
+                Err(format!("Не найден скрипт сброса сети: {}", script.display()))
             } else {
-                paths.root.join("reset-network.ps1")
-            };
-            let mut cmd = Command::new(rf_vpn_core::win_util::powershell_exe_path());
-            cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                .arg(&script)
-                .arg("-UserRuntimeDir")
-                .arg(&paths.runtime_dir);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
+                let mut cmd = Command::new(rf_vpn_core::win_util::powershell_exe_path());
+                cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                    .arg(&script)
+                    .arg("-UserRuntimeDir")
+                    .arg(&paths.runtime_dir);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000);
+                }
+                cmd.status()
+                    .map_err(|e| format!("Не удалось запустить reset-network.ps1: {e}"))
+                    .and_then(|s| {
+                        if s.success() {
+                            Ok(())
+                        } else {
+                            Err(format!("reset-network.ps1 завершился с кодом {s}"))
+                        }
+                    })
             }
-            cmd.status()
-                .map_err(|e| format!("Не удалось запустить reset-network.ps1: {e}"))
-                .and_then(|s| {
-                    if s.success() {
-                        Ok(())
-                    } else {
-                        Err(format!("reset-network.ps1 завершился с кодом {s}"))
-                    }
-                })
         }
         Commands::UpdateKeygen { .. } | Commands::UpdateSign { .. } => Ok(()),
     };

@@ -281,13 +281,8 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
 }
 
 pub fn spawn_reset_network_ps1(paths: &Paths) -> Result<(), String> {
-    let candidate = paths.bin_root.join("reset-network.ps1");
-    let script = if candidate.exists() {
-        candidate
-    } else {
-        paths.root.join("reset-network.ps1")
-    };
-    if !script.exists() {
+    let script = paths.bin_root.join("reset-network.ps1");
+    if !script.is_file() {
         return Err(format!(
             "Не найден скрипт сброса сети: {}",
             script.display()

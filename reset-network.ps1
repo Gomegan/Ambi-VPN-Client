@@ -31,6 +31,15 @@ if ($env:LOCALAPPDATA -and $env:LOCALAPPDATA.Trim().Length -gt 0) {
         $CandidateRuntimeDirs.Add($installedRuntime)
     }
 }
+try {
+    $curSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($curSid -and $env:ProgramData -and $env:ProgramData.Trim().Length -gt 0) {
+        $svcStateDir = Join-Path $env:ProgramData "Ambi\service-runtime\state\$curSid"
+        if (-not ($CandidateRuntimeDirs -contains $svcStateDir)) {
+            $CandidateRuntimeDirs.Add($svcStateDir)
+        }
+    }
+} catch {}
 
 function Test-IsAdmin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -53,6 +62,10 @@ function Get-KnownAmbiProxyServers {
                 if ($ctrl.mixed_port) {
                     [void]$servers.Add("127.0.0.1:$($ctrl.mixed_port)")
                     [void]$servers.Add("localhost:$($ctrl.mixed_port)")
+                }
+                if ($ctrl.sysproxy_port) {
+                    [void]$servers.Add("127.0.0.1:$($ctrl.sysproxy_port)")
+                    [void]$servers.Add("localhost:$($ctrl.sysproxy_port)")
                 }
             } catch {}
         }
@@ -121,7 +134,8 @@ function Reset-CurrentUserProxy {
     Write-Host "  -> Обнаружен системный прокси Ambi: ProxyEnable=$proxyEnabled, ProxyServer='$proxyServer'" -ForegroundColor Yellow
     if (-not $IsDryRun) {
         $backupInfo = Find-ProxyBackup
-        if ($backupInfo -and $backupInfo.Data) {
+        $backupMatchesCurrent = $backupInfo -and $backupInfo.Data -and $backupInfo.Data.applied_server -and ($backupInfo.Data.applied_server.Trim() -ieq $proxyServer)
+        if ($backupMatchesCurrent) {
             $b = $backupInfo.Data
             $prevEnable = if ($b.prev_enabled) { 1 } else { 0 }
             Set-ItemProperty -Path $inetKey -Name 'ProxyEnable' -Value $prevEnable -Type DWord -ErrorAction SilentlyContinue
@@ -202,8 +216,9 @@ if (-not $DryRun -and -not $NoElevate -and -not (Test-IsAdmin)) {
     }
     try {
         $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        if (-not (Test-Path $psExe)) {
-            $psExe = 'powershell.exe'
+        if (-not (Test-Path -LiteralPath $psExe)) {
+            Write-Host "[Ambi] Не найден системный powershell.exe: $psExe" -ForegroundColor Red
+            exit 1
         }
         $startParams = @{
             FilePath     = $psExe

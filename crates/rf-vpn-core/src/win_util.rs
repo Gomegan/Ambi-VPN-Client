@@ -11,24 +11,33 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    GetNamedSecurityInfoW, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    CreateWellKnownSid, EqualSid, GetSecurityDescriptorDacl, GetTokenInformation, TokenGroups,
-    TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER,
+    CreateWellKnownSid, EqualSid, GetSecurityDescriptorDacl, GetSidSubAuthority,
+    GetSidSubAuthorityCount, GetTokenInformation, RevertToSelf, TokenGroups,
+    TokenIntegrityLevel, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL,
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    CreateFileW, GetFileInformationByHandle, MoveFileExW, ReadFile, BY_HANDLE_FILE_INFORMATION,
+    FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
+};
+use windows::Win32::System::LibraryLoader::{
+    SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::System::Pipes::{
     GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, GetNamedPipeServerSessionId,
+    ImpersonateNamedPipeClient,
 };
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 #[link(name = "kernel32")]
@@ -36,11 +45,46 @@ extern "system" {
     fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
 }
 
-pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+pub fn process_session_id(pid: u32) -> Option<u32> {
+    let mut sid = 0u32;
+    let ok = unsafe { ProcessIdToSessionId(pid, &mut sid) };
+    if ok != 0 {
+        Some(sid)
+    } else {
+        None
+    }
+}
 
-/// Restricted SDDL for privileged service runtime directories:
-/// Protected DACL granting Full Control only to LocalSystem (SY) and Built-in Administrators (BA).
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+const READ_CONTROL_FLAG: u32 = 0x0002_0000;
+const WRITE_DAC_FLAG: u32 = 0x0004_0000;
+
+/// Restricted SDDL for privileged service runtime directories (SYSTEM + Administrators only).
 pub const SERVICE_RUNTIME_SDDL: &str = "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)";
+/// Non-inheriting traverse + read-attributes for Builtin Users on parent directories so
+/// each user can read only their own `state\<user-sid>\` directory without write/delete rights.
+const SERVICE_PARENT_TRAVERSE_SDDL: &str = "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;;0x1200a9;;;BU)";
+
+/// Restricts default DLL search order to `System32` (prevents DLL side-loading from cwd/temp).
+pub fn set_default_dll_directories_system32() {
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+pub fn is_valid_sid_string(sid: &str) -> bool {
+    let mut parts = sid.split('-');
+    if parts.next() != Some("S") || parts.next() != Some("1") {
+        return false;
+    }
+    let rest: Vec<&str> = parts.collect();
+    !rest.is_empty()
+        && rest.len() <= 16
+        && rest
+            .iter()
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
     OsString::from(s)
@@ -228,6 +272,173 @@ pub struct PipeClientIdentity {
     pub session_id: u32,
     pub sid: String,
     pub is_privileged: bool,
+    pub image_path: Option<String>,
+}
+
+unsafe fn token_integrity_rid(token: HANDLE) -> Result<u32, String> {
+    let mut needed = 0u32;
+    let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+    if needed == 0 {
+        return Err("Не удалось определить уровень целостности клиента".to_string());
+    }
+    let mut buf = vec![0u8; needed as usize];
+    GetTokenInformation(
+        token,
+        TokenIntegrityLevel,
+        Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+        needed,
+        &mut needed,
+    )
+    .map_err(|e| format!("GetTokenInformation(TokenIntegrityLevel) failed: {e}"))?;
+    let tml = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+    let count_ptr = GetSidSubAuthorityCount(tml.Label.Sid);
+    if count_ptr.is_null() || *count_ptr == 0 {
+        return Err("Некорректный Integrity SID клиента".to_string());
+    }
+    let last_idx = (*count_ptr - 1) as u32;
+    let rid_ptr = GetSidSubAuthority(tml.Label.Sid, last_idx);
+    if rid_ptr.is_null() {
+        return Err("Некорректный Integrity RID клиента".to_string());
+    }
+    Ok(*rid_ptr)
+}
+
+/// Returns the string SID of the current process token (used to locate per-user service state).
+pub fn current_process_sid_string() -> Result<String, String> {
+    unsafe {
+        let mut token_h = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_h)
+            .map_err(|e| format!("OpenProcessToken(current) failed: {e}"))?;
+        let _tok_guard = OwnedHandle(token_h);
+
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token_h, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            return Err("Не удалось определить SID текущего пользователя".to_string());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        GetTokenInformation(
+            token_h,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            needed,
+            &mut needed,
+        )
+        .map_err(|e| format!("GetTokenInformation(TokenUser) failed: {e}"))?;
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let sid = sid_to_string(tu.User.Sid)?;
+        if !is_valid_sid_string(&sid) {
+            return Err("Получен некорректный SID".to_string());
+        }
+        Ok(sid)
+    }
+}
+
+pub fn program_data_ambi_root() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("Ambi")
+}
+
+/// Returns `%ProgramData%\Ambi\service-runtime\state\<current-sid>` for reading `AmbiService`'s
+/// read-only `control.json` and logs from an unelevated client process.
+pub fn current_user_service_state_dir() -> Option<PathBuf> {
+    let sid = current_process_sid_string().ok()?;
+    Some(
+        program_data_ambi_root()
+            .join("service-runtime")
+            .join("state")
+            .join(sid),
+    )
+}
+
+/// RAII guard for named-pipe client impersonation inside `AmbiService`.
+/// Panics if `RevertToSelf` ever fails so a LocalSystem service never continues impersonating.
+pub struct ImpersonationGuard;
+
+impl ImpersonationGuard {
+    pub fn impersonate_pipe_client(pipe_handle: HANDLE) -> Result<Self, String> {
+        unsafe {
+            ImpersonateNamedPipeClient(pipe_handle)
+                .map_err(|e| format!("ImpersonateNamedPipeClient failed: {e}"))?;
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for ImpersonationGuard {
+    fn drop(&mut self) {
+        unsafe {
+            assert!(
+                RevertToSelf().is_ok(),
+                "FATAL: RevertToSelf failed in AmbiService"
+            );
+        }
+    }
+}
+
+/// Opens a regular file without following symlinks/junctions (`FILE_FLAG_OPEN_REPARSE_POINT`),
+/// verifies size bounds on the pinned handle, and reads up to `max_bytes`.
+pub fn read_file_no_reparse_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let path_w = to_wide_null(&path.to_string_lossy());
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path_w.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        .map_err(|e| format!("Не удалось открыть {}: {e}", path.display()))?
+    };
+    let guard = OwnedHandle(handle);
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe {
+        GetFileInformationByHandle(guard.0, &mut info)
+            .map_err(|e| format!("GetFileInformationByHandle failed ({}): {e}", path.display()))?;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(format!(
+            "Файл не должен быть симлинком/junction: {}",
+            path.display()
+        ));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return Err(format!("Ожидался обычный файл, а не каталог: {}", path.display()));
+    }
+    let size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+    if size > max_bytes {
+        return Err(format!(
+            "Файл {} превышает лимит размера ({max_bytes} Б)",
+            path.display()
+        ));
+    }
+
+    let mut out = Vec::with_capacity(size.min(64 * 1024) as usize);
+    let mut chunk = [0u8; 8192];
+    loop {
+        let mut read_bytes = 0u32;
+        let ok = unsafe { ReadFile(guard.0, Some(&mut chunk), Some(&mut read_bytes), None) };
+        if let Err(e) = ok {
+            return Err(format!("Ошибка чтения {}: {e}", path.display()));
+        }
+        if read_bytes == 0 {
+            break;
+        }
+        if (out.len() as u64).saturating_add(read_bytes as u64) > max_bytes {
+            return Err(format!(
+                "Файл {} превысил лимит размера ({max_bytes} Б)",
+                path.display()
+            ));
+        }
+        out.extend_from_slice(&chunk[..read_bytes as usize]);
+    }
+    Ok(out)
 }
 
 unsafe fn token_is_system_or_admin(token: HANDLE) -> bool {
@@ -348,13 +559,24 @@ pub fn get_pipe_client_identity(pipe_handle: HANDLE) -> Result<PipeClientIdentit
         .map_err(|e| format!("GetTokenInformation(TokenUser) failed: {e}"))?;
         let tu = &*(buf.as_ptr() as *const TOKEN_USER);
         let sid = sid_to_string(tu.User.Sid)?;
+        if !is_valid_sid_string(&sid) {
+            return Err("Некорректный SID клиента".to_string());
+        }
         let is_privileged = token_is_system_or_admin(token_h);
+        let integrity_rid = token_integrity_rid(token_h)?;
+        if !is_privileged && integrity_rid < SECURITY_MANDATORY_MEDIUM_RID {
+            return Err(format!(
+                "Отклонено подключение от процесса с пониженным уровнем целостности (RID 0x{integrity_rid:x})"
+            ));
+        }
+        let image_path = query_process_image_path_handle(proc_h);
 
         Ok(PipeClientIdentity {
             pid,
             session_id,
             sid,
             is_privileged,
+            image_path,
         })
     }
 }
@@ -439,11 +661,37 @@ pub fn verify_path_owner_for_client(path: &Path, client: &PipeClientIdentity) ->
     Ok(())
 }
 
-/// Applies a protected SYSTEM + Administrators-only DACL to `dir`.
-pub fn apply_service_only_acl(dir: &Path) -> Result<(), String> {
-    let sddl_w = to_wide_null(SERVICE_RUNTIME_SDDL);
+/// Applies a protected SDDL DACL directly onto a pinned directory handle opened with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, eliminating path-swap TOCTOU races.
+pub fn apply_protected_sddl_to_dir(dir: &Path, sddl: &str) -> Result<(), String> {
+    let sddl_w = to_wide_null(sddl);
     let path_w = to_wide_null(&dir.to_string_lossy());
     unsafe {
+        let handle = CreateFileW(
+            PCWSTR(path_w.as_ptr()),
+            FILE_ACCESS_RIGHTS(READ_CONTROL_FLAG | WRITE_DAC_FLAG).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        .map_err(|e| format!("Не удалось открыть {} для настройки ACL: {e}", dir.display()))?;
+        let guard = OwnedHandle(handle);
+
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        GetFileInformationByHandle(guard.0, &mut info)
+            .map_err(|e| format!("GetFileInformationByHandle failed ({}): {e}", dir.display()))?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "Каталог не должен быть симлинком/junction: {}",
+                dir.display()
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
+            return Err(format!("Путь не является каталогом: {}", dir.display()));
+        }
+
         let mut sd = PSECURITY_DESCRIPTOR::default();
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             PCWSTR(sddl_w.as_ptr()),
@@ -463,12 +711,12 @@ pub fn apply_service_only_acl(dir: &Path) -> Result<(), String> {
             return Err("Отсутствует DACL в защищённом дескрипторе".to_string());
         }
 
-        let rc = SetNamedSecurityInfoW(
-            PCWSTR(path_w.as_ptr()),
+        let rc = SetSecurityInfo(
+            guard.0,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            PSID(null_mut()),
-            PSID(null_mut()),
+            None,
+            None,
             Some(dacl),
             None,
         );
@@ -484,22 +732,68 @@ pub fn apply_service_only_acl(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Applies a protected SYSTEM + Administrators-only DACL to `dir`.
+pub fn apply_service_only_acl(dir: &Path) -> Result<(), String> {
+    apply_protected_sddl_to_dir(dir, SERVICE_RUNTIME_SDDL)
+}
+
+fn ensure_dir_with_sddl(dir: &Path, sddl: &str) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Не удалось создать {}: {e}", dir.display()))?;
+    check_ancestors_and_self_no_reparse(dir)?;
+    apply_protected_sddl_to_dir(dir, sddl)
+}
+
+/// Creates and secures per-SID isolated directories under `%ProgramData%\Ambi\service-runtime`:
+/// - `configs\<sid>` (and `rules\`): SYSTEM + Administrators Full Control only (no user access)
+/// - `state\<sid>`: SYSTEM + Administrators Full Control, `<sid>` Read-only (control.json & logs)
+pub fn ensure_secure_service_user_dirs(client_sid: &str) -> Result<(PathBuf, PathBuf), String> {
+    if !is_valid_sid_string(client_sid) {
+        return Err("Некорректный SID клиента для service-runtime".to_string());
+    }
+    let ambi_dir = program_data_ambi_root();
+    let runtime_dir = ambi_dir.join("service-runtime");
+    let configs_root = runtime_dir.join("configs");
+    let configs_user = configs_root.join(client_sid);
+    let configs_rules = configs_user.join("rules");
+    let state_root = runtime_dir.join("state");
+    let state_user = state_root.join(client_sid);
+
+    ensure_dir_with_sddl(&ambi_dir, SERVICE_PARENT_TRAVERSE_SDDL)?;
+    ensure_dir_with_sddl(&runtime_dir, SERVICE_PARENT_TRAVERSE_SDDL)?;
+    ensure_dir_with_sddl(&configs_root, SERVICE_RUNTIME_SDDL)?;
+    ensure_dir_with_sddl(&configs_user, SERVICE_RUNTIME_SDDL)?;
+    ensure_dir_with_sddl(&configs_rules, SERVICE_RUNTIME_SDDL)?;
+    ensure_dir_with_sddl(&state_root, SERVICE_PARENT_TRAVERSE_SDDL)?;
+
+    let user_state_sddl = format!("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GR;;;{client_sid})");
+    ensure_dir_with_sddl(&state_user, &user_state_sddl)?;
+    Ok((configs_user, state_user))
+}
+
 /// Creates and secures `%ProgramData%\Ambi\service-runtime` for privileged `AmbiService` configs/rules.
 pub fn ensure_secure_service_runtime_dir() -> Result<PathBuf, String> {
-    let base = std::env::var_os("ProgramData")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    let ambi_dir = base.join("Ambi");
+    let ambi_dir = program_data_ambi_root();
     let runtime_dir = ambi_dir.join("service-runtime");
-    fs::create_dir_all(&runtime_dir)
-        .map_err(|e| format!("Не удалось создать {}: {e}", runtime_dir.display()))?;
-    check_ancestors_and_self_no_reparse(&runtime_dir)?;
-    apply_service_only_acl(&runtime_dir)?;
     let rules_dir = runtime_dir.join("rules");
-    fs::create_dir_all(&rules_dir)
-        .map_err(|e| format!("Не удалось создать {}: {e}", rules_dir.display()))?;
-    check_ancestors_and_self_no_reparse(&rules_dir)?;
-    apply_service_only_acl(&rules_dir)?;
+    ensure_dir_with_sddl(&ambi_dir, SERVICE_PARENT_TRAVERSE_SDDL)?;
+    ensure_dir_with_sddl(&runtime_dir, SERVICE_PARENT_TRAVERSE_SDDL)?;
+    ensure_dir_with_sddl(&rules_dir, SERVICE_RUNTIME_SDDL)?;
     Ok(runtime_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_windows_sid_strings_strictly() {
+        assert!(is_valid_sid_string("S-1-5-21-123456789-987654321-111111111-1001"));
+        assert!(is_valid_sid_string("S-1-5-18"));
+        assert!(!is_valid_sid_string(""));
+        assert!(!is_valid_sid_string("../S-1-5-18"));
+        assert!(!is_valid_sid_string("S-1-5-21\\evil"));
+        assert!(!is_valid_sid_string("S-2-5-18"));
+        assert!(!is_valid_sid_string("S-1-5-abc"));
+    }
 }

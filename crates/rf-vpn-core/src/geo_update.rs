@@ -97,7 +97,15 @@ pub fn write_validated_srs_atomic(target: &Path, bytes: &[u8]) -> Result<(), Str
             .map_err(|e| format!("Не удалось создать папку правил {}: {e}", parent.display()))?;
     }
 
-    let tmp = target.with_extension("srs.tmp");
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("rules.srs");
+    let tmp = target.with_file_name(format!(
+        "{base_name}.tmp.{}.{}",
+        std::process::id(),
+        crate::singbox_gen::random_hex(4)
+    ));
     fs::write(&tmp, bytes)
         .map_err(|e| format!("Ошибка записи временного файла {}: {e}", tmp.display()))?;
 
@@ -176,7 +184,9 @@ async fn download_srs_once(
         let proxy = crate::http_safe::build_local_socks_proxy(auth)?;
         builder = builder.proxy(proxy);
     } else {
-        builder = builder.no_proxy();
+        builder = builder
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(crate::http_safe::PublicIpOnlyResolver));
     }
 
     let client = builder

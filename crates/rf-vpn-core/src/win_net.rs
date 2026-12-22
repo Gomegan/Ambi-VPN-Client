@@ -9,7 +9,9 @@ use std::process::Child;
 use std::ptr::{null, null_mut};
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_MORE_DATA, HANDLE, WAIT_TIMEOUT,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetAdaptersAddresses, GetBestRoute2, GetIpForwardTable2,
     GAA_FLAG_INCLUDE_GATEWAYS, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
@@ -300,13 +302,24 @@ fn detect_nic_has_global_ipv6(if_idx: u32) -> bool {
         if best_row.InterfaceIndex != if_idx || best_src.si_family != AF_INET6 {
             return false;
         }
+        if best_row.DestinationPrefix.PrefixLength != 0 || best_row.Loopback.as_bool() {
+            return false;
+        }
+        // Reject MIB_IPPROTO_LOCAL (2) pseudo-routes; permit real gatewayed or point-to-point IPv6 default routes.
+        if best_row.Protocol.0 == 2 {
+            return false;
+        }
+        let next_hop = std::net::Ipv6Addr::from(best_row.NextHop.Ipv6.sin6_addr.u.Byte);
+        if next_hop.is_loopback() {
+            return false;
+        }
         let src_bytes = best_src.Ipv6.sin6_addr.u.Byte;
         let ip = std::net::Ipv6Addr::from(src_bytes);
-        !ip.is_unspecified()
+        // Require global unicast IPv6 (2000::/3), excluding loopback, ULA, and link-local.
+        (src_bytes[0] & 0xe0) == 0x20
+            && !ip.is_unspecified()
             && !ip.is_loopback()
             && !ip.is_multicast()
-            && (src_bytes[0] & 0xfe) != 0xfc // not ULA fc00::/7
-            && !(src_bytes[0] == 0xfe && (src_bytes[1] & 0xc0) == 0x80) // not link-local fe80::/10
     }
 }
 
@@ -451,20 +464,32 @@ pub struct WinInetProxyBackup {
 
 fn read_reg_sz(hkey: HKEY, name: &str) -> Option<String> {
     let wname = to_wide_null(name);
-    let mut buf: Vec<u16> = vec![0; 1024];
+    let mut buf: Vec<u16> = vec![0; 512];
     let mut byte_size: u32 = (buf.len() * 2) as u32;
     let mut str_type = REG_SZ;
     unsafe {
-        if RegQueryValueExW(
+        let mut status = RegQueryValueExW(
             hkey,
             PCWSTR(wname.as_ptr()),
             None,
             Some(&mut str_type),
             Some(buf.as_mut_ptr() as *mut u8),
             Some(&mut byte_size),
-        )
-        .is_ok()
-        {
+        );
+        if status == ERROR_MORE_DATA && byte_size > 0 && byte_size <= 64 * 1024 {
+            let needed_u16 = (byte_size as usize).div_ceil(2).max(1);
+            buf.resize(needed_u16, 0);
+            byte_size = (buf.len() * 2) as u32;
+            status = RegQueryValueExW(
+                hkey,
+                PCWSTR(wname.as_ptr()),
+                None,
+                Some(&mut str_type),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut byte_size),
+            );
+        }
+        if status.is_ok() {
             let chars = (byte_size as usize) / 2;
             let trimmed: Vec<u16> = buf[..chars.min(buf.len())]
                 .iter()
@@ -517,10 +542,10 @@ pub fn read_system_proxy_backup_snapshot(applied_server: &str) -> WinInetProxyBa
 
 pub fn set_system_proxy_with_backup(runtime_dir: &Path, host_port: &str) -> Result<(), String> {
     let backup_path = runtime_dir.join("proxy-backup.json");
-    if !backup_path.exists() {
+    if !backup_path.is_file() {
         let snap = read_system_proxy_backup_snapshot(host_port);
         if let Ok(text) = serde_json::to_string_pretty(&snap) {
-            let _ = std::fs::write(&backup_path, text.as_bytes());
+            let _ = crate::store::atomic_write_with_retry(&backup_path, text.as_bytes());
         }
     }
     set_system_proxy(host_port)
@@ -531,8 +556,18 @@ pub fn restore_or_clear_system_proxy(runtime_dir: &Path) -> Result<(), String> {
     let backup = std::fs::read_to_string(&backup_path)
         .ok()
         .and_then(|s| serde_json::from_str::<WinInetProxyBackup>(&s).ok());
+    let (cur_on, cur_srv) = get_system_proxy_status();
     let res = if let Some(b) = backup {
-        restore_system_proxy_snapshot(&b)
+        if !b.applied_server.is_empty()
+            && cur_on
+            && !cur_srv.trim().is_empty()
+            && !cur_srv.trim().eq_ignore_ascii_case(b.applied_server.trim())
+        {
+            // Another app changed the system proxy after Ambi enabled it: keep user's new proxy untouched.
+            Ok(())
+        } else {
+            restore_system_proxy_snapshot(&b)
+        }
     } else {
         clear_system_proxy()
     };
@@ -709,12 +744,13 @@ pub fn get_system_proxy_status() -> (bool, String) {
 /// - When running unelevated, uses native `ShellExecuteW("open")` without `cmd.exe` fallback
 ///   (avoids `&` command splitting on query parameters).
 /// - When running elevated, uses `%SystemRoot%\explorer.exe` so the browser stays unelevated.
-pub fn open_url_smart(url: &str, log_path: Option<&Path>) {
+pub fn open_url_smart(url: &str, log_path: Option<&Path>) -> Result<(), String> {
     let trimmed = url.trim();
     let low = trimmed.to_ascii_lowercase();
     if !(low.starts_with("http://") || low.starts_with("https://")) {
-        append_win_log(log_path, "[WARN] Отклонён небезопасный URL в open_url_smart");
-        return;
+        let msg = "Отклонён небезопасный URL (разрешены только http/https)".to_string();
+        append_win_log(log_path, &format!("[WARN] {msg}"));
+        return Err(msg);
     }
 
     if is_elevated() {
@@ -725,10 +761,11 @@ pub fn open_url_smart(url: &str, log_path: Option<&Path>) {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        if let Err(e) = cmd.spawn() {
-            append_win_log(log_path, &format!("[WARN] explorer.exe failed: {e}"));
-        }
-        return;
+        return cmd.spawn().map(|_| ()).map_err(|e| {
+            let msg = format!("Не удалось открыть ссылку через explorer.exe: {e}");
+            append_win_log(log_path, &format!("[WARN] {msg}"));
+            msg
+        });
     }
 
     let verb = to_wide_null("open");
@@ -744,18 +781,18 @@ pub fn open_url_smart(url: &str, log_path: Option<&Path>) {
         )
     };
     if (hinst.0 as isize) <= 32 {
-        append_win_log(
-            log_path,
-            &format!(
-                "[WARN] ShellExecuteW(\"open\", <url>) returned code {}",
-                hinst.0 as isize
-            ),
+        let msg = format!(
+            "Не удалось открыть ссылку в браузере (код {})",
+            hinst.0 as isize
         );
+        append_win_log(log_path, &format!("[WARN] ShellExecuteW(\"open\", <url>) returned code {}", hinst.0 as isize));
+        return Err(msg);
     }
+    Ok(())
 }
 
 pub fn open_url_unelevated(url: &str) {
-    open_url_smart(url, None);
+    let _ = open_url_smart(url, None);
 }
 
 fn append_win_log(log_path: Option<&Path>, line: &str) {

@@ -40,7 +40,7 @@ fn clear_active_system_proxy_best_effort() {
 }
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> windows::Win32::Foundation::BOOL {
-    if PROXY_ACTIVE.load(Ordering::SeqCst) {
+    if PROXY_ACTIVE.swap(false, Ordering::SeqCst) {
         clear_active_system_proxy_best_effort();
     }
     CONSOLE_STOP.store(true, Ordering::SeqCst);
@@ -198,7 +198,17 @@ impl Paths {
         Self::resolve_with_data_dir(None)
     }
 
-    pub fn resolve_for_service(service_bin_root: &Path, data_dir: &Path) -> Result<Self, String> {
+    /// Resolves isolated per-user paths for `AmbiService` (`LocalSystem`).
+    /// Security: NEVER creates or writes anything under user-writable `data_dir`!
+    /// - Secret configs, `clash-secret.txt`, `scan-cache.json`, and staged rule-sets go into
+    ///   `%ProgramData%\Ambi\service-runtime\configs\<client_sid>\` (SYSTEM + Admins only).
+    /// - `control.json` and logs go into `%ProgramData%\Ambi\service-runtime\state\<client_sid>\`
+    ///   (SYSTEM + Admins write, `<client_sid>` read-only).
+    pub fn resolve_for_service(
+        service_bin_root: &Path,
+        data_dir: &Path,
+        client_sid: &str,
+    ) -> Result<Self, String> {
         let bin_root = std::path::absolute(service_bin_root)
             .map_err(|e| format!("service bin_root failed: {e}"))?;
         crate::win_util::check_ancestors_and_self_no_reparse(&bin_root)?;
@@ -207,40 +217,27 @@ impl Paths {
         }
         let root = std::path::absolute(data_dir)
             .map_err(|e| format!("service data_dir failed: {e}"))?;
-        if root != bin_root {
-            seed_rules_dir_if_needed(&bin_root.join("rules"), &root.join("rules"));
-        }
-
-        let runtime_dir = root.join("runtime");
         let data_sub = root.join("data");
-        fs::create_dir_all(&runtime_dir)
-            .map_err(|e| format!("Не удалось создать runtime: {e}"))?;
-        fs::create_dir_all(&data_sub)
-            .map_err(|e| format!("Не удалось создать data: {e}"))?;
-        let _ = crate::win_util::check_optional_path_no_reparse(&runtime_dir)?;
-
-        // Isolate privileged service configs & rule-sets into SYSTEM/Administrators-only %ProgramData%\Ambi\service-runtime
-        // so user-writable data_dir cannot race sing-box.json/xray.json or plant rule symlinks.
-        let secure_dir = crate::win_util::ensure_secure_service_runtime_dir()?;
-        let service_rules_dir = secure_dir.join("rules");
-        stage_service_rules(&bin_root.join("rules"), &root.join("rules"), &service_rules_dir, false)?;
+        let (configs_dir, state_dir) =
+            crate::win_util::ensure_secure_service_user_dirs(client_sid)?;
+        let service_rules_dir = configs_dir.join("rules");
 
         Ok(Self {
             ui_dir: bin_root.join("ui"),
             bin_singbox: bin_root.join("bin").join("sing-box.exe"),
             bin_xray: bin_root.join("bin").join("xray.exe"),
-            singbox_cfg: secure_dir.join("sing-box.json"),
-            xray_cfg: secure_dir.join("xray.json"),
-            pending_meta: secure_dir.join("pending-meta.json"),
-            control_file: runtime_dir.join("control.json"),
-            singbox_log: runtime_dir.join("sing-box.log"),
-            xray_log: runtime_dir.join("xray.log"),
-            runner_log: runtime_dir.join("runner.log"),
-            tray_log: runtime_dir.join("tray.log"),
+            singbox_cfg: configs_dir.join("sing-box.json"),
+            xray_cfg: configs_dir.join("xray.json"),
+            pending_meta: configs_dir.join("pending-meta.json"),
+            control_file: state_dir.join("control.json"),
+            singbox_log: state_dir.join("sing-box.log"),
+            xray_log: state_dir.join("xray.log"),
+            runner_log: state_dir.join("runner.log"),
+            tray_log: state_dir.join("tray.log"),
             default_input: bin_root.join("templates").join("sample-nodes.txt"),
             state_file: data_sub.join("state.json"),
             bin_root,
-            runtime_dir,
+            runtime_dir: configs_dir,
             data_dir: data_sub,
             rules_dir: service_rules_dir,
             root,
@@ -319,8 +316,42 @@ const SERVICE_RULE_FILES_JSON: &[&str] = &[
     "user-block.json",
 ];
 
+/// Writes pre-read, validated rule bytes (`*.srs` or `user-*.json`) into `AmbiService`'s
+/// isolated SYSTEM-only `rules/` directory atomically.
+pub fn write_staged_service_rule_bytes(
+    dst_rules_dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    is_srs: bool,
+) -> Result<(), String> {
+    if is_srs {
+        crate::geo_update::validate_srs_bytes(bytes)?;
+    } else {
+        let v: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|e| format!("Некорректный JSON правил {file_name}: {e}"))?;
+        if !v.is_object() {
+            return Err(format!("Ожидался JSON-объект в {file_name}"));
+        }
+    }
+    fs::create_dir_all(dst_rules_dir)
+        .map_err(|e| format!("Не удалось создать служебную папку правил: {e}"))?;
+    let dst = dst_rules_dir.join(file_name);
+    let tmp = dst_rules_dir.join(format!(
+        "{file_name}.tmp.{}.{}",
+        std::process::id(),
+        random_hex(4)
+    ));
+    fs::write(&tmp, bytes)
+        .map_err(|e| format!("Не удалось записать {}: {e}", tmp.display()))?;
+    crate::win_util::atomic_replace_file(&tmp, &dst).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    Ok(())
+}
+
 /// Safely copies validated rule files (`.srs` and `user-*.json`) into `AmbiService`'s isolated
 /// SYSTEM-only runtime directory without following symlinks/junctions.
+#[allow(dead_code)]
 pub fn stage_service_rules(
     bin_rules_dir: &Path,
     user_rules_dir: &Path,
@@ -726,9 +757,12 @@ pub fn detect_core_versions(paths: &Paths) -> CoreVersions {
     CoreVersions { singbox, xray }
 }
 
-pub fn read_active_control(paths: &Paths) -> Option<ControlInfo> {
-    let raw = fs::read_to_string(&paths.control_file).ok()?;
+fn read_control_file_if_live(path: &Path, require_service: bool) -> Option<ControlInfo> {
+    let raw = fs::read_to_string(path).ok()?;
     let info: ControlInfo = serde_json::from_str(&raw).ok()?;
+    if require_service && !info.managed_by_service {
+        return None;
+    }
     if is_pid_alive(info.pid) {
         // Guard against PID reuse: if we can inspect the process image path, verify it is
         // actually `rf-vpn-runner.exe`; if access is denied (SYSTEM/elevated), confirm IPC port listens.
@@ -757,6 +791,22 @@ pub fn read_active_control(paths: &Paths) -> Option<ControlInfo> {
     None
 }
 
+pub fn read_active_control(paths: &Paths) -> Option<ControlInfo> {
+    if let Some(info) = read_control_file_if_live(&paths.control_file, false) {
+        return Some(info);
+    }
+    // Check read-only per-SID service state dir when running under `AmbiService`.
+    if let Some(svc_state_dir) = crate::win_util::current_user_service_state_dir() {
+        let svc_ctrl = svc_state_dir.join("control.json");
+        if svc_ctrl != paths.control_file {
+            if let Some(info) = read_control_file_if_live(&svc_ctrl, true) {
+                return Some(info);
+            }
+        }
+    }
+    None
+}
+
 pub fn read_active_vpn_control(paths: &Paths) -> Option<ControlInfo> {
     read_active_control(paths).filter(|info| !info.scan_only)
 }
@@ -765,9 +815,13 @@ pub fn stop_active(paths: &Paths) -> Result<(), String> {
     if let Some(ctrl) = read_active_control(paths) {
         if ctrl.managed_by_service {
             crate::service_ipc::service_stop_tun(paths)?;
+            let svc_ctrl_path = crate::win_util::current_user_service_state_dir()
+                .map(|d| d.join("control.json"));
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(3) {
-                if !paths.control_file.exists() {
+                let still_exists = paths.control_file.exists()
+                    || svc_ctrl_path.as_ref().is_some_and(|p| p.exists());
+                if !still_exists {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(80));
@@ -870,7 +924,7 @@ fn start_background_inner(
             .parse()
             .unwrap_or(std::net::Ipv4Addr::new(77, 88, 8, 8));
         let mut args = format!(
-            "--data-dir \"{}\" runner --mode tun --stack {} --dns \"{}\" --skip-gen --owner-pid {}",
+            "--data-dir \"{}\" runner --mode tun --stack {} --dns \"{}\" --owner-pid {}",
             data_dir_arg, stack_arg, safe_dns, gui_pid
         );
         if let Some(plan_path) = resolve_plan_file {
@@ -1009,7 +1063,7 @@ pub fn start_orchestrated(
             .parse()
             .unwrap_or(std::net::Ipv4Addr::new(77, 88, 8, 8));
         let mut args = format!(
-            "--data-dir \"{}\" runner --mode tun --stack {} --dns \"{}\" --skip-gen",
+            "--data-dir \"{}\" runner --mode tun --stack {} --dns \"{}\"",
             data_dir_arg, stack_arg, safe_dns
         );
         if let Some(p) = input_path {
@@ -1171,7 +1225,7 @@ impl ShutdownListenerGuard {
             ) -> LRESULT {
                 match msg {
                     WM_QUERYENDSESSION => {
-                        if PROXY_ACTIVE.load(Ordering::SeqCst) {
+                        if PROXY_ACTIVE.swap(false, Ordering::SeqCst) {
                             clear_active_system_proxy_best_effort();
                         }
                         CONSOLE_STOP.store(true, Ordering::SeqCst);
@@ -1179,7 +1233,7 @@ impl ShutdownListenerGuard {
                     }
                     WM_ENDSESSION => {
                         if wparam.0 != 0 {
-                            if PROXY_ACTIVE.load(Ordering::SeqCst) {
+                            if PROXY_ACTIVE.swap(false, Ordering::SeqCst) {
                                 clear_active_system_proxy_best_effort();
                             }
                             CONSOLE_STOP.store(true, Ordering::SeqCst);
@@ -1362,27 +1416,33 @@ fn spawn_core_children(
     Ok(children)
 }
 
-/// Requests graceful shutdown (`CTRL_BREAK_EVENT`) so `sing-box` cleans up TUN routes/adapter,
-/// falling back to `TerminateProcess` (`ch.kill()`) after 1.2s.
+/// Requests graceful shutdown (`CTRL_BREAK_EVENT`) only when attached to a console window;
+/// headless runners (`CREATE_NO_WINDOW` + `FreeConsole`) terminate children directly without
+/// burning 1.2s waiting on a console event that always fails.
 fn shutdown_core_children(mut children: Vec<(&'static str, Child)>) {
-    use windows::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+    use windows::Win32::System::Console::{
+        GenerateConsoleCtrlEvent, GetConsoleWindow, CTRL_BREAK_EVENT,
+    };
 
     // Stop sing-box first (reverse order of spawn) so TUN tears down cleanly before xray exits.
     children.reverse();
-    for (_, ch) in &children {
-        unsafe {
-            let _ = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, ch.id());
+    let has_console = unsafe { !GetConsoleWindow().0.is_null() };
+    if has_console {
+        for (_, ch) in &children {
+            unsafe {
+                let _ = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, ch.id());
+            }
         }
-    }
-    let deadline = Instant::now() + Duration::from_millis(1200);
-    while Instant::now() < deadline {
-        let all_done = children
-            .iter_mut()
-            .all(|(_, ch)| matches!(ch.try_wait(), Ok(Some(_))));
-        if all_done {
-            return;
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline {
+            let all_done = children
+                .iter_mut()
+                .all(|(_, ch)| matches!(ch.try_wait(), Ok(Some(_))));
+            if all_done {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
     for (_, mut ch) in children {
         if matches!(ch.try_wait(), Ok(None)) {
@@ -1419,27 +1479,6 @@ fn run_runner_inner(
         None => None,
     };
 
-    if mode == AppMode::Tun && input_path.is_none() {
-        let mut st = load_state(paths);
-        st.mode = AppMode::Tun;
-        st.stack = stack;
-        st.direct_dns = direct_dns_ip.to_string();
-        match crate::service_ipc::try_service_start_tun(paths, &st) {
-            crate::service_ipc::ServiceStartOutcome::Started(ctrl) => {
-                println!("Запуск TUN-раннера через службу AmbiService (без UAC)...");
-                let ui_url = zashboard_url(ctrl.clash_port, &ctrl.clash_secret);
-                println!("TUN запущен через AmbiService (PID {}).", ctrl.pid);
-                println!("Zashboard UI: {ui_url}");
-                if open_ui {
-                    open_url_unelevated(&ui_url);
-                }
-                return Ok(());
-            }
-            crate::service_ipc::ServiceStartOutcome::Failed(err) => return Err(err),
-            crate::service_ipc::ServiceStartOutcome::Unavailable => {}
-        }
-    }
-
     if mode == AppMode::Tun && !is_elevated() {
         return Err("Режим TUN требует прав администратора".to_string());
     }
@@ -1453,7 +1492,10 @@ fn run_runner_inner(
     );
 
     let set_sysproxy = mode == AppMode::Proxy && apply_system_proxy && !scan_only;
-    let meta = if skip_gen && paths.pending_meta.exists() {
+    // Security: NEVER honor `--skip-gen` in elevated TUN mode (always regenerate & validate
+    // configs inside the elevated boundary so user-writable pending-meta/configs cannot be swapped).
+    let allow_skip_gen = skip_gen && mode != AppMode::Tun;
+    let meta = if allow_skip_gen && paths.pending_meta.exists() {
         let raw = fs::read_to_string(&paths.pending_meta)
             .map_err(|e| format!("Не удалось прочитать pending-meta.json: {e}"))?;
         let parsed = serde_json::from_str::<GeneratedMeta>(&raw)

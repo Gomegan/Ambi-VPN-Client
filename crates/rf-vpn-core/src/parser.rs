@@ -1225,6 +1225,22 @@ fn parse_xray_outbound_obj(
         return Some(ParsedItem::Placeholder(remarks));
     }
 
+    let sanitized_ob = match crate::xray_gen::sanitize_xray_outbound_value(outbound, true) {
+        Ok(mut clean) => {
+            if let Some(helper) = outbound.get("_ambi_dialer_proxy_outbound").cloned() {
+                if let Ok(clean_helper) = crate::xray_gen::sanitize_xray_outbound_value(&helper, false) {
+                    if let Some(map) = clean.as_object_mut() {
+                        map.insert("_ambi_dialer_proxy_outbound".to_string(), clean_helper);
+                    }
+                }
+            }
+            clean
+        }
+        Err(reason) => {
+            return Some(ParsedItem::Unsupported(format!("{remarks}: {reason}")));
+        }
+    };
+
     let node_tag = format!("node-{index}");
     let normalized_proto = if proto_low == "hysteria" {
         "hysteria2".to_string()
@@ -1232,19 +1248,19 @@ fn parse_xray_outbound_obj(
         proto_low.clone()
     };
     let (bridge_reason, backend, fallback_xray) = match crate::xray_convert::xray_outbound_to_singbox(
-        outbound,
+        &sanitized_ob,
         &node_tag,
         &crate::xray_convert::ConvertOptions::default(),
     ) {
         crate::xray_convert::ConvertOutcome::Native { outbound: sb } => (
             None,
             NodeBackend::SingBox(sb),
-            Some(outbound.clone()),
+            Some(sanitized_ob.clone()),
         ),
         crate::xray_convert::ConvertOutcome::Bridge { reason } => (
             Some(reason),
             NodeBackend::XrayJson {
-                outbound: outbound.clone(),
+                outbound: sanitized_ob.clone(),
             },
             None,
         ),

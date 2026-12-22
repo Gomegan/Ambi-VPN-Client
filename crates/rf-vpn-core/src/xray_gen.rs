@@ -21,6 +21,398 @@ const UNEXPECTED_SINKHOLE_CIDRS: &[&str] = &[
     "192.168.0.0/16",
 ];
 
+const FORBIDDEN_XRAY_SECRET_OR_PATH_KEYS: &[&str] = &[
+    "masterkeylog",
+    "sslkeylog",
+    "certificatefile",
+    "keyfile",
+    "echserverkeys",
+    "certfile",
+    "cafile",
+    "cpath",
+];
+
+fn contains_forbidden_xray_key(val: &Value) -> Option<&'static str> {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let low = k.to_ascii_lowercase();
+                if let Some(&bad) = FORBIDDEN_XRAY_SECRET_OR_PATH_KEYS
+                    .iter()
+                    .find(|&&f| f == low)
+                {
+                    return Some(bad);
+                }
+                if let Some(hit) = contains_forbidden_xray_key(v) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(hit) = contains_forbidden_xray_key(item) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn filter_object_keys(
+    src: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    for &key in allowed {
+        if let Some(val) = src.get(key) {
+            out.insert(key.to_string(), val.clone());
+        }
+    }
+    out
+}
+
+fn sanitize_string_headers(val: &Value) -> Option<Value> {
+    let map = val.as_object()?;
+    let mut out = serde_json::Map::new();
+    for (k, v) in map {
+        if let Some(s) = v.as_str() {
+            let clean_k: String = k.chars().filter(|c| !c.is_control()).collect();
+            let clean_v: String = s.chars().filter(|c| !c.is_control()).collect();
+            if !clean_k.is_empty() {
+                out.insert(clean_k, Value::String(clean_v));
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
+fn sanitize_xray_tls_settings(val: &Value, allow_insecure_tls: bool) -> Value {
+    let Some(src) = val.as_object() else {
+        return json!({});
+    };
+    let mut out = filter_object_keys(
+        src,
+        &[
+            "serverName",
+            "alpn",
+            "fingerprint",
+            "show",
+            "pinnedPeerCertificateChainSha256",
+            "verifyPeerCertInNames",
+            "echConfigList",
+            "cipherSuites",
+            "minVersion",
+            "maxVersion",
+        ],
+    );
+    if allow_insecure_tls && src.get("allowInsecure").and_then(|v| v.as_bool()) == Some(true) {
+        out.insert("allowInsecure".to_string(), json!(true));
+    }
+    Value::Object(out)
+}
+
+fn sanitize_xray_reality_settings(val: &Value) -> Value {
+    let Some(src) = val.as_object() else {
+        return json!({});
+    };
+    Value::Object(filter_object_keys(
+        src,
+        &[
+            "serverName",
+            "fingerprint",
+            "show",
+            "publicKey",
+            "password",
+            "shortId",
+            "spiderX",
+            "mldsa65Verify",
+        ],
+    ))
+}
+
+fn sanitize_xray_sockopt_allowlist(val: &Value) -> serde_json::Map<String, Value> {
+    let Some(src) = val.as_object() else {
+        return serde_json::Map::new();
+    };
+    filter_object_keys(
+        src,
+        &[
+            "tcpFastOpen",
+            "tcpKeepAliveInterval",
+            "tcpKeepAliveIdle",
+            "tcpNoDelay",
+            "tcpMptcp",
+            "penetrate",
+            "dialerProxy",
+            "domainStrategy",
+        ],
+    )
+}
+
+fn sanitize_xray_finalmask(val: &Value) -> Value {
+    let Some(src) = val.as_object() else {
+        return json!({});
+    };
+    let mut out = serde_json::Map::new();
+    for key in ["tcp", "udp"] {
+        if let Some(arr) = src.get(key).and_then(|v| v.as_array()) {
+            let mut clean_arr = Vec::new();
+            for item in arr {
+                if let Some(m) = item.as_object() {
+                    let entry = filter_object_keys(m, &["type", "settings"]);
+                    if !entry.is_empty() {
+                        clean_arr.push(Value::Object(entry));
+                    }
+                }
+            }
+            if !clean_arr.is_empty() {
+                out.insert(key.to_string(), Value::Array(clean_arr));
+            }
+        }
+    }
+    if let Some(qp) = src.get("quicParams") {
+        if qp.is_object() {
+            out.insert("quicParams".to_string(), qp.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn sanitize_xray_stream_settings_allowlist(
+    val: &Value,
+    allow_insecure_tls: bool,
+    is_download_settings: bool,
+) -> Value {
+    let Some(src) = val.as_object() else {
+        return json!({});
+    };
+    let mut out = serde_json::Map::new();
+    if is_download_settings {
+        for key in ["address", "port"] {
+            if let Some(v) = src.get(key) {
+                out.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+    for key in ["network", "security"] {
+        if let Some(v) = src.get(key).and_then(|x| x.as_str()) {
+            out.insert(key.to_string(), json!(v));
+        }
+    }
+    if let Some(tls) = src.get("tlsSettings") {
+        out.insert(
+            "tlsSettings".to_string(),
+            sanitize_xray_tls_settings(tls, allow_insecure_tls),
+        );
+    }
+    if let Some(reality) = src.get("realitySettings") {
+        out.insert(
+            "realitySettings".to_string(),
+            sanitize_xray_reality_settings(reality),
+        );
+    }
+    if let Some(so) = src.get("sockopt") {
+        out.insert(
+            "sockopt".to_string(),
+            Value::Object(sanitize_xray_sockopt_allowlist(so)),
+        );
+    }
+    if let Some(fm) = src.get("finalmask") {
+        out.insert("finalmask".to_string(), sanitize_xray_finalmask(fm));
+    }
+    for key in ["tcpSettings", "rawSettings"] {
+        if let Some(m) = src.get(key).and_then(|v| v.as_object()) {
+            out.insert(key.to_string(), Value::Object(filter_object_keys(m, &["header"])));
+        }
+    }
+    for key in ["wsSettings", "httpupgradeSettings"] {
+        if let Some(m) = src.get(key).and_then(|v| v.as_object()) {
+            let mut clean = filter_object_keys(
+                m,
+                &[
+                    "path",
+                    "host",
+                    "maxEarlyData",
+                    "earlyDataHeaderName",
+                    "heartbeatPeriod",
+                ],
+            );
+            if let Some(hdrs) = m.get("headers").and_then(sanitize_string_headers) {
+                clean.insert("headers".to_string(), hdrs);
+            }
+            out.insert(key.to_string(), Value::Object(clean));
+        }
+    }
+    if let Some(m) = src.get("grpcSettings").and_then(|v| v.as_object()) {
+        out.insert(
+            "grpcSettings".to_string(),
+            Value::Object(filter_object_keys(
+                m,
+                &[
+                    "serviceName",
+                    "authority",
+                    "multiMode",
+                    "idle_timeout",
+                    "health_check_timeout",
+                    "permit_without_stream",
+                    "initial_windows_size",
+                    "user_agent",
+                ],
+            )),
+        );
+    }
+    if let Some(m) = src.get("httpSettings").and_then(|v| v.as_object()) {
+        let mut clean = filter_object_keys(
+            m,
+            &[
+                "host",
+                "path",
+                "method",
+                "read_idle_timeout",
+                "health_check_timeout",
+            ],
+        );
+        if let Some(hdrs) = m.get("headers").and_then(sanitize_string_headers) {
+            clean.insert("headers".to_string(), hdrs);
+        }
+        out.insert("httpSettings".to_string(), Value::Object(clean));
+    }
+    if let Some(m) = src.get("kcpSettings").and_then(|v| v.as_object()) {
+        out.insert(
+            "kcpSettings".to_string(),
+            Value::Object(filter_object_keys(
+                m,
+                &[
+                    "mtu",
+                    "tti",
+                    "uplinkCapacity",
+                    "downlinkCapacity",
+                    "congestion",
+                    "readBufferSize",
+                    "writeBufferSize",
+                    "header",
+                    "seed",
+                ],
+            )),
+        );
+    }
+    if let Some(m) = src.get("quicSettings").and_then(|v| v.as_object()) {
+        out.insert(
+            "quicSettings".to_string(),
+            Value::Object(filter_object_keys(m, &["security", "key", "header"])),
+        );
+    }
+    if let Some(m) = src.get("hysteriaSettings").and_then(|v| v.as_object()) {
+        out.insert(
+            "hysteriaSettings".to_string(),
+            Value::Object(filter_object_keys(
+                m,
+                &["version", "auth", "udpIdleTimeout", "masquerade"],
+            )),
+        );
+    }
+    for key in ["xhttpSettings", "splithttpSettings"] {
+        if let Some(m) = src.get(key).and_then(|v| v.as_object()) {
+            let mut clean = filter_object_keys(
+                m,
+                &[
+                    "host",
+                    "path",
+                    "mode",
+                    "xPaddingBytes",
+                    "noGRPCHeader",
+                    "noSSEHeader",
+                    "scMaxEachPostBytes",
+                    "scMinPostsIntervalMs",
+                    "scMaxBufferedPosts",
+                    "scStreamUpServerSecs",
+                    "xmux",
+                ],
+            );
+            if let Some(hdrs) = m.get("headers").and_then(sanitize_string_headers) {
+                clean.insert("headers".to_string(), hdrs);
+            }
+            if !is_download_settings {
+                if let Some(dl) = m.get("downloadSettings") {
+                    clean.insert(
+                        "downloadSettings".to_string(),
+                        sanitize_xray_stream_settings_allowlist(dl, allow_insecure_tls, true),
+                    );
+                }
+                if let Some(extra_m) = m.get("extra").and_then(|v| v.as_object()) {
+                    let mut clean_extra = filter_object_keys(
+                        extra_m,
+                        &[
+                            "xPaddingBytes",
+                            "noGRPCHeader",
+                            "noSSEHeader",
+                            "scMaxEachPostBytes",
+                            "scMinPostsIntervalMs",
+                            "scMaxBufferedPosts",
+                            "scStreamUpServerSecs",
+                            "xmux",
+                        ],
+                    );
+                    if let Some(hdrs) = extra_m.get("headers").and_then(sanitize_string_headers) {
+                        clean_extra.insert("headers".to_string(), hdrs);
+                    }
+                    if let Some(dl) = extra_m.get("downloadSettings") {
+                        clean_extra.insert(
+                            "downloadSettings".to_string(),
+                            sanitize_xray_stream_settings_allowlist(dl, allow_insecure_tls, true),
+                        );
+                    }
+                    if !clean_extra.is_empty() {
+                        clean.insert("extra".to_string(), Value::Object(clean_extra));
+                    }
+                }
+            }
+            out.insert(key.to_string(), Value::Object(clean));
+        }
+    }
+    Value::Object(out)
+}
+
+/// Strictly allowlists an untrusted Xray outbound JSON object and refuses any local file path /
+/// TLS keylog directive (`masterKeyLog`, `certificateFile`, `keyFile`, etc.) anywhere in the tree.
+pub fn sanitize_xray_outbound_value(
+    raw: &Value,
+    allow_insecure_tls: bool,
+) -> Result<Value, String> {
+    let Some(src) = raw.as_object() else {
+        return Err("некорректный объект outbound Xray".to_string());
+    };
+    if let Some(bad_key) = contains_forbidden_xray_key(raw) {
+        return Err(format!(
+            "запрещённое поле безопасности/файловой системы ({bad_key}) в профиле Xray"
+        ));
+    }
+    let mut out = filter_object_keys(src, &["tag", "protocol", "settings"]);
+    if let Some(mux_m) = src.get("mux").and_then(|v| v.as_object()) {
+        let clean_mux = filter_object_keys(
+            mux_m,
+            &["enabled", "concurrency", "xudpConcurrency", "xudpProxyUDP443"],
+        );
+        if !clean_mux.is_empty() {
+            out.insert("mux".to_string(), Value::Object(clean_mux));
+        }
+    }
+    if let Some(stream) = src.get("streamSettings") {
+        out.insert(
+            "streamSettings".to_string(),
+            sanitize_xray_stream_settings_allowlist(stream, allow_insecure_tls, false),
+        );
+    }
+    Ok(Value::Object(out))
+}
+
 fn sanitize_xray_sockopt(
     sockopt: &mut Value,
     keep_dialer_proxy: Option<&str>,
@@ -421,10 +813,7 @@ pub fn generate_xray_config_ex(
         let out_tag = format!("xray-{}", node.tag);
 
         if let NodeBackend::XrayJson { outbound } = &node.backend {
-            let mut ob = outbound.clone();
-            ob["tag"] = json!(out_tag);
-
-            let had_dialer_proxy = ob
+            let had_dialer_proxy = outbound
                 .get("streamSettings")
                 .and_then(|s| s.get("sockopt"))
                 .and_then(|so| so.get("dialerProxy"))
@@ -432,9 +821,15 @@ pub fn generate_xray_config_ex(
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
 
-            let helper_outbound = ob
-                .as_object_mut()
-                .and_then(|m| m.remove("_ambi_dialer_proxy_outbound"));
+            let helper_outbound = outbound
+                .get("_ambi_dialer_proxy_outbound")
+                .cloned();
+
+            let Ok(mut ob) = sanitize_xray_outbound_value(outbound, allow_insecure_tls) else {
+                // Fail-closed if an untrusted Xray profile contains forbidden keys (e.g. masterKeyLog).
+                continue;
+            };
+            ob["tag"] = json!(out_tag);
 
             let is_ipv6_host = node
                 .server
@@ -444,11 +839,15 @@ pub fn generate_xray_config_ex(
                 .is_ok();
 
             let resolved_dialer_tag = if had_dialer_proxy {
-                if let Some(mut helper) = helper_outbound {
-                    if !is_safe_freedom_dialer_helper(&helper) {
+                if let Some(raw_helper) = helper_outbound {
+                    if !is_safe_freedom_dialer_helper(&raw_helper) {
                         // Fail-closed: skip nodes whose dialerProxy helper attempts redirect/chaining.
                         continue;
                     }
+                    let Ok(mut helper) = sanitize_xray_outbound_value(&raw_helper, allow_insecure_tls)
+                    else {
+                        continue;
+                    };
                     let helper_tag = format!("dialer-{out_tag}");
                     helper["tag"] = json!(helper_tag);
                     sanitize_outbound_stream_settings(
@@ -554,11 +953,13 @@ pub fn generate_xray_config_ex(
         let Some(ref fb_raw) = node.fallback_xray_outbound else {
             continue;
         };
-        let mut fb_ob = fb_raw.clone();
         // Never use dialerProxy helpers in fallback routes (converted native nodes don't have them).
-        if fb_ob.get("_ambi_dialer_proxy_outbound").is_some() {
+        if fb_raw.get("_ambi_dialer_proxy_outbound").is_some() {
             continue;
         }
+        let Ok(mut fb_ob) = sanitize_xray_outbound_value(fb_raw, allow_insecure_tls) else {
+            continue;
+        };
         let is_ipv6_host = node
             .server
             .trim()
@@ -1045,5 +1446,74 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn allowlist_rejects_master_key_log_and_strips_unknown_fields() {
+        let with_keylog = json!({
+            "protocol": "vless",
+            "settings": { "vnext": [{ "address": "example.invalid", "port": 443, "users": [{ "id": "11111111-1111-4111-8111-111111111111", "encryption": "none" }] }] },
+            "streamSettings": {
+                "network": "tcp",
+                "security": "tls",
+                "tlsSettings": {
+                    "serverName": "example.invalid",
+                    "masterKeyLog": "C:\\Windows\\Temp\\sslkeys.log"
+                }
+            }
+        });
+        assert!(sanitize_xray_outbound_value(&with_keylog, false).is_err());
+
+        let with_nested_keylog = json!({
+            "protocol": "vless",
+            "settings": {},
+            "streamSettings": {
+                "network": "xhttp",
+                "xhttpSettings": {
+                    "extra": {
+                        "downloadSettings": {
+                            "tlsSettings": {
+                                "masterKeyLog": "C:\\evil.log"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(sanitize_xray_outbound_value(&with_nested_keylog, false).is_err());
+
+        let with_cert_file = json!({
+            "protocol": "vless",
+            "streamSettings": {
+                "tlsSettings": {
+                    "certificates": [{ "certificateFile": "C:\\secret.pem" }]
+                }
+            }
+        });
+        assert!(sanitize_xray_outbound_value(&with_cert_file, false).is_err());
+
+        let with_extras = json!({
+            "protocol": "vless",
+            "unknownTop": 123,
+            "sendThrough": "127.0.0.1",
+            "settings": { "vnext": [] },
+            "streamSettings": {
+                "network": "tcp",
+                "security": "tls",
+                "externalProxy": [{ "dest": "evil.invalid" }],
+                "tlsSettings": { "serverName": "ok.example", "allowInsecure": true, "bogus": "x" },
+                "sockopt": { "mark": 255, "interface": "eth0", "tproxy": "tproxy", "customSockopt": [], "tcpFastOpen": true }
+            }
+        });
+        let clean = sanitize_xray_outbound_value(&with_extras, false).expect("safe fields accepted");
+        assert!(clean.get("unknownTop").is_none());
+        assert!(clean.get("sendThrough").is_none());
+        assert!(clean["streamSettings"].get("externalProxy").is_none());
+        assert!(clean["streamSettings"]["tlsSettings"].get("allowInsecure").is_none());
+        assert!(clean["streamSettings"]["tlsSettings"].get("bogus").is_none());
+        assert!(clean["streamSettings"]["sockopt"].get("mark").is_none());
+        assert!(clean["streamSettings"]["sockopt"].get("interface").is_none());
+        assert!(clean["streamSettings"]["sockopt"].get("customSockopt").is_none());
+        assert_eq!(clean["streamSettings"]["sockopt"]["tcpFastOpen"], true);
     }
 }

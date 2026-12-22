@@ -12,13 +12,15 @@ use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY, GENERIC_READ,
+    GENERIC_WRITE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE,
-    OPEN_EXISTING,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
 };
 use windows::Win32::System::Pipes::WaitNamedPipeW;
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 pub const AMBI_SERVICE_NAME: &str = "AmbiService";
 pub const AMBI_SERVICE_PIPE: &str = r"\\.\pipe\AmbiService";
@@ -185,7 +187,7 @@ fn send_service_request_inner(
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_FLAG_OVERLAPPED,
                 None,
             )
         };
@@ -228,26 +230,135 @@ fn send_service_request_inner(
     })?;
     wire.push(b'\n');
 
-    let mut written = 0u32;
-    unsafe {
-        WriteFile(handle.0, Some(&wire), Some(&mut written), None)
-            .map_err(|e| PipeCallError::Failed(format!("Ошибка записи в AmbiService: {e}")))?;
-        let _ = FlushFileBuffers(handle.0);
+    let io_event = OwnedHandle(unsafe {
+        CreateEventW(None, true, false, None)
+            .map_err(|e| PipeCallError::Failed(format!("CreateEventW failed: {e}")))?
+    });
+
+    // Write full request with bounded overlapped timeout (no blocking FlushFileBuffers).
+    let mut off = 0usize;
+    while off < wire.len() {
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        if rem_ms == 0 {
+            return Err(PipeCallError::Failed(
+                "Таймаут записи запроса в AmbiService".to_string(),
+            ));
+        }
+        unsafe {
+            let _ = ResetEvent(io_event.0);
+        }
+        let mut ov = OVERLAPPED {
+            hEvent: io_event.0,
+            ..Default::default()
+        };
+        let mut written = 0u32;
+        let res = unsafe {
+            WriteFile(
+                handle.0,
+                Some(&wire[off..]),
+                Some(&mut written),
+                Some(&mut ov),
+            )
+        };
+        match res {
+            Ok(()) => {
+                if written == 0 {
+                    return Err(PipeCallError::Failed(
+                        "Ошибка записи в AmbiService (0 байт)".to_string(),
+                    ));
+                }
+                off += written as usize;
+            }
+            Err(e) => {
+                let code = unsafe { GetLastError() };
+                if code != ERROR_IO_PENDING {
+                    return Err(PipeCallError::Failed(format!(
+                        "Ошибка записи в AmbiService: {e}"
+                    )));
+                }
+                let wait = unsafe { WaitForSingleObject(io_event.0, rem_ms) };
+                if wait == WAIT_OBJECT_0 {
+                    let ok = unsafe {
+                        GetOverlappedResult(handle.0, &ov, &mut written, false).is_ok()
+                    };
+                    if !ok || written == 0 {
+                        return Err(PipeCallError::Failed(
+                            "Ошибка завершения записи в AmbiService".to_string(),
+                        ));
+                    }
+                    off += written as usize;
+                } else {
+                    unsafe {
+                        let _ = CancelIoEx(handle.0, Some(&ov));
+                        let _ = GetOverlappedResult(handle.0, &ov, &mut written, true);
+                    }
+                    return Err(PipeCallError::Failed(
+                        "Таймаут записи запроса в AmbiService".to_string(),
+                    ));
+                }
+            }
+        }
     }
 
     let mut resp_buf: Vec<u8> = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
     loop {
-        let mut read_bytes = 0u32;
-        let ok = unsafe { ReadFile(handle.0, Some(&mut chunk), Some(&mut read_bytes), None) };
-        if read_bytes > 0 {
-            resp_buf.extend_from_slice(&chunk[..read_bytes as usize]);
-            if resp_buf.contains(&b'\n') || resp_buf.len() >= MAX_IPC_LINE_BYTES {
-                break;
-            }
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        if rem_ms == 0 {
+            return Err(PipeCallError::Failed(
+                "Таймаут ожидания ответа от AmbiService".to_string(),
+            ));
         }
-        if ok.is_err() || read_bytes == 0 {
-            break;
+        unsafe {
+            let _ = ResetEvent(io_event.0);
+        }
+        let mut ov = OVERLAPPED {
+            hEvent: io_event.0,
+            ..Default::default()
+        };
+        let mut read_bytes = 0u32;
+        let ok = unsafe { ReadFile(handle.0, Some(&mut chunk), Some(&mut read_bytes), Some(&mut ov)) };
+        match ok {
+            Ok(()) => {
+                if read_bytes == 0 {
+                    break;
+                }
+                resp_buf.extend_from_slice(&chunk[..read_bytes as usize]);
+                if resp_buf.contains(&b'\n') || resp_buf.len() >= MAX_IPC_LINE_BYTES {
+                    break;
+                }
+            }
+            Err(_) => {
+                let code = unsafe { GetLastError() };
+                if code != ERROR_IO_PENDING {
+                    break;
+                }
+                let wait = unsafe { WaitForSingleObject(io_event.0, rem_ms) };
+                if wait == WAIT_OBJECT_0 {
+                    let done = unsafe {
+                        GetOverlappedResult(handle.0, &ov, &mut read_bytes, false).is_ok()
+                    };
+                    if !done || read_bytes == 0 {
+                        break;
+                    }
+                    resp_buf.extend_from_slice(&chunk[..read_bytes as usize]);
+                    if resp_buf.contains(&b'\n') || resp_buf.len() >= MAX_IPC_LINE_BYTES {
+                        break;
+                    }
+                } else {
+                    unsafe {
+                        let _ = CancelIoEx(handle.0, Some(&ov));
+                        let _ = GetOverlappedResult(handle.0, &ov, &mut read_bytes, true);
+                    }
+                    return Err(PipeCallError::Failed(
+                        "Таймаут ожидания ответа от AmbiService".to_string(),
+                    ));
+                }
+            }
         }
     }
 

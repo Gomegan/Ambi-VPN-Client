@@ -928,6 +928,16 @@ pub fn resolve_conflicts_system(
     plan: &ConflictResolvePlan,
     ambi_bin_root: &Path,
 ) -> ConflictResolveResult {
+    resolve_conflicts_system_for_session(plan, ambi_bin_root, None)
+}
+
+/// Same as `resolve_conflicts_system`, optionally restricting process termination to a single
+/// interactive Windows session ID (used by `AmbiService` so non-admin users cannot kill another user's apps).
+pub fn resolve_conflicts_system_for_session(
+    plan: &ConflictResolvePlan,
+    ambi_bin_root: &Path,
+    session_id_filter: Option<u32>,
+) -> ConflictResolveResult {
     let clean = sanitize_resolve_plan(plan);
     let mut res = ConflictResolveResult::default();
 
@@ -975,6 +985,11 @@ pub fn resolve_conflicts_system(
                     ));
             if !should_stop {
                 continue;
+            }
+            if let Some(target_session) = session_id_filter {
+                if crate::win_util::process_session_id(proc_info.pid) != Some(target_session) {
+                    continue;
+                }
             }
             match terminate_pid_gracefully(
                 proc_info.pid,

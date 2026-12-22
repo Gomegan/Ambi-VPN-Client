@@ -1,7 +1,50 @@
 use crate::models::LocalProxyAuth;
 use futures_util::StreamExt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use url::Url;
+
+/// Custom DNS resolver for direct outbound `reqwest` clients that blocks DNS rebinding to
+/// loopback, RFC1918 private, CGNAT, link-local, ULA, or IPv4-mapped non-public addresses.
+#[derive(Debug, Default, Clone)]
+pub struct PublicIpOnlyResolver;
+
+impl Resolve for PublicIpOnlyResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let cleaned = host.trim_matches(|c| c == '[' || c == ']');
+            if is_forbidden_local_host(cleaned) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "blocked local or private host",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Ok(ip) = cleaned.parse::<IpAddr>() {
+                if !is_public_routable_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "blocked non-public IP address",
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((cleaned, 0))
+                .await?
+                .filter(|sa| is_public_routable_ip(sa.ip()))
+                .collect();
+            if resolved.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "DNS resolved to no public routable IP",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
 
 /// Builds a `reqwest::Proxy` targeting Ambi's authenticated loopback `mixed-in` SOCKS5h endpoint.
 pub fn build_local_socks_proxy(auth: &LocalProxyAuth) -> Result<reqwest::Proxy, String> {

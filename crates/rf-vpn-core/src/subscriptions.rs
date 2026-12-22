@@ -425,17 +425,7 @@ pub fn is_insecure_http_subscription(raw: &str) -> bool {
 fn validate_http_url(raw: &str) -> Result<url::Url, String> {
     let parsed =
         url::Url::parse(raw.trim()).map_err(|_| "Некорректный URL подписки".to_string())?;
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        return Err("Поддерживаются только http:// и https:// ссылки подписок".to_string());
-    }
-    if let Some(host) = parsed.host_str() {
-        if crate::http_safe::is_forbidden_local_host(host) {
-            return Err("Локальные и приватные адреса не допускаются в ссылках подписок".to_string());
-        }
-    } else {
-        return Err("В ссылке подписки отсутствует имя хоста".to_string());
-    }
+    crate::http_safe::validate_outbound_http_url(&parsed, true, None)?;
     Ok(parsed)
 }
 
@@ -777,6 +767,7 @@ fn unix_now() -> u64 {
 async fn resolve_ipv4_via_doh(host: &str) -> Vec<std::net::Ipv4Addr> {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
+        .dns_resolver(std::sync::Arc::new(crate::http_safe::PublicIpOnlyResolver))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(4))
@@ -894,7 +885,11 @@ pub async fn fetch_subscription_with_fallback(
 
     // Attempt 1b: Bypass ISP DNS poisoning & IPv6 blackholes via DoH IPv4 override
     if let Some(host) = parsed_url.host_str() {
-        if host.parse::<std::net::IpAddr>().is_err() {
+        if host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+            .is_err()
+        {
             let ips = resolve_ipv4_via_doh(host).await;
             if !ips.is_empty() {
                 let port = parsed_url.port_or_known_default().unwrap_or(443);
@@ -1098,6 +1093,8 @@ async fn fetch_once(
 
     if let Some((host, addrs)) = override_addrs {
         builder = builder.resolve_to_addrs(host, addrs);
+    } else if socks_proxy.is_none() {
+        builder = builder.dns_resolver(std::sync::Arc::new(crate::http_safe::PublicIpOnlyResolver));
     }
 
     if let Some(auth) = socks_proxy {

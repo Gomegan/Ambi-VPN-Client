@@ -890,7 +890,7 @@ pub fn sanitize_log_line(line: &str) -> String {
             }
         }
 
-        // 1. Proxy / transport URIs: redact completely
+        // 1. Proxy / transport / subscription deeplink URIs: redact completely
         if let Some(prefix_len) = [
             "vless://",
             "vmess://",
@@ -900,8 +900,17 @@ pub fn sanitize_log_line(line: &str) -> String {
             "hysteria2://",
             "hysteria://",
             "hy2://",
+            "tuic://",
+            "anytls://",
+            "wireguard://",
+            "wg://",
+            "incy://",
+            "ambi://",
+            "happ://",
             "socks5h://",
             "socks5://",
+            "socks4a://",
+            "socks4://",
             "socks://",
             "wss://",
             "ws://",
@@ -982,7 +991,8 @@ pub fn sanitize_log_line(line: &str) -> String {
         }
 
         // 4. Key-value secrets (JSON, headers, query/log pairs)
-        if let Some((key_raw, sep_end)) = match_secret_kv_prefix(rest) {
+        let prev_char = out.chars().last();
+        if let Some((key_raw, sep_end)) = match_secret_kv_prefix(rest, prev_char) {
             out.push_str(key_raw);
             let after = &rest[sep_end..];
             let (quoted, val_start) = if after.starts_with('"') || after.starts_with('\'') {
@@ -1048,22 +1058,33 @@ pub fn sanitize_log_line(line: &str) -> String {
     out
 }
 
-fn match_secret_kv_prefix(rest: &str) -> Option<(&str, usize)> {
-    const SECRET_KEYS: &[&str] = &[
-        "x-hwid",
-        "device_hwid",
-        "local_proxy_user",
-        "local_proxy_password",
-        "username",
-        "password",
-        "secret",
-        "clash_secret",
-        "token",
-        "private_key",
-        "public_key",
-        "short_id",
-        "exit_ip",
-        "authorization",
+fn match_secret_kv_prefix(rest: &str, prev_char: Option<char>) -> Option<(&str, usize)> {
+    const SECRET_KEYS: &[(&str, bool)] = &[
+        ("x-hwid", false),
+        ("device_hwid", false),
+        ("local_proxy_user", false),
+        ("local_proxy_password", false),
+        ("username", false),
+        ("password", false),
+        ("secret", false),
+        ("clash_secret", false),
+        ("token", false),
+        ("private_key", false),
+        ("public_key", false),
+        ("short_id", false),
+        ("privatekey", false),
+        ("publickey", false),
+        ("shortid", false),
+        ("pre_shared_key", false),
+        ("exit_ip", false),
+        ("authorization", false),
+        // Short keys require a non-alphanumeric boundary so words like `bypass=` or `reside=` stay intact.
+        ("pass", true),
+        ("pbk", true),
+        ("sid", true),
+        ("auth", true),
+        ("uuid", true),
+        ("key", true),
     ];
     let bytes = rest.as_bytes();
     let (quote_offset, start_slice) = if bytes.first() == Some(&b'"') {
@@ -1071,7 +1092,11 @@ fn match_secret_kv_prefix(rest: &str) -> Option<(&str, usize)> {
     } else {
         (0usize, rest)
     };
-    for &key in SECRET_KEYS {
+    let prev_is_alnum = quote_offset == 0 && prev_char.is_some_and(|c| c.is_ascii_alphanumeric());
+    for &(key, require_word_boundary) in SECRET_KEYS {
+        if require_word_boundary && prev_is_alnum {
+            continue;
+        }
         if start_slice
             .as_bytes()
             .get(..key.len())
@@ -1133,7 +1158,7 @@ pub fn read_sanitized_log_tail(path: &Path, max_lines: usize, max_bytes: usize) 
         return String::new();
     }
     let mut buf = Vec::with_capacity((file_len - start_pos).min(max_bytes as u64) as usize);
-    if file.read_to_end(&mut buf).is_err() {
+    if file.take(max_bytes as u64).read_to_end(&mut buf).is_err() {
         return String::new();
     }
     let text = String::from_utf8_lossy(&buf);
@@ -1382,5 +1407,16 @@ mod tests {
         assert_eq!(loaded1.local_proxy_user, loaded2.local_proxy_user);
         assert_eq!(loaded1.local_proxy_password, loaded2.local_proxy_password);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitize_log_line_covers_new_uris_short_keys_and_preserves_bypass() {
+        let sample = "incy://crypt1/secret happ://add/https://sub.test/tok ambi://import?url=x tuic://u:p@h:443 anytls://p@h:443 wireguard://k@h wg://k@h socks4://u:p@h:1080 pbk=PUBKEY sid=abcd pass=mysecret smtp_password=topsecret bypass=true reside=1";
+        let out = sanitize_log_line(sample);
+        for leaked in ["crypt1/secret", "sub.test/tok", "u:p@h", "p@h", "k@h", "PUBKEY", "abcd", "mysecret", "topsecret"] {
+            assert!(!out.contains(leaked), "secret leaked in sanitized line: {leaked} -> {out}");
+        }
+        assert!(out.contains("bypass=true"), "bypass=true must not be falsely redacted: {out}");
+        assert!(out.contains("reside=1"), "reside=1 must not be falsely redacted: {out}");
     }
 }

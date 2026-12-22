@@ -72,9 +72,15 @@ impl ControlServer {
 }
 
 fn read_headers_bounded(stream: &mut TcpStream) -> Result<Vec<u8>, u16> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
     let mut raw = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     loop {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return Err(408);
+        }
+        let _ = stream.set_read_timeout(Some(rem));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {

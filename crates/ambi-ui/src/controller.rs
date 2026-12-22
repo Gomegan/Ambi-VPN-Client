@@ -2570,8 +2570,7 @@ pub fn open_zashboard_impl(shared: &SharedApp) -> Result<(), String> {
     let ctrl = check_live_control(&shared.paths)
         .ok_or_else(|| "VPN не подключён: Zashboard недоступен".to_string())?;
     let url = zashboard_url(ctrl.clash_port, &ctrl.clash_secret);
-    open_url_smart(&url, Some(&shared.paths.tray_log));
-    Ok(())
+    open_url_smart(&url, Some(&shared.paths.tray_log))
 }
 
 pub fn open_data_dir_impl(shared: &SharedApp) {
@@ -2610,9 +2609,16 @@ pub fn validate_device_hwid(raw: &str) -> Result<String, String> {
 pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
     let paths = &shared.paths;
     const LOG_TAIL_MAX_BYTES: usize = 256 * 1024;
-    let runner_log = read_sanitized_log_tail(&paths.runner_log, 120, LOG_TAIL_MAX_BYTES);
-    let singbox_log = read_sanitized_log_tail(&paths.singbox_log, 120, LOG_TAIL_MAX_BYTES);
-    let xray_log = read_sanitized_log_tail(&paths.xray_log, 80, LOG_TAIL_MAX_BYTES);
+    let ctrl = check_live_control(paths);
+    let log_dir = if ctrl.as_ref().is_some_and(|c| c.managed_by_service) {
+        rf_vpn_core::win_util::current_user_service_state_dir()
+            .unwrap_or_else(|| paths.runtime_dir.clone())
+    } else {
+        paths.runtime_dir.clone()
+    };
+    let runner_log = read_sanitized_log_tail(&log_dir.join("runner.log"), 120, LOG_TAIL_MAX_BYTES);
+    let singbox_log = read_sanitized_log_tail(&log_dir.join("sing-box.log"), 120, LOG_TAIL_MAX_BYTES);
+    let xray_log = read_sanitized_log_tail(&log_dir.join("xray.log"), 80, LOG_TAIL_MAX_BYTES);
     let tray_log = read_sanitized_log_tail(&paths.tray_log, 60, LOG_TAIL_MAX_BYTES);
 
     let st = {
@@ -2622,7 +2628,6 @@ pub fn read_diagnostics_logs(shared: &SharedApp) -> DiagnosticsLogs {
     let (resolved_nodes, _, unsupported_reasons) =
         resolve_nodes_and_report_from_state(paths, &st)
             .unwrap_or_else(|_| (Vec::new(), false, Vec::new()));
-    let ctrl = check_live_control(paths);
     let node_by_tag: std::collections::HashMap<&str, &Node> =
         resolved_nodes.iter().map(|n| (n.tag.as_str(), n)).collect();
     let describe_node = |tag: &str| -> String {

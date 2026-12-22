@@ -1,20 +1,20 @@
 use rf_vpn_core::models::{AppMode, AppState, ControlInfo};
-use rf_vpn_core::runner::{spawn_tunnel_for_service, stage_service_rules, Paths};
+use rf_vpn_core::runner::{spawn_tunnel_for_service, write_staged_service_rule_bytes, Paths};
 use rf_vpn_core::service_ipc::{
     read_ipc_line_bounded, validate_service_data_dir, ServiceRequest, ServiceResponse,
     AMBI_SERVICE_NAME, AMBI_SERVICE_PIPE, MAX_IPC_LINE_BYTES,
 };
 use rf_vpn_core::win_util::{
-    check_ancestors_and_self_no_reparse, get_pipe_client_identity, to_wide_null,
-    verify_path_owner_for_client, OwnedHandle, PipeClientIdentity,
+    check_ancestors_and_self_no_reparse, get_pipe_client_identity, read_file_no_reparse_bounded,
+    to_wide_null, verify_path_owner_for_client, ImpersonationGuard, OwnedHandle,
+    PipeClientIdentity,
 };
 use std::ffi::c_void;
-use std::fs;
 use std::io::Cursor;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -28,8 +28,7 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
-    FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    PIPE_ACCESS_DUPLEX,
+    ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -188,8 +187,177 @@ fn validate_dns_ipv4(raw: &str) -> Result<String, String> {
     Ok(ip.to_string())
 }
 
+const SERVICE_RULE_FILES_SRS: &[&str] = &[
+    "geoip-ru.srs",
+    "geosite-category-ru.srs",
+    "geosite-category-gov-ru.srs",
+    "geosite-category-bank-ru.srs",
+    "geosite-category-ecommerce-ru.srs",
+    "geosite-category-education-ru.srs",
+    "geosite-category-media-ru.srs",
+];
+
+const SERVICE_RULE_FILES_JSON: &[&str] = &[
+    "user-direct.json",
+    "user-eu.json",
+    "user-us.json",
+    "user-block.json",
+];
+
+const MAX_STATE_JSON_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SCAN_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_RULE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CONCURRENT_PIPE_WORKERS: usize = 8;
+
+fn is_path_under_dir(candidate: &Path, dir: &Path) -> bool {
+    let c = candidate.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let d = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    !d.is_empty() && c.starts_with(&format!("{d}\\"))
+}
+
+fn verify_client_image_for_request(
+    rt: &ServiceRuntime,
+    client: &PipeClientIdentity,
+    allow_powershell_stop: bool,
+) -> Result<(), String> {
+    if client.is_privileged || cfg!(debug_assertions) {
+        return Ok(());
+    }
+    let Some(ref img_raw) = client.image_path else {
+        return Err("Не удалось определить образ процесса-клиента".to_string());
+    };
+    let img = Path::new(img_raw);
+    if is_path_under_dir(img, &rt.service_bin_root) {
+        return Ok(());
+    }
+    if allow_powershell_stop {
+        let ps = rf_vpn_core::win_util::powershell_exe_path();
+        if img
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&ps.to_string_lossy())
+        {
+            return Ok(());
+        }
+    }
+    Err("Подключение к AmbiService разрешено только официальному приложению Ambi".to_string())
+}
+
+struct ImpersonatedUserBundle {
+    state_bytes: Vec<u8>,
+    scan_cache_bytes: Option<Vec<u8>>,
+    srs_rules: Vec<(&'static str, Vec<u8>)>,
+    json_rules: Vec<(&'static str, Vec<u8>)>,
+}
+
+fn read_user_bundle_impersonated(
+    hpipe: HANDLE,
+    user_data_dir: &Path,
+    include_state_and_srs: bool,
+) -> Result<ImpersonatedUserBundle, String> {
+    let _imp = ImpersonationGuard::impersonate_pipe_client(hpipe)?;
+    let state_bytes = if include_state_and_srs {
+        read_file_no_reparse_bounded(&user_data_dir.join("data").join("state.json"), MAX_STATE_JSON_BYTES)?
+    } else {
+        Vec::new()
+    };
+    let scan_cache_bytes = if include_state_and_srs {
+        read_file_no_reparse_bounded(
+            &user_data_dir.join("runtime").join("scan-cache.json"),
+            MAX_SCAN_CACHE_BYTES,
+        )
+        .ok()
+    } else {
+        None
+    };
+
+    let user_rules_dir = user_data_dir.join("rules");
+    let mut srs_rules = Vec::new();
+    if include_state_and_srs {
+        for &name in SERVICE_RULE_FILES_SRS {
+            if let Ok(bytes) =
+                read_file_no_reparse_bounded(&user_rules_dir.join(name), MAX_RULE_FILE_BYTES)
+            {
+                srs_rules.push((name, bytes));
+            }
+        }
+    }
+    let mut json_rules = Vec::new();
+    for &name in SERVICE_RULE_FILES_JSON {
+        if let Ok(bytes) =
+            read_file_no_reparse_bounded(&user_rules_dir.join(name), MAX_RULE_FILE_BYTES)
+        {
+            json_rules.push((name, bytes));
+        }
+    }
+    Ok(ImpersonatedUserBundle {
+        state_bytes,
+        scan_cache_bytes,
+        srs_rules,
+        json_rules,
+    })
+}
+
+fn stage_bundle_into_service_dirs(
+    bin_rules_dir: &Path,
+    service_configs_dir: &Path,
+    service_rules_dir: &Path,
+    bundle: &ImpersonatedUserBundle,
+    only_user_json: bool,
+) -> Result<(), String> {
+    if !only_user_json {
+        if let Some(ref sc_bytes) = bundle.scan_cache_bytes {
+            if serde_json::from_slice::<serde_json::Value>(sc_bytes)
+                .is_ok_and(|v| v.is_object())
+            {
+                let dst = service_configs_dir.join("scan-cache.json");
+                let _ = rf_vpn_core::store::atomic_write_with_retry(&dst, sc_bytes);
+            }
+        }
+        let user_srs_map: std::collections::HashMap<&str, &[u8]> = bundle
+            .srs_rules
+            .iter()
+            .map(|(n, b)| (*n, b.as_slice()))
+            .collect();
+        for &name in SERVICE_RULE_FILES_SRS {
+            let staged_user = user_srs_map
+                .get(name)
+                .is_some_and(|b| write_staged_service_rule_bytes(service_rules_dir, name, b, true).is_ok());
+            if !staged_user {
+                if let Ok(bin_bytes) =
+                    read_file_no_reparse_bounded(&bin_rules_dir.join(name), MAX_RULE_FILE_BYTES)
+                {
+                    let _ = write_staged_service_rule_bytes(service_rules_dir, name, &bin_bytes, true);
+                }
+            }
+        }
+    }
+
+    let user_json_map: std::collections::HashMap<&str, &[u8]> = bundle
+        .json_rules
+        .iter()
+        .map(|(n, b)| (*n, b.as_slice()))
+        .collect();
+    for &name in SERVICE_RULE_FILES_JSON {
+        if let Some(bytes) = user_json_map.get(name) {
+            write_staged_service_rule_bytes(service_rules_dir, name, bytes, false)?;
+        } else if !only_user_json {
+            if let Ok(bin_bytes) =
+                read_file_no_reparse_bounded(&bin_rules_dir.join(name), MAX_RULE_FILE_BYTES)
+            {
+                let _ = write_staged_service_rule_bytes(service_rules_dir, name, &bin_bytes, false);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn handle_service_request(
     rt: &ServiceRuntime,
+    hpipe: HANDLE,
     client: &PipeClientIdentity,
     req: ServiceRequest,
 ) -> ServiceResponse {
@@ -234,6 +402,9 @@ fn handle_service_request(
             direct_dns,
             owner_pid,
         } => {
+            if let Err(e) = verify_client_image_for_request(rt, client, false) {
+                return ServiceResponse::err(e);
+            }
             if mode != AppMode::Tun {
                 return ServiceResponse::err("AmbiService запускает только режим TUN");
             }
@@ -265,19 +436,11 @@ fn handle_service_request(
                 }
             }
 
-            stop_active_session(rt);
-
-            let paths = match Paths::resolve_for_service(&rt.service_bin_root, &validated_dir) {
-                Ok(p) => p,
+            let bundle = match read_user_bundle_impersonated(hpipe, &validated_dir, true) {
+                Ok(b) => b,
                 Err(e) => return ServiceResponse::err(e),
             };
-
-            let raw_state = match fs::read_to_string(&paths.state_file) {
-                Ok(s) => s,
-                Err(e) => {
-                    return ServiceResponse::err(format!("Не удалось прочитать state.json: {e}"))
-                }
-            };
+            let raw_state = String::from_utf8_lossy(&bundle.state_bytes);
             let mut state: AppState =
                 match serde_json::from_str(raw_state.trim_start_matches('\u{feff}')) {
                     Ok(s) => s,
@@ -288,6 +451,22 @@ fn handle_service_request(
             state.mode = AppMode::Tun;
             state.stack = stack;
             state.direct_dns = validated_dns;
+
+            stop_active_session(rt);
+
+            let paths = match Paths::resolve_for_service(&rt.service_bin_root, &validated_dir, &client.sid) {
+                Ok(p) => p,
+                Err(e) => return ServiceResponse::err(e),
+            };
+            if let Err(e) = stage_bundle_into_service_dirs(
+                &rt.service_bin_root.join("rules"),
+                &paths.runtime_dir,
+                &paths.rules_dir,
+                &bundle,
+                false,
+            ) {
+                return ServiceResponse::err(e);
+            }
 
             let effective_owner_pid = owner_pid.filter(|&p| p == client.pid || client.is_privileged);
             let stop_flag = Arc::new(AtomicBool::new(false));
@@ -314,6 +493,9 @@ fn handle_service_request(
             }
         }
         ServiceRequest::Stop { data_dir } => {
+            if let Err(e) = verify_client_image_for_request(rt, client, true) {
+                return ServiceResponse::err(e);
+            }
             {
                 let guard = rt.active.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(ref sess) = *guard {
@@ -363,6 +545,9 @@ fn handle_service_request(
             }
         }
         ServiceRequest::SyncUserRules { data_dir } => {
+            if let Err(e) = verify_client_image_for_request(rt, client, false) {
+                return ServiceResponse::err(e);
+            }
             let validated_dir = match validate_service_data_dir(&data_dir) {
                 Ok(d) => d,
                 Err(e) => return ServiceResponse::err(e),
@@ -370,7 +555,7 @@ fn handle_service_request(
             if let Err(e) = verify_path_owner_for_client(&validated_dir, client) {
                 return ServiceResponse::err(e);
             }
-            let target_rules = {
+            let (target_rules, target_configs) = {
                 let guard = rt.active.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(ref sess) = *guard else {
                     return ServiceResponse {
@@ -387,12 +572,22 @@ fn handle_service_request(
                         "Недостаточно прав для обновления правил другого пользователя",
                     );
                 }
-                sess.service_rules_dir.clone()
+                let cfg_dir = sess
+                    .service_rules_dir
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| sess.service_rules_dir.clone());
+                (sess.service_rules_dir.clone(), cfg_dir)
             };
-            match stage_service_rules(
+            let bundle = match read_user_bundle_impersonated(hpipe, &validated_dir, false) {
+                Ok(b) => b,
+                Err(e) => return ServiceResponse::err(e),
+            };
+            match stage_bundle_into_service_dirs(
                 &rt.service_bin_root.join("rules"),
-                &validated_dir.join("rules"),
+                &target_configs,
                 &target_rules,
+                &bundle,
                 true,
             ) {
                 Ok(()) => ServiceResponse {
@@ -411,6 +606,9 @@ fn handle_service_request(
             processes,
             stop_foreign_vpn_cores,
         } => {
+            if let Err(e) = verify_client_image_for_request(rt, client, false) {
+                return ServiceResponse::err(e);
+            }
             if !client.is_privileged && client.session_id == 0 {
                 return ServiceResponse::err("Запрос ResolveConflicts разрешён только из интерактивной сессии");
             }
@@ -420,7 +618,16 @@ fn handle_service_request(
                 stop_foreign_vpn_cores,
                 clear_system_proxy: false,
             };
-            let res = rf_vpn_core::conflicts::resolve_conflicts_system(&plan, &rt.service_bin_root);
+            let session_filter = if client.is_privileged {
+                None
+            } else {
+                Some(client.session_id)
+            };
+            let res = rf_vpn_core::conflicts::resolve_conflicts_system_for_session(
+                &plan,
+                &rt.service_bin_root,
+                session_filter,
+            );
             ServiceResponse {
                 ok: true,
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -578,7 +785,7 @@ fn serve_pipe_client(rt: &ServiceRuntime, hpipe: HANDLE, io_event: HANDLE) {
     let mut cursor = Cursor::new(&raw_buf);
     let resp = match read_ipc_line_bounded(&mut cursor, MAX_IPC_LINE_BYTES) {
         Ok(line) => match serde_json::from_str::<ServiceRequest>(line.trim()) {
-            Ok(req) => handle_service_request(rt, &client_id, req),
+            Ok(req) => handle_service_request(rt, hpipe, &client_id, req),
             Err(e) => ServiceResponse::err(format!("Некорректный JSON-запрос: {e}")),
         },
         Err(e) => ServiceResponse::err(e),
@@ -593,9 +800,6 @@ fn serve_pipe_client(rt: &ServiceRuntime, hpipe: HANDLE, io_event: HANDLE) {
             &out,
             PIPE_CLIENT_IO_TIMEOUT_MS,
         );
-        unsafe {
-            let _ = FlushFileBuffers(hpipe);
-        }
     }
     unsafe {
         let _ = DisconnectNamedPipe(hpipe);
@@ -643,10 +847,13 @@ fn pipe_server_loop(rt: &ServiceRuntime) -> Result<(), String> {
         CreateEventW(None, true, false, None)
             .map_err(|e| format!("CreateEventW connect_event failed: {e}"))?
     });
-    let io_event = OwnedHandle(unsafe {
-        CreateEventW(None, true, false, None)
-            .map_err(|e| format!("CreateEventW io_event failed: {e}"))?
-    });
+    let active_workers = Arc::new(AtomicUsize::new(0));
+    struct WorkerGuard(Arc<AtomicUsize>);
+    impl Drop for WorkerGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 
     // Always keep one listening pipe instance open before closing the handled client
     // so back-to-back Ping/Start calls never observe a zero-instance ERROR_FILE_NOT_FOUND gap.
@@ -707,7 +914,31 @@ fn pipe_server_loop(rt: &ServiceRuntime) -> Result<(), String> {
         let next_pipe = next_pipe_opt
             .ok_or_else(|| "Не удалось пересоздать экземпляр именованного канала AmbiService".to_string())?;
         if connected {
-            serve_pipe_client(rt, pipe_guard.0, io_event.0);
+            let prev = active_workers.fetch_add(1, Ordering::AcqRel);
+            if prev >= MAX_CONCURRENT_PIPE_WORKERS {
+                active_workers.fetch_sub(1, Ordering::AcqRel);
+                unsafe {
+                    let _ = DisconnectNamedPipe(pipe_guard.0);
+                }
+                drop(pipe_guard);
+            } else {
+                let worker_rt = Arc::clone(SERVICE_RUNTIME.get().expect("SERVICE_RUNTIME initialized"));
+                let worker_pipe_raw = pipe_guard.0 .0 as isize;
+                std::mem::forget(pipe_guard);
+                let guard = WorkerGuard(Arc::clone(&active_workers));
+                std::thread::spawn(move || {
+                    let _wguard = guard;
+                    let client_pipe = OwnedHandle(HANDLE(worker_pipe_raw as *mut c_void));
+                    if let Ok(ev) = unsafe { CreateEventW(None, true, false, None) } {
+                        let io_ev = OwnedHandle(ev);
+                        serve_pipe_client(&worker_rt, client_pipe.0, io_ev.0);
+                    } else {
+                        unsafe {
+                            let _ = DisconnectNamedPipe(client_pipe.0);
+                        }
+                    }
+                });
+            }
         }
         pipe_guard = next_pipe;
     }
