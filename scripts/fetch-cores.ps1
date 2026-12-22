@@ -20,6 +20,102 @@ $PinnedHashes = @{
     "wintun:0.14.1"    = "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
 }
 
+# Optional pinned SHA-256 hashes of downloaded ZIP archives (verified before extraction when set)
+$PinnedZipHashes = @{}
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+function Assert-ZipSha256IfAvailable {
+    param(
+        [string]$Key,
+        [string]$ZipPath,
+        [string]$GitHubDigest
+    )
+    $actual = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($PinnedZipHashes.ContainsKey($Key)) {
+        $expected = $PinnedZipHashes[$Key].ToLowerInvariant()
+        if ($actual -ne $expected) {
+            Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+            throw "ZIP SHA-256 mismatch for $Key! Expected $expected, got $actual"
+        }
+        Write-Host "  [OK] ZIP SHA-256 verified ($Key): $actual" -ForegroundColor DarkGreen
+    } elseif (-not [string]::IsNullOrWhiteSpace($GitHubDigest) -and $GitHubDigest -match '^sha256:([0-9a-fA-F]{64})$') {
+        $expected = $Matches[1].ToLowerInvariant()
+        if ($actual -ne $expected) {
+            Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+            throw "GitHub API ZIP digest mismatch for $Key! Expected $expected, got $actual"
+        }
+        Write-Host "  [OK] ZIP SHA-256 verified via GitHub digest ($Key): $actual" -ForegroundColor DarkGreen
+    }
+}
+
+function Extract-SingleZipEntrySafe {
+    param(
+        [string]$ZipPath,
+        [string]$EntryPredicateScript,
+        [string]$OutFile,
+        [int64]$MaxEntryBytes = 268435456
+    )
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        if ($zip.Entries.Count -gt 500) {
+            throw "Refusing suspicious archive with >500 entries: $ZipPath"
+        }
+        $pred = [scriptblock]::Create($EntryPredicateScript)
+        $match = $null
+        foreach ($entry in $zip.Entries) {
+            $unixMode = ($entry.ExternalAttributes -shr 16) -band 0xF000
+            if ($unixMode -eq 0xA000 -or (($entry.ExternalAttributes -band 0x0400) -ne 0)) {
+                throw "Refusing archive containing symlink/reparse entry: $($entry.FullName)"
+            }
+            $norm = $entry.FullName.Replace('/', '\')
+            if ($norm.Contains('..') -or [System.IO.Path]::IsPathRooted($norm)) {
+                throw "Refusing archive containing unsafe entry path: $($entry.FullName)"
+            }
+            if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+            if (& $pred $entry.FullName) {
+                $match = $entry
+                break
+            }
+        }
+        if ($null -eq $match) {
+            throw "Required binary entry not found in archive: $ZipPath"
+        }
+        $inStream = $match.Open()
+        $outStream = [System.IO.File]::Create($OutFile)
+        try {
+            $buf = New-Object byte[] 65536
+            [int64]$total = 0
+            while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
+                $total += $read
+                if ($total -gt $MaxEntryBytes) {
+                    throw "Extracted entry exceeded size limit: $($match.FullName)"
+                }
+                $outStream.Write($buf, 0, $read)
+            }
+        } finally {
+            $outStream.Dispose()
+            $inStream.Dispose()
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+function Assert-HttpsAllowedUrl {
+    param(
+        [string]$Url,
+        [string[]]$AllowedHosts
+    )
+    $uri = [Uri]$Url
+    if ($uri.Scheme -ne 'https' -or $uri.UserInfo) {
+        throw "Refusing non-HTTPS or credentialed download URL: $Url"
+    }
+    if ($AllowedHosts -notcontains $uri.Host.ToLowerInvariant()) {
+        throw "Refusing download from unexpected host: $($uri.Host)"
+    }
+}
+
 function Assert-PinnedHash {
     param(
         [string]$Key,
@@ -68,10 +164,12 @@ function Get-GitHubReleaseAssetUrl {
     if (-not $asset) {
         throw "Не найден релизный архив '$Pattern' в $Repo ($apiUrl)"
     }
+    Assert-HttpsAllowedUrl -Url $asset.browser_download_url -AllowedHosts @("github.com")
     return @{
         Tag = $release.tag_name
         Url = $asset.browser_download_url
         Name = $asset.name
+        Digest = [string]$asset.digest
     }
 }
 
@@ -82,12 +180,12 @@ try {
         Write-Host "Скачивание sing-box ($($info.Tag))..." -ForegroundColor Cyan
         $zipPath = Join-Path $TempDir $info.Name
         Invoke-WebRequest -Uri $info.Url -OutFile $zipPath -UseBasicParsing
-        $extDir = Join-Path $TempDir "sing-box"
-        Expand-Archive -LiteralPath $zipPath -DestinationPath $extDir -Force
-        $exe = Get-ChildItem -LiteralPath $extDir -Recurse -Filter "sing-box.exe" | Select-Object -First 1
-        if (-not $exe) { throw "sing-box.exe не найден в архиве $($info.Name)" }
-        Copy-Item -LiteralPath $exe.FullName -Destination $singboxDst -Force
-        Assert-PinnedHash -Key "sing-box:$($SingBoxVersion.TrimStart('v'))" -FilePath $singboxDst
+        $key = "sing-box:$($SingBoxVersion.TrimStart('v'))"
+        Assert-ZipSha256IfAvailable -Key $key -ZipPath $zipPath -GitHubDigest $info.Digest
+        $stagedExe = Join-Path $TempDir "sing-box.exe"
+        Extract-SingleZipEntrySafe -ZipPath $zipPath -EntryPredicateScript 'param($p) ($p -replace "\\","/").EndsWith("/sing-box.exe", [StringComparison]::OrdinalIgnoreCase) -or $p.Equals("sing-box.exe", [StringComparison]::OrdinalIgnoreCase)' -OutFile $stagedExe
+        Assert-PinnedHash -Key $key -FilePath $stagedExe
+        Move-Item -LiteralPath $stagedExe -Destination $singboxDst -Force
     } else {
         Assert-PinnedHash -Key "sing-box:$($SingBoxVersion.TrimStart('v'))" -FilePath $singboxDst
     }
@@ -98,12 +196,12 @@ try {
         Write-Host "Скачивание Xray-core ($($info.Tag))..." -ForegroundColor Cyan
         $zipPath = Join-Path $TempDir $info.Name
         Invoke-WebRequest -Uri $info.Url -OutFile $zipPath -UseBasicParsing
-        $extDir = Join-Path $TempDir "xray"
-        Expand-Archive -LiteralPath $zipPath -DestinationPath $extDir -Force
-        $exe = Get-ChildItem -LiteralPath $extDir -Recurse -Filter "xray.exe" | Select-Object -First 1
-        if (-not $exe) { throw "xray.exe не найден в архиве $($info.Name)" }
-        Copy-Item -LiteralPath $exe.FullName -Destination $xrayDst -Force
-        Assert-PinnedHash -Key "xray:$($XrayVersion.TrimStart('v'))" -FilePath $xrayDst
+        $key = "xray:$($XrayVersion.TrimStart('v'))"
+        Assert-ZipSha256IfAvailable -Key $key -ZipPath $zipPath -GitHubDigest $info.Digest
+        $stagedExe = Join-Path $TempDir "xray.exe"
+        Extract-SingleZipEntrySafe -ZipPath $zipPath -EntryPredicateScript 'param($p) ($p -replace "\\","/").EndsWith("/xray.exe", [StringComparison]::OrdinalIgnoreCase) -or $p.Equals("xray.exe", [StringComparison]::OrdinalIgnoreCase)' -OutFile $stagedExe
+        Assert-PinnedHash -Key $key -FilePath $stagedExe
+        Move-Item -LiteralPath $stagedExe -Destination $xrayDst -Force
     } else {
         Assert-PinnedHash -Key "xray:$($XrayVersion.TrimStart('v'))" -FilePath $xrayDst
     }
@@ -111,19 +209,16 @@ try {
     $wintunDst = Join-Path $BinDir "wintun.dll"
     if ($Force -or -not (Test-Path -LiteralPath $wintunDst)) {
         $wintunUrl = "https://www.wintun.net/builds/wintun-$WintunVersion.zip"
+        Assert-HttpsAllowedUrl -Url $wintunUrl -AllowedHosts @("www.wintun.net")
         Write-Host "Скачивание Wintun ($WintunVersion)..." -ForegroundColor Cyan
         $zipPath = Join-Path $TempDir "wintun.zip"
         Invoke-WebRequest -Uri $wintunUrl -OutFile $zipPath -UseBasicParsing
-        $extDir = Join-Path $TempDir "wintun"
-        Expand-Archive -LiteralPath $zipPath -DestinationPath $extDir -Force
-        $dll = Join-Path $extDir "wintun\bin\amd64\wintun.dll"
-        if (-not (Test-Path -LiteralPath $dll)) {
-            $dllObj = Get-ChildItem -LiteralPath $extDir -Recurse -Filter "wintun.dll" | Where-Object { $_.FullName -match "amd64" } | Select-Object -First 1
-            if (-not $dllObj) { throw "amd64 wintun.dll не найден в архиве" }
-            $dll = $dllObj.FullName
-        }
-        Copy-Item -LiteralPath $dll -Destination $wintunDst -Force
-        Assert-PinnedHash -Key "wintun:$WintunVersion" -FilePath $wintunDst
+        $key = "wintun:$WintunVersion"
+        Assert-ZipSha256IfAvailable -Key $key -ZipPath $zipPath -GitHubDigest ""
+        $stagedDll = Join-Path $TempDir "wintun.dll"
+        Extract-SingleZipEntrySafe -ZipPath $zipPath -EntryPredicateScript 'param($p) ($p -replace "\\","/").EndsWith("/amd64/wintun.dll", [StringComparison]::OrdinalIgnoreCase)' -OutFile $stagedDll
+        Assert-PinnedHash -Key $key -FilePath $stagedDll
+        Move-Item -LiteralPath $stagedDll -Destination $wintunDst -Force
     } else {
         Assert-PinnedHash -Key "wintun:$WintunVersion" -FilePath $wintunDst
     }

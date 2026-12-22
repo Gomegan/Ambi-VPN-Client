@@ -18,7 +18,9 @@ jobs:
   build-windows:
     runs-on: windows-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.release_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -31,22 +33,42 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Determine release version
+      - name: Determine and validate release version
+        id: version
         shell: pwsh
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
+          AMBI_UPDATE_PUBKEY_HEX: ${{ vars.AMBI_UPDATE_PUBKEY_HEX }}
+          AMBI_UPDATE_SIGNING_KEY: ${{ secrets.AMBI_UPDATE_SIGNING_KEY }}
         run: |
+          $cargoText = Get-Content -LiteralPath "Cargo.toml" -Raw
+          $m = [regex]::Match($cargoText, '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"')
+          if (-not $m.Success) {
+            throw "Failed to parse [workspace.package] version from Cargo.toml"
+          }
+          $cargoVer = $m.Groups[1].Value.Trim()
+
           if ($env:GITHUB_REF -like 'refs/tags/v*') {
             $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+            if ($ver -ne $cargoVer) {
+              throw "Release tag version ($ver) does not match Cargo.toml workspace version ($cargoVer)"
+            }
+            if ([string]::IsNullOrWhiteSpace($env:AMBI_UPDATE_PUBKEY_HEX) -or [string]::IsNullOrWhiteSpace($env:AMBI_UPDATE_SIGNING_KEY)) {
+              throw "Tag releases require both AMBI_UPDATE_PUBKEY_HEX (variable) and AMBI_UPDATE_SIGNING_KEY (secret)"
+            }
           } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
             $ver = $env:INPUT_VERSION.Trim().TrimStart('v')
+            if ($ver -ne $cargoVer) {
+              throw "Requested input version ($ver) does not match Cargo.toml workspace version ($cargoVer)"
+            }
           } else {
-            $ver = '1.0.16'
+            $ver = $cargoVer
           }
           if ($ver -notmatch '^\d+\.\d+\.\d+$') {
             throw "Invalid release version format: $ver"
           }
           "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "release_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Fetch pinned sing-box, Xray-core, and Wintun
         shell: pwsh
@@ -76,19 +98,50 @@ jobs:
         run: |
           ./scripts/build-release.ps1 -Version $env:RELEASE_VERSION
 
+      - name: Verify Ed25519 release signature
+        if: startsWith(github.ref, 'refs/tags/v') || vars.AMBI_UPDATE_PUBKEY_HEX != ''
+        shell: pwsh
+        env:
+          AMBI_UPDATE_PUBKEY_HEX: ${{ vars.AMBI_UPDATE_PUBKEY_HEX }}
+        run: |
+          if (-not (Test-Path -LiteralPath "dist-release/SHA256SUMS.txt.sig")) {
+            throw "Missing dist-release/SHA256SUMS.txt.sig"
+          }
+          & .\target\release\rf-vpn-runner.exe update-verify --input dist-release/SHA256SUMS.txt --sig dist-release/SHA256SUMS.txt.sig
+          if ($LASTEXITCODE -ne 0) {
+            throw "Ed25519 signature verification failed with exit code $LASTEXITCODE"
+          }
+
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Ambi-win64-${{ env.RELEASE_VERSION }}
-          path: dist-release/*
-
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          fail_on_unmatched_files: false
-          files: |
+          path: |
             dist-release/Ambi-${{ env.RELEASE_VERSION }}-win64-setup.exe
             dist-release/Ambi-${{ env.RELEASE_VERSION }}-win64-portable.zip
+            dist-release/SHA256SUMS.txt
+            dist-release/SHA256SUMS.txt.sig
+          if-no-files-found: error
+
+  publish-release:
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90db75c81e90 # v4
+        with:
+          name: Ambi-win64-${{ needs.build-windows.outputs.version }}
+          path: dist-release
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          fail_on_unmatched_files: true
+          files: |
+            dist-release/Ambi-${{ needs.build-windows.outputs.version }}-win64-setup.exe
+            dist-release/Ambi-${{ needs.build-windows.outputs.version }}-win64-portable.zip
             dist-release/SHA256SUMS.txt
             dist-release/SHA256SUMS.txt.sig

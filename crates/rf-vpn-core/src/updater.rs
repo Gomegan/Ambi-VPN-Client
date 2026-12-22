@@ -1,6 +1,6 @@
 use crate::http_safe::{
-    build_local_socks_proxy, read_response_text_bounded, safe_redirect_policy,
-    sanitize_reqwest_error, validate_outbound_http_url,
+    build_local_socks_proxy, read_response_bytes_bounded, read_response_text_bounded,
+    safe_redirect_policy, sanitize_reqwest_error, validate_outbound_http_url, PublicIpOnlyResolver,
 };
 use crate::models::LocalProxyAuth;
 #[cfg(windows)]
@@ -22,10 +22,22 @@ pub const GITHUB_LATEST_RELEASE_API: &str =
 pub const GITHUB_LATEST_RELEASE_WEB: &str =
     "https://github.com/Gomegan/Ambi-VPN-Client/releases/latest";
 
+/// Official pinned Ed25519 public key (64 hex chars = 32 bytes) embedded in releases when set.
+/// No public key is committed in source yet; official CI tag builds MUST pass `AMBI_UPDATE_PUBKEY_HEX`.
+pub const DEFAULT_UPDATE_SIGNING_PUBLIC_KEY_HEX: Option<&str> = None;
+
 /// Optional build-time pinned Ed25519 public key (64 hex chars = 32 bytes).
-/// When baked in at build time (`AMBI_UPDATE_PUBKEY_HEX`), the updater strictly requires a valid
-/// `SHA256SUMS.txt.sig` Ed25519 signature over `SHA256SUMS.txt` (fail-closed).
+/// When baked in at build time (`AMBI_UPDATE_PUBKEY_HEX` or `DEFAULT_UPDATE_SIGNING_PUBLIC_KEY_HEX`),
+/// the updater strictly requires a valid `SHA256SUMS.txt.sig` Ed25519 signature over the raw bytes
+/// of `SHA256SUMS.txt` (fail-closed).
 pub const UPDATE_SIGNING_PUBLIC_KEY_HEX: Option<&str> = option_env!("AMBI_UPDATE_PUBKEY_HEX");
+
+pub fn effective_update_signing_pubkey_hex() -> Option<&'static str> {
+    UPDATE_SIGNING_PUBLIC_KEY_HEX
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .or(DEFAULT_UPDATE_SIGNING_PUBLIC_KEY_HEX)
+}
 
 const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "github.com",
@@ -107,7 +119,9 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
 }
 
 pub fn is_prerelease_tag(tag: &str) -> bool {
-    tag.trim().trim_start_matches(['v', 'V']).contains('-')
+    tag.trim()
+        .trim_start_matches(['v', 'V'])
+        .contains(['-', '+'])
 }
 
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
@@ -136,8 +150,40 @@ pub fn is_safe_asset_name(name: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
+fn is_allowed_github_repo_download_path(path: &str) -> bool {
+    let path_low = path.to_ascii_lowercase();
+    let expected_prefix = format!(
+        "/{}/{}/releases/download/",
+        GITHUB_OWNER.to_ascii_lowercase(),
+        GITHUB_REPO.to_ascii_lowercase()
+    );
+    if !path_low.starts_with(&expected_prefix) {
+        return false;
+    }
+    let tail = &path_low[expected_prefix.len()..];
+    if tail.is_empty() || tail.contains("..") || tail.contains('\\') {
+        return false;
+    }
+    let mut parts = tail.split('/');
+    let tag = parts.next().unwrap_or("");
+    let file = parts.next().unwrap_or("");
+    !tag.is_empty() && !file.is_empty() && parts.next().is_none()
+}
+
+/// Validates an *initial* update download URL: strictly restricted to this repository's
+/// `https://github.com/Gomegan/Ambi-VPN-Client/releases/download/<tag>/<asset>` endpoint.
 pub fn is_allowed_download_url(raw_url: &str) -> bool {
-    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+    let trimmed = raw_url.trim();
+    let trimmed_low = trimmed.to_ascii_lowercase();
+    if trimmed_low.contains("..")
+        || trimmed_low.contains("%2e")
+        || trimmed_low.contains("%2f")
+        || trimmed_low.contains("%5c")
+        || trimmed_low.contains('\\')
+    {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
         return false;
     };
     if parsed.scheme() != "https" {
@@ -154,22 +200,18 @@ pub fn is_allowed_download_url(raw_url: &str) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let host_low = host.to_ascii_lowercase();
-    if !ALLOWED_DOWNLOAD_HOSTS
-        .iter()
-        .any(|allowed| host_low == *allowed)
-    {
+    host.eq_ignore_ascii_case("github.com") && is_allowed_github_repo_download_path(parsed.path())
+}
+
+/// Validates a download *redirect* target (allows GitHub's signed release asset CDNs in addition
+/// to the repository's own `releases/download/` URL).
+pub fn is_allowed_download_redirect_url(url: &Url) -> bool {
+    if validate_outbound_http_url(url, false, Some(ALLOWED_DOWNLOAD_HOSTS)).is_err() {
         return false;
     }
+    let host_low = url.host_str().unwrap_or("").to_ascii_lowercase();
     if host_low == "github.com" {
-        let expected_prefix = format!(
-            "/{}/{}/releases/download/",
-            GITHUB_OWNER.to_ascii_lowercase(),
-            GITHUB_REPO.to_ascii_lowercase()
-        );
-        if !parsed.path().to_ascii_lowercase().starts_with(&expected_prefix) {
-            return false;
-        }
+        return is_allowed_github_repo_download_path(url.path());
     }
     true
 }
@@ -329,6 +371,22 @@ pub fn select_release_asset(
     })
 }
 
+fn download_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max_hops {
+            return attempt.error("Слишком много перенаправлений");
+        }
+        let next = attempt.url();
+        if attempt.previous().iter().any(|u| u.scheme() == "https") && next.scheme() != "https" {
+            return attempt.error("Запрещён переход с HTTPS на незащищённый HTTP");
+        }
+        if !is_allowed_download_redirect_url(next) {
+            return attempt.error("Перенаправление на недоверенный адрес загрузки отклонено");
+        }
+        attempt.follow()
+    })
+}
+
 fn build_http_client(
     current_version: &str,
     timeout: Duration,
@@ -343,7 +401,31 @@ fn build_http_client(
     if let Some(auth) = socks_proxy {
         builder = builder.proxy(build_local_socks_proxy(auth)?);
     } else {
-        builder = builder.no_proxy();
+        builder = builder
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(PublicIpOnlyResolver));
+    }
+    builder
+        .build()
+        .map_err(|_| "Не удалось создать HTTP-клиент".to_string())
+}
+
+fn build_download_http_client(
+    current_version: &str,
+    timeout: Duration,
+    socks_proxy: Option<&LocalProxyAuth>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(8))
+        .redirect(download_redirect_policy(8))
+        .user_agent(format!("Ambi/{current_version}"));
+    if let Some(auth) = socks_proxy {
+        builder = builder.proxy(build_local_socks_proxy(auth)?);
+    } else {
+        builder = builder
+            .no_proxy()
+            .dns_resolver(std::sync::Arc::new(PublicIpOnlyResolver));
     }
     builder
         .build()
@@ -355,6 +437,46 @@ fn proxy_attempt_order(active_proxy: Option<&LocalProxyAuth>) -> Vec<Option<&Loc
         Some(auth) => vec![Some(auth), None],
         None => vec![None],
     }
+}
+
+async fn get_bytes_with_fallback(
+    url: &str,
+    current_version: &str,
+    active_proxy: Option<&LocalProxyAuth>,
+    is_asset_download: bool,
+) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    for proxy_auth in proxy_attempt_order(active_proxy) {
+        let client_res = if is_asset_download {
+            build_download_http_client(current_version, Duration::from_secs(10), proxy_auth)
+        } else {
+            build_http_client(
+                current_version,
+                Duration::from_secs(10),
+                proxy_auth,
+                ALLOWED_METADATA_HOSTS,
+            )
+        };
+        let Ok(client) = client_res else {
+            continue;
+        };
+        match client.get(url).send().await {
+            Ok(resp) => {
+                if resp.status().is_success() {
+                    return read_response_bytes_bounded(resp, MAX_METADATA_BYTES).await;
+                }
+                last_err = format!("HTTP {}", resp.status().as_u16());
+            }
+            Err(e) => {
+                last_err = sanitize_reqwest_error(&e);
+            }
+        }
+    }
+    Err(if last_err.is_empty() {
+        "Не удалось подключиться к GitHub Releases".to_string()
+    } else {
+        last_err
+    })
 }
 
 async fn get_text_with_fallback(
@@ -445,9 +567,12 @@ pub fn extract_release_tag_from_web_url(final_url: &str) -> Option<String> {
         .unwrap_or("")
         .trim();
     if tag.is_empty()
+        || tag.contains("..")
+        || tag.starts_with('.')
+        || tag.ends_with('.')
         || !tag
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
     {
         None
     } else {
@@ -495,16 +620,16 @@ async fn fetch_verified_sha256_for_asset(
     if !is_allowed_download_url(&sums_asset.browser_download_url) {
         return Err("URL файла SHA256SUMS.txt не прошёл проверку безопасности".to_string());
     }
-    let sums_txt = get_text_with_fallback(
+    let sums_bytes = get_bytes_with_fallback(
         &sums_asset.browser_download_url,
         current_version,
         active_proxy,
-        None,
+        true,
     )
     .await
     .map_err(|_| "Не удалось загрузить SHA256SUMS.txt для проверки обновления".to_string())?;
 
-    if let Some(pubkey_hex) = UPDATE_SIGNING_PUBLIC_KEY_HEX.filter(|k| !k.trim().is_empty()) {
+    if let Some(pubkey_hex) = effective_update_signing_pubkey_hex() {
         let sig_asset = assets
             .iter()
             .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt.sig"))
@@ -515,18 +640,22 @@ async fn fetch_verified_sha256_for_asset(
         if !is_allowed_download_url(&sig_asset.browser_download_url) {
             return Err("URL файла подписи не прошёл проверку безопасности".to_string());
         }
-        let sig_txt = get_text_with_fallback(
+        let sig_bytes = get_bytes_with_fallback(
             &sig_asset.browser_download_url,
             current_version,
             active_proxy,
-            None,
+            true,
         )
         .await
         .map_err(|_| "Не удалось загрузить цифровую подпись обновления".to_string())?;
-        verify_ed25519_signature(sums_txt.as_bytes(), &sig_txt, pubkey_hex)?;
+        let sig_txt = std::str::from_utf8(&sig_bytes)
+            .map_err(|_| "Файл цифровой подписи содержит некорректную кодировку".to_string())?;
+        verify_ed25519_signature(&sums_bytes, sig_txt, pubkey_hex)?;
     }
 
-    parse_sha256sums(&sums_txt, asset_name).ok_or_else(|| {
+    let sums_txt = std::str::from_utf8(&sums_bytes)
+        .map_err(|_| "Файл контрольных сумм SHA256SUMS.txt содержит некорректную кодировку".to_string())?;
+    parse_sha256sums(sums_txt, asset_name).ok_or_else(|| {
         format!("В SHA256SUMS.txt не найдена контрольная сумма для файла {asset_name}")
     })
 }
@@ -672,12 +801,7 @@ async fn download_stream_once(
     expected_size: u64,
     socks_proxy: Option<&LocalProxyAuth>,
 ) -> Result<(String, u64), String> {
-    let client = build_http_client(
-        current_version,
-        Duration::from_secs(180),
-        socks_proxy,
-        ALLOWED_DOWNLOAD_HOSTS,
-    )?;
+    let client = build_download_http_client(current_version, Duration::from_secs(180), socks_proxy)?;
     let resp = client
         .get(url)
         .send()
@@ -871,12 +995,66 @@ fn escape_ps_single_quoted(s: &str) -> String {
 }
 
 #[cfg(windows)]
+fn open_locked_read_and_hash_sha256(path: &Path) -> Result<(std::fs::File, String), String> {
+    use std::io::Read;
+    use std::os::windows::io::FromRawHandle;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING,
+    };
+
+    let path_w = crate::win_util::to_wide_null(&path.to_string_lossy());
+    // Share ONLY read access (deny concurrent write/delete/rename) while verifying and launching.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(path_w.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        .map_err(|_| "Не удалось заблокировать файл обновления для проверки".to_string())?
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(handle, &mut info) }.is_err() {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
+        return Err("Не удалось проверить метаданные файла обновления".to_string());
+    }
+    if (info.dwFileAttributes & crate::win_util::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+    {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
+        return Err("Файл обновления не должен быть ссылкой или каталогом".to_string());
+    }
+
+    let mut file = unsafe { std::fs::File::from_raw_handle(handle.0) };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|_| "Ошибка чтения файла обновления".to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((file, hex_encode(&hasher.finalize())))
+}
+
+#[cfg(windows)]
 pub fn launch_windows_update_and_prepare_exit(
     paths: &Paths,
     downloaded_file: &Path,
     expected_sha256: &str,
     kind: ReleaseAssetKind,
 ) -> Result<(), String> {
+    use std::io::Write as _;
     use std::os::windows::process::CommandExt;
 
     let expected_norm = expected_sha256.trim().to_ascii_lowercase();
@@ -890,8 +1068,8 @@ pub fn launch_windows_update_and_prepare_exit(
     crate::win_util::check_ancestors_and_self_no_reparse(&updates_dir)?;
     crate::win_util::check_ancestors_and_self_no_reparse(downloaded_file)?;
 
-    // Re-verify SHA-256 right before spawning updater script (reduces TOCTOU window).
-    let actual_now = compute_file_sha256_hex(downloaded_file)?;
+    // Open with FILE_SHARE_READ only (blocks write/delete/rename) and verify SHA-256 on the pinned handle.
+    let (_locked_file, actual_now) = open_locked_read_and_hash_sha256(downloaded_file)?;
     if !actual_now.eq_ignore_ascii_case(&expected_norm) {
         return Err("Файл обновления был изменён после проверки. Установка отменена.".to_string());
     }
@@ -910,67 +1088,148 @@ pub fn launch_windows_update_and_prepare_exit(
     // Place update script inside user-private `runtime\updates` with random suffix instead of shared `%TEMP%`.
     let nonce = crate::singbox_gen::random_hex(8);
     let script_path = updates_dir.join(format!("ambi-update-{pid}-{nonce}.ps1"));
-    let hash_guard = format!(
-        "$actualHash = (Get-FileHash -LiteralPath '{file_str}' -Algorithm SHA256).Hash.ToLowerInvariant()\r\n\
-         if ($actualHash -ne '{expected_ps}') {{\r\n\
-           Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n\
-           exit 2\r\n\
-         }}\r\n"
+    let err_log_str = escape_ps_single_quoted(&updates_dir.join("update-error.log").to_string_lossy());
+    let common_preamble = format!(
+        "$ErrorActionPreference = 'Stop'\r\n\
+         $scriptPath = $MyInvocation.MyCommand.Path\r\n\
+         $errLog = '{err_log_str}'\r\n\
+         $lockStream = $null\r\n\
+         $exitCode = 0\r\n\
+         try {{\r\n\
+           $exited = $false\r\n\
+           for ($i = 0; $i -lt 80; $i++) {{\r\n\
+             if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ $exited = $true; break }}\r\n\
+             Start-Sleep -Milliseconds 250\r\n\
+           }}\r\n\
+           if (-not $exited) {{ throw 'Ambi.exe did not exit in time' }}\r\n\
+           $lockStream = [System.IO.File]::Open('{file_str}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)\r\n\
+           $sha = [System.Security.Cryptography.SHA256]::Create()\r\n\
+           try {{\r\n\
+             $hashBytes = $sha.ComputeHash($lockStream)\r\n\
+             $actualHash = ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()\r\n\
+           }} finally {{\r\n\
+             $sha.Dispose()\r\n\
+           }}\r\n\
+           if ($actualHash -ne '{expected_ps}') {{ throw 'SHA-256 mismatch before install' }}\r\n\
+           $lockStream.Position = 0\r\n"
     );
+    let common_footer = "} catch {\r\n\
+           $exitCode = 1\r\n\
+           try { [System.IO.File]::AppendAllText($errLog, \"[$(Get-Date -Format o)] $($_.Exception.Message)`r`n\") } catch {}\r\n\
+         } finally {\r\n\
+           if ($null -ne $lockStream) { $lockStream.Dispose() }\r\n\
+           Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue\r\n\
+         }\r\n\
+         exit $exitCode\r\n";
     let script_body = match kind {
         ReleaseAssetKind::WindowsSetup => format!(
-            "$ErrorActionPreference = 'SilentlyContinue'\r\n\
-             for ($i = 0; $i -lt 40; $i++) {{\r\n\
-               if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}\r\n\
-               Start-Sleep -Milliseconds 250\r\n\
-             }}\r\n\
-             {hash_guard}\
-             Start-Process -FilePath '{file_str}' -ArgumentList '/S' -Verb RunAs -Wait\r\n\
-             Start-Sleep -Seconds 1\r\n\
-             if (Test-Path '{exe_str}') {{\r\n\
-               Start-Process -FilePath '{exe_str}'\r\n\
-             }} elseif (Test-Path (Join-Path '{bin_root_str}' 'Ambi.exe')) {{\r\n\
-               Start-Process -FilePath (Join-Path '{bin_root_str}' 'Ambi.exe')\r\n\
-             }}\r\n\
-             Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n"
+            "{common_preamble}\
+               $proc = Start-Process -FilePath '{file_str}' -ArgumentList '/S' -Verb RunAs -Wait -PassThru\r\n\
+               if ($proc.ExitCode -ne 0) {{ throw \"Installer exited with code $($proc.ExitCode)\" }}\r\n\
+               Start-Sleep -Seconds 1\r\n\
+               if (Test-Path -LiteralPath '{exe_str}') {{\r\n\
+                 Start-Process -FilePath '{exe_str}'\r\n\
+               }} elseif (Test-Path -LiteralPath (Join-Path '{bin_root_str}' 'Ambi.exe')) {{\r\n\
+                 Start-Process -FilePath (Join-Path '{bin_root_str}' 'Ambi.exe')\r\n\
+               }}\r\n\
+             {common_footer}"
         ),
         ReleaseAssetKind::WindowsPortable => format!(
-            "$ErrorActionPreference = 'SilentlyContinue'\r\n\
-             for ($i = 0; $i -lt 40; $i++) {{\r\n\
-               if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}\r\n\
-               Start-Sleep -Milliseconds 250\r\n\
-             }}\r\n\
-             {hash_guard}\
-             $stage = Join-Path '{updates_dir_str}' ('stage_' + [System.Guid]::NewGuid().ToString('N'))\r\n\
-             Expand-Archive -LiteralPath '{file_str}' -DestinationPath $stage -Force\r\n\
-             $srcRoot = $stage\r\n\
-             $subDirs = Get-ChildItem -LiteralPath $stage -Directory\r\n\
-             if ($subDirs.Count -eq 1 -and (Test-Path (Join-Path $subDirs[0].FullName 'Ambi.exe'))) {{\r\n\
-               $srcRoot = $subDirs[0].FullName\r\n\
-             }}\r\n\
-             Get-ChildItem -LiteralPath $srcRoot -Force | ForEach-Object {{\r\n\
-               if ($_.Name -eq 'data' -or $_.Name -eq 'portable.flag') {{ return }}\r\n\
-               if ($_.Name -eq 'rules') {{\r\n\
-                 New-Item -ItemType Directory -Path (Join-Path '{bin_root_str}' 'rules') -Force | Out-Null\r\n\
-                 Get-ChildItem -LiteralPath $_.FullName -Filter '*.srs' | ForEach-Object {{\r\n\
-                   Copy-Item -LiteralPath $_.FullName -Destination (Join-Path (Join-Path '{bin_root_str}' 'rules') $_.Name) -Force\r\n\
+            "{common_preamble}\
+               Add-Type -AssemblyName System.IO.Compression\r\n\
+               $stage = Join-Path '{updates_dir_str}' ('stage_' + [System.Guid]::NewGuid().ToString('N'))\r\n\
+               $binRootFull = [System.IO.Path]::GetFullPath('{bin_root_str}').TrimEnd('\\') + '\\'\r\n\
+               try {{\r\n\
+                 New-Item -ItemType Directory -Path $stage -Force | Out-Null\r\n\
+                 $stageFull = [System.IO.Path]::GetFullPath($stage).TrimEnd('\\') + '\\'\r\n\
+                 $zip = New-Object System.IO.Compression.ZipArchive($lockStream, [System.IO.Compression.ZipArchiveMode]::Read, $true)\r\n\
+                 try {{\r\n\
+                   if ($zip.Entries.Count -gt 2000) {{ throw 'Archive entry limit exceeded' }}\r\n\
+                   [int64]$totalBytes = 0\r\n\
+                   [int64]$maxBytes = 536870912\r\n\
+                   $buf = New-Object byte[] 65536\r\n\
+                   foreach ($entry in $zip.Entries) {{\r\n\
+                     $unixMode = ($entry.ExternalAttributes -shr 16) -band 0xF000\r\n\
+                     if ($unixMode -eq 0xA000 -or (($entry.ExternalAttributes -band 0x0400) -ne 0)) {{\r\n\
+                       throw \"Archive contains forbidden symlink/reparse entry: $($entry.FullName)\"\r\n\
+                     }}\r\n\
+                     $entryNorm = $entry.FullName.Replace('/', '\\')\r\n\
+                     if ($entryNorm.Contains('..') -or [System.IO.Path]::IsPathRooted($entryNorm)) {{\r\n\
+                       throw \"Archive contains unsafe path: $($entry.FullName)\"\r\n\
+                     }}\r\n\
+                     $destPath = [System.IO.Path]::GetFullPath((Join-Path $stage $entryNorm))\r\n\
+                     if (-not $destPath.StartsWith($stageFull, [System.StringComparison]::OrdinalIgnoreCase)) {{\r\n\
+                       throw \"Zip-slip path blocked: $($entry.FullName)\"\r\n\
+                     }}\r\n\
+                     if ([string]::IsNullOrEmpty($entry.Name)) {{\r\n\
+                       New-Item -ItemType Directory -Path $destPath -Force | Out-Null\r\n\
+                       continue\r\n\
+                     }}\r\n\
+                     $parentDir = Split-Path -Parent $destPath\r\n\
+                     if (-not (Test-Path -LiteralPath $parentDir)) {{\r\n\
+                       New-Item -ItemType Directory -Path $parentDir -Force | Out-Null\r\n\
+                     }}\r\n\
+                     $inStream = $entry.Open()\r\n\
+                     $outStream = [System.IO.File]::Create($destPath)\r\n\
+                     try {{\r\n\
+                       while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {{\r\n\
+                         $totalBytes += $read\r\n\
+                         if ($totalBytes -gt $maxBytes) {{ throw 'Archive expanded size limit exceeded' }}\r\n\
+                         $outStream.Write($buf, 0, $read)\r\n\
+                       }}\r\n\
+                     }} finally {{\r\n\
+                       $outStream.Dispose()\r\n\
+                       $inStream.Dispose()\r\n\
+                     }}\r\n\
+                   }}\r\n\
+                 }} finally {{\r\n\
+                   $zip.Dispose()\r\n\
                  }}\r\n\
-                 return\r\n\
+                 $srcRoot = $stage\r\n\
+                 $subDirs = @(Get-ChildItem -LiteralPath $stage -Directory)\r\n\
+                 if ($subDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $subDirs[0].FullName 'Ambi.exe'))) {{\r\n\
+                   $srcRoot = $subDirs[0].FullName\r\n\
+                 }}\r\n\
+                 Get-ChildItem -LiteralPath $srcRoot -Force | ForEach-Object {{\r\n\
+                   if ($_.Name -eq 'data' -or $_.Name -eq 'runtime' -or $_.Name -eq 'portable.flag') {{ return }}\r\n\
+                   if ($_.Name -eq 'rules') {{\r\n\
+                     $rulesDst = Join-Path '{bin_root_str}' 'rules'\r\n\
+                     New-Item -ItemType Directory -Path $rulesDst -Force | Out-Null\r\n\
+                     Get-ChildItem -LiteralPath $_.FullName -Filter '*.srs' | ForEach-Object {{\r\n\
+                       Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $rulesDst $_.Name) -Force\r\n\
+                     }}\r\n\
+                     return\r\n\
+                   }}\r\n\
+                   $dstItem = [System.IO.Path]::GetFullPath((Join-Path '{bin_root_str}' $_.Name))\r\n\
+                   if (-not $dstItem.StartsWith($binRootFull, [System.StringComparison]::OrdinalIgnoreCase)) {{\r\n\
+                     throw \"Refusing copy outside install root: $($_.Name)\"\r\n\
+                   }}\r\n\
+                   Copy-Item -LiteralPath $_.FullName -Destination $dstItem -Recurse -Force\r\n\
+                 }}\r\n\
+                 $targetExe = Join-Path '{bin_root_str}' 'Ambi.exe'\r\n\
+                 if (Test-Path -LiteralPath $targetExe) {{ Start-Process -FilePath $targetExe }}\r\n\
+               }} finally {{\r\n\
+                 if (Test-Path -LiteralPath $stage) {{ Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }}\r\n\
                }}\r\n\
-               Copy-Item -LiteralPath $_.FullName -Destination '{bin_root_str}' -Recurse -Force\r\n\
-             }}\r\n\
-             Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue\r\n\
-             $targetExe = Join-Path '{bin_root_str}' 'Ambi.exe'\r\n\
-             if (Test-Path $targetExe) {{ Start-Process -FilePath $targetExe }}\r\n\
-             Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n"
+             {common_footer}"
         ),
         ReleaseAssetKind::AndroidApk => {
             return Err("Android APK не устанавливается на Windows".to_string());
         }
     };
 
-    fs::write(&script_path, script_body.as_bytes())
+    // Write UTF-8 WITH BOM so Windows PowerShell 5.1 preserves Cyrillic usernames/paths.
+    let mut script_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&script_path)
         .map_err(|_| "Не удалось подготовить скрипт установки обновления".to_string())?;
+    script_file
+        .write_all(b"\xEF\xBB\xBF")
+        .and_then(|_| script_file.write_all(script_body.as_bytes()))
+        .and_then(|_| script_file.flush())
+        .map_err(|_| "Не удалось записать скрипт установки обновления".to_string())?;
+    drop(script_file);
 
     let mut cmd = std::process::Command::new(crate::win_util::powershell_exe_path());
     cmd.args([
@@ -998,6 +1257,7 @@ mod tests {
         assert_eq!(parse_semver("v1.0.3"), Some((1, 0, 3)));
         assert_eq!(parse_semver("1.2.0-beta.1"), Some((1, 2, 0)));
         assert!(is_prerelease_tag("v1.2.0-beta.1"));
+        assert!(is_prerelease_tag("v1.2.0+build.1"));
         assert!(!is_prerelease_tag("v1.2.0"));
         assert_eq!(parse_semver("invalid"), None);
         assert!(is_newer_version("1.0.3", "v1.0.4"));
@@ -1011,8 +1271,22 @@ mod tests {
         assert!(is_allowed_download_url(
             "https://github.com/Gomegan/Ambi-VPN-Client/releases/download/v1.0.4/Ambi-1.0.4-win64-setup.exe"
         ));
-        assert!(is_allowed_download_url(
+        // Initial download URL must NOT accept arbitrary CDN URLs directly; CDN hosts are redirect-only.
+        assert!(!is_allowed_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(is_allowed_download_redirect_url(
+            &Url::parse("https://objects.githubusercontent.com/github-production-release-asset/123").unwrap()
+        ));
+        assert!(!is_allowed_download_redirect_url(
+            &Url::parse("https://github.com/Attacker/Malware/releases/download/v1.0.4/setup.exe").unwrap()
+        ));
+        // Path traversal or nested paths must be rejected
+        assert!(!is_allowed_download_url(
+            "https://github.com/Gomegan/Ambi-VPN-Client/releases/download/v1.0.4/../v1.0.3/setup.exe"
+        ));
+        assert!(!is_allowed_download_url(
+            "https://github.com/Gomegan/Ambi-VPN-Client/releases/download/v1.0.4/sub/setup.exe"
         ));
         // Arbitrary third-party repo on github.com must be rejected
         assert!(!is_allowed_download_url(

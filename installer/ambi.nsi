@@ -92,8 +92,103 @@ VIAddVersionKey "LegalCopyright" "Ambi"
 !define MUI_ICON "${ICON_FILE}"
 !define MUI_UNICON "${ICON_FILE}"
 !define MUI_ABORTWARNING
-!define MUI_FINISHPAGE_RUN "$INSTDIR\Ambi.exe"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchAmbiUnelevated
 !define MUI_FINISHPAGE_RUN_TEXT "Запустить Ambi"
+
+; Validate $INSTDIR against unsafe roots, system directories, UNC paths, and symlinks/junctions.
+; Returns "OK" on stack if safe, otherwise an error message.
+Function ValidateInstDir
+  Exch $R0 ; candidate path
+  Push $R1
+  Push $R2
+  StrLen $R1 $R0
+  ${If} $R1 < 6
+    StrCpy $R0 "Путь установки слишком короткий или указывает на корень диска."
+    Goto vid_done
+  ${EndIf}
+  StrCpy $R1 $R0 2
+  ${If} $R1 == "\\"
+    StrCpy $R0 "Сетевые (UNC) пути установки не поддерживаются."
+    Goto vid_done
+  ${EndIf}
+  StrCpy $R1 $R0 1 1
+  ${If} $R1 != ":"
+    StrCpy $R0 "Укажите абсолютный локальный путь установки."
+    Goto vid_done
+  ${EndIf}
+  ; Trim trailing backslash for exact directory comparison
+  StrCpy $R1 $R0 1 -1
+  ${If} $R1 == "\"
+    StrCpy $R0 $R0 -1
+  ${EndIf}
+  ${If} $R0 == "$PROGRAMFILES64"
+  ${OrIf} $R0 == "$PROGRAMFILES"
+  ${OrIf} $R0 == "$WINDIR"
+  ${OrIf} $R0 == "$SYSDIR"
+  ${OrIf} $R0 == "$TEMP"
+  ${OrIf} $R0 == "$DESKTOP"
+  ${OrIf} $R0 == "$PROFILE"
+  ${OrIf} $R0 == "$LOCALAPPDATA"
+  ${OrIf} $R0 == "$APPDATA"
+    StrCpy $R0 "Нельзя устанавливать Ambi прямо в системную или общую папку. Выберите подпапку, например $PROGRAMFILES64\Ambi."
+    Goto vid_done
+  ${EndIf}
+  ; Reject existing reparse points (symlink / junction)
+  System::Call 'kernel32::GetFileAttributesW(w "$R0") i .r2'
+  ${If} $2 != -1
+    IntOp $R1 $2 & 0x0400
+    ${If} $R1 != 0
+      StrCpy $R0 "Папка установки не должна быть символической ссылкой или junction."
+      Goto vid_done
+    ${EndIf}
+  ${EndIf}
+  ; Require dedicated folder ending in \Ambi (or named Ambi) so icacls /T cannot lock unrelated folders
+  StrCpy $R1 $R0 "" -5
+  ${If} $R1 != "\Ambi"
+    StrCpy $R0 "Для безопасности AmbiService папка установки должна заканчиваться на \Ambi (например, $PROGRAMFILES64\Ambi)."
+    Goto vid_done
+  ${EndIf}
+  StrCpy $R0 "OK"
+  vid_done:
+  Pop $R2
+  Pop $R1
+  Exch $R0
+FunctionEnd
+
+Function .onInit
+  SetShellVarContext all
+  SetRegView 64
+FunctionEnd
+
+Function .onVerifyInstDir
+  Push $INSTDIR
+  Call ValidateInstDir
+  Pop $0
+  ${If} $0 != "OK"
+    Abort
+  ${EndIf}
+FunctionEnd
+
+Function LaunchAmbiUnelevated
+  IfFileExists "$INSTDIR\Ambi.exe" 0 +2
+    Exec '"$WINDIR\explorer.exe" "$INSTDIR\Ambi.exe"'
+FunctionEnd
+
+Function un.onInit
+  SetShellVarContext all
+  SetRegView 64
+  StrLen $0 $INSTDIR
+  ${If} $0 < 6
+    MessageBox MB_OK|MB_ICONSTOP "Некорректный каталог удаления: $INSTDIR" /SD IDOK
+    Abort
+  ${EndIf}
+  StrCpy $0 $INSTDIR "" -5
+  ${If} $0 != "\Ambi"
+    MessageBox MB_OK|MB_ICONSTOP "Отказ удаления: путь $INSTDIR не оканчивается на \Ambi." /SD IDOK
+    Abort
+  ${EndIf}
+FunctionEnd
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -110,8 +205,21 @@ VIAddVersionKey "LegalCopyright" "Ambi"
 Section "Ambi и служба AmbiService" SecCore
   SectionIn RO
   SetRegView 64
+  SetShellVarContext all
 
-  ; Stop running AmbiService and Ambi.exe cleanly before replacing files
+  ; Re-validate $INSTDIR for silent /S /D=... installations
+  Push $INSTDIR
+  Call ValidateInstDir
+  Pop $0
+  ${If} $0 != "OK"
+    MessageBox MB_OK|MB_ICONSTOP "$0" /SD IDOK
+    Abort "$0"
+  ${EndIf}
+
+  ; Stop running AmbiService, Ambi.exe, and any standalone runners/cores inside $INSTDIR
+  IfFileExists "$INSTDIR\rf-vpn-runner.exe" 0 +3
+    nsExec::ExecToLog '"$INSTDIR\rf-vpn-runner.exe" stop'
+    Pop $0
   nsExec::ExecToLog '"$SYSDIR\sc.exe" stop AmbiService'
   Pop $0
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM Ambi.exe /F'
@@ -139,14 +247,53 @@ Section "Ambi и служба AmbiService" SecCore
     Sleep 400
     Goto wait_stop_install
   wait_stop_install_done:
+  ; Kill lingering standalone rf-vpn-runner / sing-box / xray strictly launched from $INSTDIR
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AMBI_INSTDIR", w "$INSTDIR")'
+  nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$d=[IO.Path]::GetFullPath($$env:AMBI_INSTDIR).TrimEnd([char]92)+[char]92; Get-CimInstance Win32_Process | Where-Object { ($$_.Name -in 'rf-vpn-runner.exe','sing-box.exe','xray.exe') -and $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$d,[StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+  Pop $0
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AMBI_INSTDIR", p 0)'
 
   SetOutPath "$INSTDIR"
   File /r "${STAGING_DIR}\*.*"
 
-  ; Lock down $INSTDIR ACLs so non-admin users cannot hijack SYSTEM service binaries/DLLs
+  ; Lock down $INSTDIR ACLs recursively so non-admin users cannot hijack SYSTEM service binaries/DLLs
   ; SIDs: S-1-5-18 (SYSTEM), S-1-5-32-544 (Administrators), S-1-5-32-545 (Users)
-  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$INSTDIR" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(OI)(CI)RX"'
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$INSTDIR" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(OI)(CI)RX" /T /C'
   Pop $0
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "Не удалось применить защищённые права доступа на $INSTDIR (icacls код $0)." /SD IDOK
+    Abort "icacls failed: $0"
+  ${EndIf}
+
+  ; Pre-create and lock %ProgramData%\Ambi service-runtime tree before starting AmbiService
+  CreateDirectory "$APPDATA\Ambi"
+  CreateDirectory "$APPDATA\Ambi\service-runtime"
+  CreateDirectory "$APPDATA\Ambi\service-runtime\configs"
+  CreateDirectory "$APPDATA\Ambi\service-runtime\state"
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$APPDATA\Ambi" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(RX)"'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "Не удалось защитить $APPDATA\Ambi (icacls код $0)." /SD IDOK
+    Abort "icacls ProgramData\Ambi failed: $0"
+  ${EndIf}
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$APPDATA\Ambi\service-runtime" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(RX)"'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "Не удалось защитить service-runtime (icacls код $0)." /SD IDOK
+    Abort "icacls service-runtime failed: $0"
+  ${EndIf}
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$APPDATA\Ambi\service-runtime\configs" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F"'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "Не удалось защитить service-runtime\configs (icacls код $0)." /SD IDOK
+    Abort "icacls configs failed: $0"
+  ${EndIf}
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$APPDATA\Ambi\service-runtime\state" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(RX)"'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "Не удалось защитить service-runtime\state (icacls код $0)." /SD IDOK
+    Abort "icacls state failed: $0"
+  ${EndIf}
 
   ; Install or update Windows Service AmbiService (runs rf-vpn-runner.exe service under LocalSystem)
   nsExec::ExecToLog '"$SYSDIR\sc.exe" query AmbiService'
@@ -154,16 +301,34 @@ Section "Ambi и служба AmbiService" SecCore
   ${If} $0 == 0
     nsExec::ExecToLog '"$SYSDIR\sc.exe" config AmbiService binPath= "\"$INSTDIR\rf-vpn-runner.exe\" service" start= auto DisplayName= "Ambi VPN Service"'
     Pop $0
+    ${If} $0 != 0
+      MessageBox MB_OK|MB_ICONSTOP "Не удалось обновить службу AmbiService (sc.exe код $0)." /SD IDOK
+      Abort "sc config failed: $0"
+    ${EndIf}
   ${Else}
     nsExec::ExecToLog '"$SYSDIR\sc.exe" create AmbiService binPath= "\"$INSTDIR\rf-vpn-runner.exe\" service" start= auto DisplayName= "Ambi VPN Service"'
     Pop $0
+    ${If} $0 != 0
+      MessageBox MB_OK|MB_ICONSTOP "Не удалось создать службу AmbiService (sc.exe код $0)." /SD IDOK
+      Abort "sc create failed: $0"
+    ${EndIf}
   ${EndIf}
   nsExec::ExecToLog '"$SYSDIR\sc.exe" description AmbiService "Ambi VPN TUN Service (runs sing-box and xray without UAC)"'
   Pop $0
+  ${If} $0 != 0
+    DetailPrint "Предупреждение: sc description завершился с кодом $0"
+  ${EndIf}
   nsExec::ExecToLog '"$SYSDIR\sc.exe" failure AmbiService reset= 86400 actions= restart/3000/restart/5000/""/0'
   Pop $0
+  ${If} $0 != 0
+    DetailPrint "Предупреждение: sc failure завершился с кодом $0"
+  ${EndIf}
   nsExec::ExecToLog '"$SYSDIR\sc.exe" start AmbiService'
   Pop $0
+  ${If} $0 != 0
+    DetailPrint "Предупреждение: sc start AmbiService завершился с кодом $0"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Ambi установлен, но служба AmbiService не запустилась (код $0). Режим TUN может запросить UAC при запуске." /SD IDOK
+  ${EndIf}
 
   ; Start Menu shortcut (app launch only)
   RMDir /r "$SMPROGRAMS\Ambi"
@@ -217,6 +382,12 @@ LangString DESC_SecProtocols ${LANG_ENGLISH} "Open incy:// and ambi:// subscript
 
 Section "Uninstall"
   SetRegView 64
+  SetShellVarContext all
+
+  ; Stop running client cleanly before removing AmbiService
+  IfFileExists "$INSTDIR\rf-vpn-runner.exe" 0 +3
+    nsExec::ExecToLog '"$INSTDIR\rf-vpn-runner.exe" stop'
+    Pop $0
 
   ; Stop and delete AmbiService (poll until STOPPED up to 10s)
   nsExec::ExecToLog '"$SYSDIR\sc.exe" stop AmbiService'
@@ -246,22 +417,21 @@ Section "Uninstall"
   nsExec::ExecToLog '"$SYSDIR\sc.exe" delete AmbiService'
   Pop $0
 
-  ; Stop Ambi.exe if running
+  ; Stop Ambi.exe and any stray cores from $INSTDIR
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM Ambi.exe /F'
   Pop $0
   Sleep 400
 
+  ; Restore/clear ONLY Ambi's system proxy using reset-network.ps1 (leaves third-party proxies intact)
+  SetShellVarContext current
+  IfFileExists "$INSTDIR\reset-network.ps1" 0 +3
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\reset-network.ps1" -UserRuntimeDir "$LOCALAPPDATA\Ambi\runtime"'
+    Pop $0
+
   ; Clean up service isolated runtime in %ProgramData%\Ambi\service-runtime
   SetShellVarContext all
   RMDir /r "$APPDATA\Ambi\service-runtime"
-  SetShellVarContext current
-
-  ; Force-clear current user's WinINET system proxy and refresh WinINET
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyEnable" 0
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyServer"
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyOverride"
-  System::Call 'wininet::InternetSetOptionW(p 0, i 39, p 0, i 0)'
-  System::Call 'wininet::InternetSetOptionW(p 0, i 37, p 0, i 0)'
+  RMDir "$APPDATA\Ambi"
 
   ; Remove Windows Run autostart entry
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Ambi"
@@ -271,17 +441,53 @@ Section "Uninstall"
   ${If} $1 == '"$INSTDIR\Ambi.exe" "%1"'
     DeleteRegKey HKLM "Software\Classes\incy"
   ${EndIf}
-  DeleteRegKey HKLM "Software\Classes\ambi"
+  ReadRegStr $1 HKLM "Software\Classes\ambi\shell\open\command" ""
+  ${If} $1 == '"$INSTDIR\Ambi.exe" "%1"'
+    DeleteRegKey HKLM "Software\Classes\ambi"
+  ${EndIf}
 
-  ; Remove shortcuts and install directory
+  ; Remove all-users shortcuts
   Delete "$DESKTOP\Ambi.lnk"
   Delete "$SMPROGRAMS\Ambi.lnk"
   RMDir /r "$SMPROGRAMS\Ambi"
-  RMDir /r "$INSTDIR"
+
+  ; Remove known installed files explicitly instead of blind RMDir /r "$INSTDIR"
+  Delete "$INSTDIR\Ambi.exe"
+  Delete "$INSTDIR\rf-vpn-runner.exe"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\THIRD_PARTY_NOTICES.txt"
+  Delete "$INSTDIR\reset-network.ps1"
+  Delete "$INSTDIR\Reset-Network.cmd"
+  Delete "$INSTDIR\portable.flag"
+  Delete "$INSTDIR\Uninstall.exe"
+
+  Delete "$INSTDIR\bin\sing-box.exe"
+  Delete "$INSTDIR\bin\xray.exe"
+  Delete "$INSTDIR\bin\wintun.dll"
+  RMDir "$INSTDIR\bin"
+
+  Delete "$INSTDIR\rules\geoip-ru.srs"
+  Delete "$INSTDIR\rules\geosite-category-ru.srs"
+  Delete "$INSTDIR\rules\geosite-category-gov-ru.srs"
+  Delete "$INSTDIR\rules\geosite-category-bank-ru.srs"
+  Delete "$INSTDIR\rules\geosite-category-ecommerce-ru.srs"
+  Delete "$INSTDIR\rules\geosite-category-education-ru.srs"
+  Delete "$INSTDIR\rules\geosite-category-media-ru.srs"
+  Delete "$INSTDIR\rules\user-direct.json"
+  Delete "$INSTDIR\rules\user-eu.json"
+  Delete "$INSTDIR\rules\user-us.json"
+  Delete "$INSTDIR\rules\user-block.json"
+  RMDir "$INSTDIR\rules"
+
+  IfFileExists "$INSTDIR\ui\index.html" 0 +2
+    RMDir /r "$INSTDIR\ui"
+
+  RMDir "$INSTDIR"
 
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ambi"
   DeleteRegKey HKLM "Software\Ambi"
 
+  SetShellVarContext current
   IfSilent skip_user_data_prompt
   MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Удалить настройки и подписки пользователя в $LOCALAPPDATA\Ambi?$\r$\n$\r$\nНажмите «Нет», чтобы сохранить данные." IDNO skip_user_data_prompt
   RMDir /r "$LOCALAPPDATA\Ambi"

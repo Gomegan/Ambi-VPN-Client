@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [switch]$RebuildCores
+    [switch]$RebuildCores,
+    [string]$SigningKeyPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,17 +54,22 @@ if (-not (Test-Path $KeystorePath) -or -not (Test-Path $KeystorePropsPath)) {
     if (Test-Path $KeystorePath) { Remove-Item $KeystorePath -Force }
 
     $pass = New-RandomAlnumPassword 24
-    & keytool -genkeypair -v `
-        -keystore $KeystorePath `
-        -storetype PKCS12 `
-        -keyalg RSA `
-        -keysize 4096 `
-        -validity 10000 `
-        -alias ambi `
-        -storepass $pass `
-        -keypass $pass `
-        -dname "CN=Ambi VPN, O=Ambi, C=RU"
-    if ($LASTEXITCODE -ne 0) { throw "keytool failed with exit code $LASTEXITCODE" }
+    $env:AMBI_KEYTOOL_PASS = $pass
+    try {
+        & keytool -genkeypair -v `
+            -keystore $KeystorePath `
+            -storetype PKCS12 `
+            -keyalg RSA `
+            -keysize 4096 `
+            -validity 10000 `
+            -alias ambi `
+            -storepass:env AMBI_KEYTOOL_PASS `
+            -keypass:env AMBI_KEYTOOL_PASS `
+            -dname "CN=Ambi VPN, O=Ambi, C=RU"
+        if ($LASTEXITCODE -ne 0) { throw "keytool failed with exit code $LASTEXITCODE" }
+    } finally {
+        Remove-Item Env:AMBI_KEYTOOL_PASS -ErrorAction SilentlyContinue
+    }
 
     $propsContent = @(
         "storeFile=keystore/ambi-release.jks",
@@ -72,6 +78,9 @@ if (-not (Test-Path $KeystorePath) -or -not (Test-Path $KeystorePropsPath)) {
         "keyPassword=$pass"
     ) -join "`n"
     [System.IO.File]::WriteAllText($KeystorePropsPath, "$propsContent`n", [System.Text.UTF8Encoding]::new($false))
+    $curUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls.exe $KeystorePath /inheritance:r /grant:r "*S-1-5-18:F" /grant:r "*S-1-5-32-544:F" /grant:r "*${curUser}:F" | Out-Null
+    & icacls.exe $KeystorePropsPath /inheritance:r /grant:r "*S-1-5-18:F" /grant:r "*S-1-5-32-544:F" /grant:r "*${curUser}:F" | Out-Null
 } else {
     Write-Host "[2/4] Using existing local release keystore ($KeystorePath)."
 }
@@ -94,7 +103,10 @@ if (-not (Test-Path $ReleaseApkSrc)) {
 $GradleBuildPath = Join-Path $AndroidDir "app\build.gradle.kts"
 $GradleText = Get-Content -LiteralPath $GradleBuildPath -Raw
 $VerMatch = [regex]::Match($GradleText, 'versionName\s*=\s*"([^"]+)"')
-$AndroidVersion = if ($VerMatch.Success) { $VerMatch.Groups[1].Value.Trim() } else { "1.0.4" }
+if (-not $VerMatch.Success) {
+    throw "Failed to parse versionName from $GradleBuildPath"
+}
+$AndroidVersion = $VerMatch.Groups[1].Value.Trim()
 
 $DistAndroidDir = Join-Path $RepoRoot "dist-release\android"
 New-Item -ItemType Directory -Force -Path $DistAndroidDir | Out-Null
@@ -130,12 +142,32 @@ $SumsAndroidPath = Join-Path $DistAndroidDir "SHA256SUMS-android.txt"
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 [System.IO.File]::WriteAllText($SumsAndroidPath, "$hash  $ApkName`n", $utf8NoBom)
 
-# Also merge APK hash into root dist-release\SHA256SUMS.txt if present
+# Merge APK hash into root dist-release\SHA256SUMS.txt only if it is NOT already signed
+# (or re-sign immediately when a signing key is provided), so we never break SHA256SUMS.txt.sig.
 $RootSums = Join-Path $RepoRoot "dist-release\SHA256SUMS.txt"
+$RootSig = Join-Path $RepoRoot "dist-release\SHA256SUMS.txt.sig"
 if (Test-Path -LiteralPath $RootSums) {
-    $existingLines = Get-Content -LiteralPath $RootSums | Where-Object { $_ -and ($_ -notmatch [regex]::Escape($ApkName)) }
-    $merged = @($existingLines) + @("$hash  $ApkName")
-    [System.IO.File]::WriteAllText($RootSums, ($merged -join "`n") + "`n", $utf8NoBom)
+    $hasRootSig = Test-Path -LiteralPath $RootSig
+    $canResign = (-not [string]::IsNullOrWhiteSpace($SigningKeyPath) -and (Test-Path -LiteralPath $SigningKeyPath)) -or (-not [string]::IsNullOrWhiteSpace($env:AMBI_UPDATE_SIGNING_KEY))
+    if ($hasRootSig -and -not $canResign) {
+        Write-Warning "dist-release\SHA256SUMS.txt is already signed (.sig exists); skipping root merge to avoid invalidating signature. Use SHA256SUMS-android.txt or pass -SigningKeyPath to re-sign."
+    } else {
+        $existingLines = Get-Content -LiteralPath $RootSums | Where-Object { $_ -and ($_ -notmatch [regex]::Escape($ApkName)) }
+        $merged = @($existingLines) + @("$hash  $ApkName")
+        [System.IO.File]::WriteAllText($RootSums, ($merged -join "`n") + "`n", $utf8NoBom)
+        if ($canResign) {
+            $Runner = Join-Path $RepoRoot "target\release\rf-vpn-runner.exe"
+            if (-not (Test-Path -LiteralPath $Runner)) {
+                throw "Cannot re-sign merged SHA256SUMS.txt: missing $Runner"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($SigningKeyPath)) {
+                & $Runner update-sign --key-file $SigningKeyPath --input $RootSums --output $RootSig
+            } else {
+                & $Runner update-sign --input $RootSums --output $RootSig
+            }
+            if ($LASTEXITCODE -ne 0) { throw "Failed to re-sign merged SHA256SUMS.txt" }
+        }
+    }
 }
 
 Write-Host ""

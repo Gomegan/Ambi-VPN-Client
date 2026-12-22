@@ -661,11 +661,16 @@ pub fn verify_path_owner_for_client(path: &Path, client: &PipeClientIdentity) ->
     Ok(())
 }
 
-/// Applies a protected SDDL DACL directly onto a pinned directory handle opened with
-/// `FILE_FLAG_OPEN_REPARSE_POINT`, eliminating path-swap TOCTOU races.
-pub fn apply_protected_sddl_to_dir(dir: &Path, sddl: &str) -> Result<(), String> {
+/// Applies a protected SDDL DACL directly onto a pinned directory or regular-file handle opened
+/// with `FILE_FLAG_OPEN_REPARSE_POINT`, eliminating path-swap TOCTOU races.
+fn apply_protected_sddl_to_path(path: &Path, sddl: &str, expect_dir: bool) -> Result<(), String> {
     let sddl_w = to_wide_null(sddl);
-    let path_w = to_wide_null(&dir.to_string_lossy());
+    let path_w = to_wide_null(&path.to_string_lossy());
+    let flags = if expect_dir {
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    } else {
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT
+    };
     unsafe {
         let handle = CreateFileW(
             PCWSTR(path_w.as_ptr()),
@@ -673,23 +678,27 @@ pub fn apply_protected_sddl_to_dir(dir: &Path, sddl: &str) -> Result<(), String>
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            flags,
             None,
         )
-        .map_err(|e| format!("Не удалось открыть {} для настройки ACL: {e}", dir.display()))?;
+        .map_err(|e| format!("Не удалось открыть {} для настройки ACL: {e}", path.display()))?;
         let guard = OwnedHandle(handle);
 
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         GetFileInformationByHandle(guard.0, &mut info)
-            .map_err(|e| format!("GetFileInformationByHandle failed ({}): {e}", dir.display()))?;
+            .map_err(|e| format!("GetFileInformationByHandle failed ({}): {e}", path.display()))?;
         if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(format!(
-                "Каталог не должен быть симлинком/junction: {}",
-                dir.display()
+                "Путь не должен быть симлинком/junction: {}",
+                path.display()
             ));
         }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
-            return Err(format!("Путь не является каталогом: {}", dir.display()));
+        let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        if expect_dir && !is_dir {
+            return Err(format!("Путь не является каталогом: {}", path.display()));
+        }
+        if !expect_dir && is_dir {
+            return Err(format!("Ожидался обычный файл, а не каталог: {}", path.display()));
         }
 
         let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -723,13 +732,27 @@ pub fn apply_protected_sddl_to_dir(dir: &Path, sddl: &str) -> Result<(), String>
         if rc.0 != 0 {
             return Err(format!(
                 "Не удалось применить защищённый ACL на {} (код {})",
-                dir.display(),
+                path.display(),
                 rc.0
             ));
         }
     }
     let _ = null::<u8>();
     Ok(())
+}
+
+/// Applies a protected SDDL DACL directly onto a pinned directory handle opened with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, eliminating path-swap TOCTOU races.
+pub fn apply_protected_sddl_to_dir(dir: &Path, sddl: &str) -> Result<(), String> {
+    apply_protected_sddl_to_path(dir, sddl, true)
+}
+
+/// Locks a sensitive file (such as an Ed25519 release signing key) to SYSTEM, Administrators,
+/// and the current user SID only.
+pub fn apply_private_key_acl(file: &Path) -> Result<(), String> {
+    let sid = current_process_sid_string()?;
+    let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})");
+    apply_protected_sddl_to_path(file, &sddl, false)
 }
 
 /// Applies a protected SYSTEM + Administrators-only DACL to `dir`.

@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$Version = "1.0.16",
+    [string]$Version = "",
     [switch]$SkipCargoBuild,
     [string]$NsisPath = "",
     [string]$SigningKeyPath = ""
@@ -9,6 +9,20 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
+$CargoTomlPath = Join-Path $Root "Cargo.toml"
+$CargoText = Get-Content -LiteralPath $CargoTomlPath -Raw
+$CargoVerMatch = [regex]::Match($CargoText, '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"')
+if (-not $CargoVerMatch.Success) {
+    throw "Не удалось определить версию из Cargo.toml"
+}
+$CargoVersion = $CargoVerMatch.Groups[1].Value.Trim()
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = $CargoVersion
+} elseif ($Version.Trim().TrimStart('v') -ne $CargoVersion) {
+    throw "Версия -Version ($Version) не совпадает с Cargo.toml ($CargoVersion)"
+} else {
+    $Version = $Version.Trim().TrimStart('v')
+}
 $DistDir = Join-Path $Root "dist-release"
 $StagingCommon = Join-Path $DistDir "staging-common"
 $StagingPortable = Join-Path $DistDir "staging-portable"
@@ -191,14 +205,24 @@ $SumsPath = Join-Path $DistDir "SHA256SUMS.txt"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($SumsPath, ($hashLines -join "`n") + "`n", $utf8NoBom)
 
-# Optional Ed25519 signature over SHA256SUMS.txt (via -SigningKeyPath or $env:AMBI_UPDATE_SIGNING_KEY)
+# Ed25519 signature over SHA256SUMS.txt (via -SigningKeyPath or $env:AMBI_UPDATE_SIGNING_KEY)
 $SigPath = Join-Path $DistDir "SHA256SUMS.txt.sig"
-if (-not [string]::IsNullOrWhiteSpace($SigningKeyPath) -and (Test-Path -LiteralPath $SigningKeyPath)) {
+if (-not [string]::IsNullOrWhiteSpace($SigningKeyPath)) {
+    if (-not (Test-Path -LiteralPath $SigningKeyPath -PathType Leaf)) {
+        throw "Указанный файл ключа подписи не найден: $SigningKeyPath"
+    }
     & $TargetRunner update-sign --key-file $SigningKeyPath --input $SumsPath --output $SigPath
     if ($LASTEXITCODE -ne 0) { throw "Не удалось подписать SHA256SUMS.txt" }
 } elseif (-not [string]::IsNullOrWhiteSpace($env:AMBI_UPDATE_SIGNING_KEY)) {
     & $TargetRunner update-sign --input $SumsPath --output $SigPath
     if ($LASTEXITCODE -ne 0) { throw "Не удалось подписать SHA256SUMS.txt через AMBI_UPDATE_SIGNING_KEY" }
+} elseif (-not [string]::IsNullOrWhiteSpace($env:AMBI_UPDATE_PUBKEY_HEX)) {
+    throw "Задана переменная AMBI_UPDATE_PUBKEY_HEX, но отсутствует приватный ключ подписи (-SigningKeyPath или AMBI_UPDATE_SIGNING_KEY)"
+}
+
+if ((Test-Path -LiteralPath $SigPath) -and (-not [string]::IsNullOrWhiteSpace($env:AMBI_UPDATE_PUBKEY_HEX))) {
+    & $TargetRunner update-verify --input $SumsPath --sig $SigPath
+    if ($LASTEXITCODE -ne 0) { throw "Проверка созданной подписи SHA256SUMS.txt.sig не прошла" }
 }
 
 Write-Host "Готово! Артефакты в $DistDir :" -ForegroundColor Green

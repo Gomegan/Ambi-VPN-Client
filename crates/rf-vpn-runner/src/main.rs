@@ -107,6 +107,15 @@ enum Commands {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Проверить цифровую подпись Ed25519 файла SHA256SUMS.txt
+    UpdateVerify {
+        #[arg(long)]
+        pubkey_hex: Option<String>,
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        sig: PathBuf,
+    },
 }
 
 fn read_conflict_plan_checked(plan_path: &std::path::Path) -> Option<rf_vpn_core::conflicts::ConflictResolvePlan> {
@@ -141,8 +150,27 @@ fn main() {
         if let Some(parent) = out_secret.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Err(e) = std::fs::write(&out_secret, format!("{sk}\n")) {
-            eprintln!("Не удалось записать секретный ключ: {e}");
+        {
+            use std::io::Write as _;
+            let mut f = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_secret)
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("Не удалось создать секретный ключ (файл уже существует или недоступен): {e}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(e) = f.write_all(format!("{sk}\n").as_bytes()).and_then(|_| f.flush()) {
+                eprintln!("Не удалось записать секретный ключ: {e}");
+                std::process::exit(1);
+            }
+        }
+        if let Err(e) = rf_vpn_core::win_util::apply_private_key_acl(&out_secret) {
+            eprintln!("Не удалось ограничить права доступа на секретный ключ: {e}");
+            let _ = std::fs::remove_file(&out_secret);
             std::process::exit(1);
         }
         if let Some(pub_path) = out_public {
@@ -197,6 +225,48 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("Ошибка подписи: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Commands::UpdateVerify {
+        pubkey_hex,
+        input,
+        sig,
+    } = cli.command
+    {
+        let pubkey = match pubkey_hex
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("AMBI_UPDATE_PUBKEY_HEX").ok())
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(p) => p,
+            None => {
+                eprintln!("Укажите --pubkey-hex или переменную окружения AMBI_UPDATE_PUBKEY_HEX");
+                std::process::exit(1);
+            }
+        };
+        let payload = match std::fs::read(&input) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Не удалось прочитать {}: {e}", input.display());
+                std::process::exit(1);
+            }
+        };
+        let sig_txt = match std::fs::read_to_string(&sig) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Не удалось прочитать подпись {}: {e}", sig.display());
+                std::process::exit(1);
+            }
+        };
+        match rf_vpn_core::updater::verify_ed25519_signature(&payload, &sig_txt, &pubkey) {
+            Ok(()) => {
+                println!("Подпись Ed25519 подтверждена: {}", input.display());
+            }
+            Err(e) => {
+                eprintln!("Ошибка проверки подписи: {e}");
                 std::process::exit(1);
             }
         }
@@ -361,7 +431,7 @@ fn main() {
                     })
             }
         }
-        Commands::UpdateKeygen { .. } | Commands::UpdateSign { .. } => Ok(()),
+        Commands::UpdateKeygen { .. } | Commands::UpdateSign { .. } | Commands::UpdateVerify { .. } => Ok(()),
     };
 
     if let Err(e) = res {

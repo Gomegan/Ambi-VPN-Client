@@ -60,9 +60,7 @@ function Build-GoJniShared {
     Push-Location $ModuleDir
     try {
         if (-not (Test-Path (Join-Path $ModuleDir "go.sum"))) {
-            Write-Host "Running go mod tidy in $ModuleDir..."
-            & go mod tidy
-            if ($LASTEXITCODE -ne 0) { throw "go mod tidy failed in $ModuleDir" }
+            throw "Missing go.sum in $ModuleDir (refusing unverified auto go mod tidy during reproducible build)"
         }
 
         foreach ($abi in $Abis) {
@@ -81,7 +79,7 @@ function Build-GoJniShared {
             $env:CGO_CFLAGS = "-O2"
             $env:CGO_LDFLAGS = "-Wl,-z,max-page-size=16384 -Wl,--build-id=sha1"
 
-            $goArgs = @("build", "-buildmode=c-shared", "-trimpath")
+            $goArgs = @("build", "-mod=readonly", "-buildmode=c-shared", "-trimpath")
             if ($BuildTags) {
                 $goArgs += @("-tags", $BuildTags)
             }
