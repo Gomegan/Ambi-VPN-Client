@@ -1418,5 +1418,10 @@ mod tests {
         }
         assert!(out.contains("bypass=true"), "bypass=true must not be falsely redacted: {out}");
         assert!(out.contains("reside=1"), "reside=1 must not be falsely redacted: {out}");
+
+        let sb_auth = "ERROR [123 1.1s] inbound/mixed[mixed-in]: process connection from 127.0.0.1:63532: http: authentication failed, username=uabc123456, password=SecretPassWord99";
+        let sb_out = sanitize_log_line(sb_auth);
+        assert!(!sb_out.contains("uabc123456"), "username leaked: {sb_out}");
+        assert!(!sb_out.contains("SecretPassWord99"), "password leaked: {sb_out}");
     }
 }

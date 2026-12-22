@@ -24,6 +24,7 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 pub const AMBI_SERVICE_NAME: &str = "AmbiService";
 pub const AMBI_SERVICE_PIPE: &str = r"\\.\pipe\AmbiService";
+pub const AMBI_SERVICE_PROTOCOL_VERSION: u32 = 2;
 pub const MAX_IPC_LINE_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,6 +63,8 @@ pub struct ServiceResponse {
     #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]
+    pub protocol_version: Option<u32>,
+    #[serde(default)]
     pub running: bool,
     #[serde(default)]
     pub control: Option<ControlInfo>,
@@ -76,12 +79,19 @@ impl ServiceResponse {
         Self {
             ok: false,
             version: None,
+            protocol_version: None,
             running: false,
             control: None,
             resolve_result: None,
             error: Some(msg.into()),
         }
     }
+}
+
+pub fn is_compatible_service_response(resp: &ServiceResponse) -> bool {
+    resp.ok
+        && resp.protocol_version == Some(AMBI_SERVICE_PROTOCOL_VERSION)
+        && resp.version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
 }
 
 /// Validates a user-supplied `data_dir` for `AmbiService`:
@@ -386,8 +396,18 @@ pub fn send_service_request(
 pub fn is_service_available() -> bool {
     matches!(
         send_service_request_inner(&ServiceRequest::Ping, Duration::from_millis(800)),
-        Ok(resp) if resp.ok
+        Ok(resp) if is_compatible_service_response(&resp)
     )
+}
+
+/// Returns `true` only for non-portable installs when the running `AmbiService` matches both
+/// the client package version and IPC protocol version. Portable builds always use their own
+/// bundled `rf-vpn-runner.exe` and cores instead of delegating to a system service.
+pub fn is_service_available_for_paths(paths: &Paths) -> bool {
+    if paths.is_portable() {
+        return false;
+    }
+    is_service_available()
 }
 
 pub fn try_service_start_tun(paths: &Paths, state: &AppState) -> ServiceStartOutcome {
@@ -399,6 +419,26 @@ pub fn try_service_start_tun_with_owner(
     state: &AppState,
     owner_pid: Option<u32>,
 ) -> ServiceStartOutcome {
+    if paths.is_portable() {
+        return ServiceStartOutcome::Unavailable;
+    }
+    match send_service_request_inner(&ServiceRequest::Ping, Duration::from_millis(800)) {
+        Ok(resp) if is_compatible_service_response(&resp) => {}
+        Ok(resp) => {
+            crate::runner::append_runner_log(
+                paths,
+                &format!(
+                    "[WARN] Служба AmbiService несовместима (version={:?}, protocol={:?}, ожидалось {} / {}) — используется встроенный rf-vpn-runner.exe",
+                    resp.version,
+                    resp.protocol_version,
+                    env!("CARGO_PKG_VERSION"),
+                    AMBI_SERVICE_PROTOCOL_VERSION
+                ),
+            );
+            return ServiceStartOutcome::Unavailable;
+        }
+        Err(_) => return ServiceStartOutcome::Unavailable,
+    }
     let req = ServiceRequest::Start {
         data_dir: paths.root.to_string_lossy().into_owned(),
         mode: AppMode::Tun,
@@ -570,6 +610,7 @@ mod tests {
         let resp = ServiceResponse {
             ok: true,
             version: Some("1.0.0".into()),
+            protocol_version: Some(AMBI_SERVICE_PROTOCOL_VERSION),
             running: true,
             control: None,
             resolve_result: None,
@@ -580,6 +621,28 @@ mod tests {
         assert!(resp_parsed.ok);
         assert!(resp_parsed.running);
         assert_eq!(resp_parsed.version.as_deref(), Some("1.0.0"));
+        assert_eq!(resp_parsed.protocol_version, Some(AMBI_SERVICE_PROTOCOL_VERSION));
+
+        let compatible = ServiceResponse {
+            ok: true,
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            protocol_version: Some(AMBI_SERVICE_PROTOCOL_VERSION),
+            running: false,
+            control: None,
+            resolve_result: None,
+            error: None,
+        };
+        assert!(is_compatible_service_response(&compatible));
+        let stale_proto = ServiceResponse {
+            protocol_version: None,
+            ..compatible.clone()
+        };
+        assert!(!is_compatible_service_response(&stale_proto));
+        let stale_ver = ServiceResponse {
+            version: Some("1.0.15".into()),
+            ..compatible
+        };
+        assert!(!is_compatible_service_response(&stale_ver));
 
         let res_req = ServiceRequest::ResolveConflicts {
             services: vec!["WinDivert14".into(), "happd".into()],

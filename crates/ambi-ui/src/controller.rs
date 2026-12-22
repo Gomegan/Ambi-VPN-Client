@@ -34,7 +34,7 @@ use rf_vpn_core::runner::{
 };
 use rf_vpn_core::scanner::{probe_node_128kb, probe_udp_stun_burst, ScannerManager};
 use rf_vpn_core::service_ipc::{
-    is_service_available, try_service_resolve_conflicts, try_service_sync_user_rules,
+    is_service_available_for_paths, try_service_resolve_conflicts, try_service_sync_user_rules,
     ServiceResolveOutcome,
 };
 use rf_vpn_core::singbox_gen::{build_selector_plan_for_paths, random_hex, SelectorPlan};
@@ -230,7 +230,7 @@ impl SharedApp {
                 }
             }
         }
-        let avail = is_service_available();
+        let avail = is_service_available_for_paths(&self.paths);
         *lock_or_recover(&self.service_available_cache) = Some((Instant::now(), avail));
         avail
     }
@@ -586,7 +586,12 @@ pub async fn resolve_conflicts_and_connect_vpn(
         let paths_c = shared.paths.clone();
         let plan_c = plan.clone();
         let outcome = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, Option<std::path::PathBuf>), String> {
-            match try_service_resolve_conflicts(&plan_c) {
+            let resolve_outcome = if is_service_available_for_paths(&paths_c) {
+                try_service_resolve_conflicts(&plan_c)
+            } else {
+                ServiceResolveOutcome::Unavailable
+            };
+            match resolve_outcome {
                 ServiceResolveOutcome::Resolved(res) => Ok((res.warnings, None)),
                 ServiceResolveOutcome::Unsupported => {
                     let local = resolve_conflicts_system(&plan_c, &paths_c.bin_root);
@@ -2200,7 +2205,9 @@ pub async fn add_domain_rule_impl(
         add_user_rule_domain(&shared.paths, &list_name, &raw_domain)?
     };
     if let Some(ctrl) = check_live_control(&shared.paths) {
-        let _ = try_service_sync_user_rules(&shared.paths);
+        if ctrl.managed_by_service {
+            let _ = try_service_sync_user_rules(&shared.paths);
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
         let _ = close_connections_for_domain(&ctrl, &normalized).await;
     }
@@ -2217,7 +2224,9 @@ pub async fn remove_domain_rule_impl(
         let _ = remove_user_rule_domain(&shared.paths, &list_name, &domain)?;
     }
     if let Some(ctrl) = check_live_control(&shared.paths) {
-        let _ = try_service_sync_user_rules(&shared.paths);
+        if ctrl.managed_by_service {
+            let _ = try_service_sync_user_rules(&shared.paths);
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
         let _ = close_connections_for_domain(&ctrl, &domain).await;
     }

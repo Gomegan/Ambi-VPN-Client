@@ -15,7 +15,7 @@ use crate::xray_gen::{generate_xray_config_ex, XrayGenOptions};
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1333,8 +1333,129 @@ impl Drop for ShutdownListenerGuard {
     }
 }
 
+const CORE_LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const CORE_LOG_LINE_MAX_BYTES: usize = 16 * 1024;
+
+struct SanitizedLogSink {
+    file: fs::File,
+    bytes_written: u64,
+    max_bytes: u64,
+}
+
+impl SanitizedLogSink {
+    fn create(path: &Path, max_bytes: u64) -> Result<Self, String> {
+        let file = fs::File::create(path)
+            .map_err(|e| format!("Не удалось создать {}: {e}", path.display()))?;
+        Ok(Self {
+            file,
+            bytes_written: 0,
+            max_bytes,
+        })
+    }
+
+    fn write_line(&mut self, raw_line: &str) {
+        let clean = crate::store::sanitize_log_line(raw_line);
+        let needed = (clean.len() as u64).saturating_add(1);
+        if self.bytes_written.saturating_add(needed) > self.max_bytes {
+            let _ = self.file.set_len(0);
+            let _ = self.file.seek(SeekFrom::Start(0));
+            let marker = b"[WARN] log rotated (max size reached)\n";
+            let _ = self.file.write_all(marker);
+            self.bytes_written = marker.len() as u64;
+        }
+        let _ = self.file.write_all(clean.as_bytes());
+        let _ = self.file.write_all(b"\n");
+        let _ = self.file.flush();
+        self.bytes_written = self.bytes_written.saturating_add(needed);
+    }
+}
+
+fn spawn_sanitized_stream_reader<R: Read + Send + 'static>(
+    stream: R,
+    sink: Arc<Mutex<SanitizedLogSink>>,
+    label: &'static str,
+) {
+    let _ = std::thread::Builder::new()
+        .name(format!("ambi-log-{label}"))
+        .spawn(move || {
+            let mut reader = BufReader::with_capacity(8 * 1024, stream);
+            let mut buf = Vec::with_capacity(512);
+            loop {
+                buf.clear();
+                let mut total = 0usize;
+                let mut hit_eof = false;
+                while total < CORE_LOG_LINE_MAX_BYTES {
+                    let avail = match reader.fill_buf() {
+                        Ok(b) => b,
+                        Err(_) => {
+                            hit_eof = true;
+                            break;
+                        }
+                    };
+                    if avail.is_empty() {
+                        hit_eof = true;
+                        break;
+                    }
+                    let take_limit = avail.len().min(CORE_LOG_LINE_MAX_BYTES - total);
+                    if let Some(pos) = avail[..take_limit].iter().position(|&b| b == b'\n') {
+                        buf.extend_from_slice(&avail[..pos]);
+                        reader.consume(pos + 1);
+                        break;
+                    }
+                    buf.extend_from_slice(&avail[..take_limit]);
+                    reader.consume(take_limit);
+                    total += take_limit;
+                }
+                if !buf.is_empty() {
+                    while matches!(buf.last(), Some(b'\r')) {
+                        buf.pop();
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+                    if let Ok(mut guard) = sink.lock() {
+                        guard.write_line(&line);
+                    }
+                }
+                if hit_eof {
+                    break;
+                }
+            }
+        });
+}
+
+fn attach_sanitized_logs(
+    path: &Path,
+    child: &mut Child,
+    label_prefix: &'static str,
+) -> Result<(), String> {
+    let sink = Arc::new(Mutex::new(SanitizedLogSink::create(path, CORE_LOG_MAX_BYTES)?));
+    if let Some(stdout) = child.stdout.take() {
+        spawn_sanitized_stream_reader(
+            stdout,
+            Arc::clone(&sink),
+            if label_prefix == "xray" {
+                "xray-out"
+            } else {
+                "sb-out"
+            },
+        );
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_sanitized_stream_reader(
+            stderr,
+            sink,
+            if label_prefix == "xray" {
+                "xray-err"
+            } else {
+                "sb-err"
+            },
+        );
+    }
+    Ok(())
+}
+
 /// Spawns `xray.exe` (when needed) and `sing-box.exe` under `job` in isolated process groups,
-/// verifying both remain alive for 500ms and cleaning up cleanly on any spawn/assign failure.
+/// piping their logs through `sanitize_log_line` with bounded rotation and verifying both
+/// remain alive for 500ms.
 fn spawn_core_children(
     paths: &Paths,
     has_xray_bridge: bool,
@@ -1346,20 +1467,22 @@ fn spawn_core_children(
     let mut children: Vec<(&'static str, Child)> = Vec::new();
 
     if has_xray_bridge {
-        let log_file = fs::File::create(&paths.xray_log)
-            .map_err(|e| format!("Не удалось создать xray.log: {e}"))?;
-        let err_file = log_file.try_clone().map_err(|e| format!("{e}"))?;
         let mut cmd = Command::new(&paths.bin_xray);
         cmd.args(["run", "-c"])
             .arg(&paths.xray_cfg)
             .current_dir(&paths.bin_root)
             .stdin(Stdio::null())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(err_file))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW_AND_GROUP);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Не удалось запустить xray.exe: {e}"))?;
+        if let Err(e) = attach_sanitized_logs(&paths.xray_log, &mut child, "xray") {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
         if let Err(e) = job.assign(&child) {
             let _ = child.kill();
             let _ = child.wait();
@@ -1371,17 +1494,14 @@ fn spawn_core_children(
         let _ = fs::remove_file(&paths.xray_log);
     }
 
-    let sb_log = fs::File::create(&paths.singbox_log)
-        .map_err(|e| format!("Не удалось создать sing-box.log: {e}"))?;
-    let sb_err = sb_log.try_clone().map_err(|e| format!("{e}"))?;
     let mut sb_cmd = Command::new(&paths.bin_singbox);
     sb_cmd
         .args(["run", "--disable-color", "-c"])
         .arg(&paths.singbox_cfg)
         .current_dir(&paths.bin_root)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(sb_log))
-        .stderr(Stdio::from(sb_err))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW_AND_GROUP);
 
     let mut sb_child = match sb_cmd.spawn() {
@@ -1391,6 +1511,12 @@ fn spawn_core_children(
             return Err(format!("Не удалось запустить sing-box.exe: {e}"));
         }
     };
+    if let Err(e) = attach_sanitized_logs(&paths.singbox_log, &mut sb_child, "sb") {
+        let _ = sb_child.kill();
+        let _ = sb_child.wait();
+        shutdown_core_children(children);
+        return Err(e);
+    }
     if let Err(e) = job.assign(&sb_child) {
         let _ = sb_child.kill();
         let _ = sb_child.wait();
@@ -1866,5 +1992,25 @@ mod tests {
             Some("26.10.31".to_string())
         );
         assert_eq!(parse_singbox_version("unknown"), None);
+    }
+
+    #[test]
+    fn sanitized_log_sink_redacts_secrets_and_rotates() {
+        let path = std::env::temp_dir().join(format!("rfvpn_log_sink_{}.log", random_hex(4)));
+        let mut sink = SanitizedLogSink::create(&path, 160).expect("create sink");
+        sink.write_line("http: authentication failed, username=uabc123456, password=SuperSecret99");
+        let after_first = fs::read_to_string(&path).unwrap();
+        assert!(!after_first.contains("uabc123456"));
+        assert!(!after_first.contains("SuperSecret99"));
+        assert!(after_first.contains("[REDACTED]"));
+
+        // Exceeding 160 bytes must truncate/rotate and emit the rotation marker.
+        for i in 0..5 {
+            sink.write_line(&format!("line {i}: padding padding padding padding padding padding"));
+        }
+        let after_rot = fs::read_to_string(&path).unwrap();
+        assert!(after_rot.contains("log rotated"));
+        assert!(after_rot.len() <= 200);
+        let _ = fs::remove_file(&path);
     }
 }

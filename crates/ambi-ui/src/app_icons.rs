@@ -19,13 +19,16 @@ use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SAM_FLAGS,
     REG_SZ, REG_VALUE_TYPE,
 };
-use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+use windows::Win32::UI::Shell::{
+    SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
 pub const ICON_SIZE: usize = 24;
-const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(20);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
 const INSTALLED_INDEX_TTL: Duration = Duration::from_secs(120);
 const MAX_ICON_CACHE_ENTRIES: usize = 256;
+static SHELL_ICON_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct CachedIconEntry {
@@ -682,6 +685,21 @@ fn resize_or_center_rgba(src: &[u8], src_w: usize, src_h: usize) -> Vec<u8> {
 }
 
 pub fn extract_exe_icon_rgba(path: &Path) -> Option<Vec<u8>> {
+    // Serialize Shell image-list access across async custom-protocol worker threads so
+    // concurrent `/icon/*.png` requests never race inside `SHGetFileInfoW` / GDI.
+    let _shell_guard = SHELL_ICON_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _com = CoInitGuard::new();
+    extract_exe_icon_rgba_with_flags(path, SHGFI_ICON | SHGFI_LARGEICON)
+        .or_else(|| extract_exe_icon_rgba_with_flags(path, SHGFI_ICON | SHGFI_SMALLICON))
+}
+
+fn extract_exe_icon_rgba_with_flags(
+    path: &Path,
+    flags: windows::Win32::UI::Shell::SHGFI_FLAGS,
+) -> Option<Vec<u8>> {
     let path_str = path.to_str()?;
     let path_wide = to_wide_null(path_str);
     let mut sfi = SHFILEINFOW::default();
@@ -692,7 +710,7 @@ pub fn extract_exe_icon_rgba(path: &Path) -> Option<Vec<u8>> {
             Default::default(),
             Some(&mut sfi),
             size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
+            flags,
         )
     };
     if res == 0 || sfi.hIcon.is_invalid() {
@@ -1166,7 +1184,13 @@ mod tests {
 
         // If Spotify or Windows Terminal exist in the test environment, verify end-to-end resolution + PNG extraction.
         let index = build_installed_exe_index();
-        for optional_exe in ["Spotify.exe", "WindowsTerminal.exe", "Telegram.exe", "chrome.exe"] {
+        for optional_exe in [
+            "Spotify.exe",
+            "WindowsTerminal.exe",
+            "Telegram.exe",
+            "chrome.exe",
+            "Antigravity.exe",
+        ] {
             if let Some(resolved) = resolve_exe_path(optional_exe, &HashMap::new()) {
                 assert!(is_usable_exe_file(&resolved));
                 let png = get_app_icon_png(optional_exe, &cache)
@@ -1179,6 +1203,35 @@ mod tests {
                     index.exe_by_name.len(),
                     index.install_dirs.len()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_icon_extraction_succeeds_for_multiple_apps() {
+        let cache = std::sync::Arc::new(Mutex::new(AppIconCache::new()));
+        let mut handles = Vec::new();
+        for target in [
+            "cmd.exe",
+            "powershell.exe",
+            "Antigravity.exe",
+            "language_server.exe",
+            "cmd.exe",
+            "powershell.exe",
+            "Antigravity.exe",
+            "language_server.exe",
+        ] {
+            let c = std::sync::Arc::clone(&cache);
+            handles.push(std::thread::spawn(move || {
+                let png = get_app_icon_png(target, &c);
+                (target, png)
+            }));
+        }
+        for h in handles {
+            let (target, png) = h.join().expect("icon worker panicked");
+            if matches!(target, "cmd.exe" | "powershell.exe") {
+                let bytes = png.unwrap_or_else(|| panic!("expected PNG for {target}"));
+                assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
             }
         }
     }

@@ -2,7 +2,7 @@ use rf_vpn_core::models::{AppMode, AppState, ControlInfo};
 use rf_vpn_core::runner::{spawn_tunnel_for_service, write_staged_service_rule_bytes, Paths};
 use rf_vpn_core::service_ipc::{
     read_ipc_line_bounded, validate_service_data_dir, ServiceRequest, ServiceResponse,
-    AMBI_SERVICE_NAME, AMBI_SERVICE_PIPE, MAX_IPC_LINE_BYTES,
+    AMBI_SERVICE_NAME, AMBI_SERVICE_PIPE, AMBI_SERVICE_PROTOCOL_VERSION, MAX_IPC_LINE_BYTES,
 };
 use rf_vpn_core::win_util::{
     check_ancestors_and_self_no_reparse, get_pipe_client_identity, read_file_no_reparse_bounded,
@@ -368,6 +368,7 @@ fn handle_service_request(
             ServiceResponse {
                 ok: true,
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                protocol_version: Some(AMBI_SERVICE_PROTOCOL_VERSION),
                 running,
                 control: None,
                 resolve_result: None,
@@ -389,6 +390,7 @@ fn handle_service_request(
             ServiceResponse {
                 ok: true,
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                protocol_version: Some(AMBI_SERVICE_PROTOCOL_VERSION),
                 running,
                 control: ctrl,
                 resolve_result: None,
@@ -483,6 +485,7 @@ fn handle_service_request(
                     ServiceResponse {
                         ok: true,
                         version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                        protocol_version: Some(AMBI_SERVICE_PROTOCOL_VERSION),
                         running: true,
                         control: Some(control),
                         resolve_result: None,
@@ -538,6 +541,7 @@ fn handle_service_request(
             ServiceResponse {
                 ok: true,
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                protocol_version: Some(AMBI_SERVICE_PROTOCOL_VERSION),
                 running: false,
                 control: None,
                 resolve_result: None,
@@ -561,6 +565,7 @@ fn handle_service_request(
                     return ServiceResponse {
                         ok: true,
                         version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                        protocol_version: Some(AMBI_SERVICE_PROTOCOL_VERSION),
                         running: false,
                         control: None,
                         resolve_result: None,
@@ -593,6 +598,7 @@ fn handle_service_request(
                 Ok(()) => ServiceResponse {
                     ok: true,
                     version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    protocol_version: Some(AMBI_SERVICE_PROTOCOL_VERSION),
                     running: true,
                     control: None,
                     resolve_result: None,
@@ -631,6 +637,7 @@ fn handle_service_request(
             ServiceResponse {
                 ok: true,
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                protocol_version: Some(AMBI_SERVICE_PROTOCOL_VERSION),
                 running: rt.active.lock().unwrap_or_else(|p| p.into_inner()).is_some(),
                 control: None,
                 resolve_result: Some(res),
