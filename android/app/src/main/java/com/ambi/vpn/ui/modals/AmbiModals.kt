@@ -55,9 +55,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -89,6 +92,8 @@ import com.ambi.vpn.ui.theme.ambiMono
 import com.ambi.vpn.ui.theme.isGeminiOk
 import com.ambi.vpn.ui.theme.nodeScanMetrics
 import com.ambi.vpn.ui.theme.roleLabelRu
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 enum class PickerTarget {
@@ -204,6 +209,7 @@ fun ServerPickerDialog(
         val base = snapshot.nodes
             .asSequence()
             .filter { it.role != NodeRoles.DIRECT }
+            .filter { !isAi || scen == TrafficScenarios.BYPASS || it.role != NodeRoles.BYPASS }
             .filter { n ->
                 q.isEmpty() ||
                     n.displayName.lowercase().contains(q) ||
@@ -350,7 +356,25 @@ fun ServerPickerDialog(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${node.subscriptionName} ${node.protocol.uppercase()}",
+                                text = buildAnnotatedString {
+                                    append("${node.subscriptionName} ${node.protocol.uppercase()}")
+                                    if (metrics?.udpOk == false) {
+                                        withStyle(SpanStyle(color = AmbiColors.DangerText)) {
+                                            append(" · UDP ✗")
+                                        }
+                                    } else if (metrics?.udpOk == true) {
+                                        val loss = metrics.udpLossPct ?: 0
+                                        val rtt = metrics.udpRttMs ?: 0L
+                                        val udpTone = if (loss >= 3) AmbiColors.AmberText else AmbiColors.OkText
+                                        withStyle(SpanStyle(color = udpTone)) {
+                                            if (loss >= 3) append(" · UDP $loss%")
+                                            else append(" · UDP ${rtt}мс")
+                                        }
+                                    }
+                                    if (metrics?.needsFragment == true) {
+                                        append(" · фрагм.")
+                                    }
+                                },
                                 style = TextStyle(fontSize = 11.5.sp).ambiMono(),
                                 color = AmbiColors.TextMuted,
                                 maxLines = 1,
@@ -965,12 +989,16 @@ fun LicensesDialog(
 ) {
     val context = LocalContext.current
     var selectedDoc by remember { mutableStateOf("notices") }
-    val contentText = remember(selectedDoc) {
+    var contentText by remember { mutableStateOf("Загрузка…") }
+    LaunchedEffect(selectedDoc) {
+        contentText = "Загрузка…"
         val assetPath = if (selectedDoc == "gpl") "licenses/LICENSE" else "licenses/THIRD_PARTY_NOTICES.txt"
-        runCatching {
-            context.assets.open(assetPath).bufferedReader(Charsets.UTF_8).use { it.readText() }
-        }.getOrElse {
-            "Файл лицензии недоступен в текущей сборке."
+        contentText = withContext(Dispatchers.IO) {
+            runCatching {
+                context.assets.open(assetPath).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            }.getOrElse {
+                "Файл лицензии недоступен в текущей сборке."
+            }
         }
     }
 

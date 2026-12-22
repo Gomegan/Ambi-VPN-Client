@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, I
 pub const ICON_SIZE: usize = 24;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(20);
 const INSTALLED_INDEX_TTL: Duration = Duration::from_secs(120);
+const MAX_ICON_CACHE_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct CachedIconEntry {
@@ -873,6 +874,23 @@ pub fn fetch_app_icons_batch_rgba(
             CachedIconEntry { rgba, checked_at },
         );
     }
+    if guard.len() > MAX_ICON_CACHE_ENTRIES {
+        let mut overflow = guard.len() - MAX_ICON_CACHE_ENTRIES;
+        let mut candidates: Vec<(String, bool, Instant)> = guard
+            .iter()
+            .map(|(k, v)| (k.clone(), v.rgba.is_none(), v.checked_at))
+            .collect();
+        // Evict expired/negative entries first, then oldest entries overall.
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        for (k, _, _) in candidates {
+            if overflow == 0 {
+                break;
+            }
+            if guard.remove(&k).is_some() {
+                overflow -= 1;
+            }
+        }
+    }
 
     result
 }
@@ -1060,7 +1078,7 @@ pub fn render_ambi_tray_rgba(waking: bool, gill_rgb: [u8; 3]) -> Vec<u8> {
 
 pub fn get_app_icon_png(exe_name: &str, cache: &Mutex<AppIconCache>) -> Option<Vec<u8>> {
     let key = exe_name.trim().trim_matches('"').to_ascii_lowercase();
-    if key.is_empty() {
+    if key.is_empty() || !key.ends_with(".exe") {
         return None;
     }
     let map = fetch_app_icons_batch_rgba(vec![key.clone()], cache);

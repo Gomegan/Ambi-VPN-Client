@@ -49,6 +49,9 @@ class AmbiRepository private constructor(private val appContext: Context) {
     private val _appRulesDirty = MutableStateFlow(false)
     val appRulesDirty: StateFlow<Boolean> = _appRulesDirty.asStateFlow()
 
+    private val _tunnelSettingsDirty = MutableStateFlow(false)
+    val tunnelSettingsDirty: StateFlow<Boolean> = _tunnelSettingsDirty.asStateFlow()
+
     private val _autoConnectOnLaunch = MutableStateFlow(prefs.getBoolean(PREF_AUTO_CONNECT, false))
     val autoConnectOnLaunch: StateFlow<Boolean> = _autoConnectOnLaunch.asStateFlow()
 
@@ -61,6 +64,10 @@ class AmbiRepository private constructor(private val appContext: Context) {
     private var uiVisible = false
     @Volatile
     private var appliedTunnelRulesKey: String? = null
+    @Volatile
+    private var appliedTunnelSettingsKey: String? = null
+    @Volatile
+    private var autoUpdateCheckedInProcess = false
     @Volatile
     var pendingBackupExportJson: String? = null
     private var startupAutoRefreshStarted = false
@@ -100,6 +107,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
                 }
                 if (phase == TunnelPhase.DISCONNECTED || phase == TunnelPhase.ERROR) {
                     appliedTunnelRulesKey = null
+                    appliedTunnelSettingsKey = null
                 }
                 recomputeDirtyFlags()
                 AmbiTileService.requestTileSync(appContext)
@@ -184,6 +192,21 @@ class AmbiRepository private constructor(private val appContext: Context) {
         return "$routePolicy|${selected.sorted().joinToString(",")}|${excluded.sorted().joinToString(",")}"
     }
 
+    private fun buildTunnelSettingsKey(
+        directDns: String,
+        tunMtu: Int?,
+        forceTlsFragment: Boolean,
+        allowInsecureTls: Boolean,
+    ): String {
+        return "${directDns.trim()}|${tunMtu ?: 0}|$forceTlsFragment|$allowInsecureTls"
+    }
+
+    fun claimAutoUpdateCheck(): Boolean {
+        if (autoUpdateCheckedInProcess) return false
+        autoUpdateCheckedInProcess = true
+        return true
+    }
+
     private fun recomputeDirtyFlags() {
         val phase = _tunnelState.value.phase
         val snap = _snapshot.value
@@ -194,6 +217,14 @@ class AmbiRepository private constructor(private val appContext: Context) {
                 snap.androidSelectedPackages,
                 snap.androidExcludedPackages,
             ) != applied)
+        val appliedSettings = appliedTunnelSettingsKey
+        _tunnelSettingsDirty.value = (phase == TunnelPhase.CONNECTED && snap != null && appliedSettings != null &&
+            buildTunnelSettingsKey(
+                snap.directDns,
+                snap.tunMtu,
+                snap.forceTlsFragment,
+                snap.allowInsecureTls,
+            ) != appliedSettings)
     }
 
     private fun maybeRunStartupSubAutoRefresh(snap: AppSnapshot) {
@@ -282,8 +313,16 @@ class AmbiRepository private constructor(private val appContext: Context) {
                 plan.androidSelectedPackages,
                 plan.androidExcludedPackages,
             )
-            recomputeDirtyFlags()
             val directDns = _snapshot.value?.directDns?.ifBlank { "77.88.8.8" } ?: "77.88.8.8"
+            appliedTunnelSettingsKey = _snapshot.value?.let { snap ->
+                buildTunnelSettingsKey(
+                    directDns = directDns,
+                    tunMtu = snap.tunMtu,
+                    forceTlsFragment = snap.forceTlsFragment,
+                    allowInsecureTls = snap.allowInsecureTls,
+                )
+            }
+            recomputeDirtyFlags()
             val intent = Intent(appContext, AmbiVpnService::class.java).apply {
                 action = ServiceIpcContract.ACTION_START_VPN
                 putExtra(ServiceIpcContract.EXTRA_PLAN_JSON, AmbiJson.encodeToString(plan))
@@ -306,6 +345,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
                     if (!alive) {
                         stopVpnAndWait(clashPort = plan.clashPort, timeoutMs = 1_500L)
                         appliedTunnelRulesKey = null
+                        appliedTunnelSettingsKey = null
                         recomputeDirtyFlags()
                         _tunnelState.value = _tunnelState.value.copy(
                             phase = TunnelPhase.ERROR,
@@ -318,6 +358,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
             plan
         } catch (t: Throwable) {
             appliedTunnelRulesKey = null
+            appliedTunnelSettingsKey = null
             recomputeDirtyFlags()
             _tunnelState.value = _tunnelState.value.copy(
                 phase = TunnelPhase.ERROR,
@@ -351,6 +392,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
         connectWatchdogJob = null
         _tunnelState.value = _tunnelState.value.copy(phase = TunnelPhase.STOPPING, lastError = null)
         appliedTunnelRulesKey = null
+        appliedTunnelSettingsKey = null
         recomputeDirtyFlags()
         AmbiTileService.requestTileSync(appContext)
         val clashPort = _snapshot.value?.clashPort
@@ -646,6 +688,7 @@ class AmbiRepository private constructor(private val appContext: Context) {
             tunMtu = tunMtu,
         )
         _snapshot.value = snap
+        recomputeDirtyFlags()
         return snap
     }
 

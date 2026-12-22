@@ -39,7 +39,7 @@ use platform::{
     install_panic_hook, SingleInstanceGuard,
 };
 use rf_vpn_core::conflicts::ConflictReport;
-use rf_vpn_core::models::{AppMode, RoleOverride, RoutePolicy, TunStack};
+use rf_vpn_core::models::{AppMode, RoleOverride, RoutePolicy, TrafficScenario, TunStack};
 use rf_vpn_core::runner::{cleanup_orphan_system_proxy, stop_active, Paths};
 use rf_vpn_core::scanner::ScannerManager;
 use rf_vpn_core::store::load_state;
@@ -55,7 +55,7 @@ use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Window, WindowBuilder};
-use win32_tray::{spawn_win32_tray, TrayCommand};
+use win32_tray::{notify_tray_state, spawn_win32_tray, TrayCommand};
 use wry::http::{header::CONTENT_TYPE, Response, StatusCode};
 use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
@@ -105,9 +105,16 @@ async fn refresh_and_build_snapshot(shared: Arc<SharedApp>) -> AppSnapshot {
         stop_traffic_watcher(&shared);
         *lock_or_recover(&shared.resolved_routes) = ResolvedRoutesCache::default();
     }
-    tokio::task::spawn_blocking(move || build_snapshot(&shared))
+    let snap = tokio::task::spawn_blocking(move || build_snapshot(&shared))
         .await
-        .expect("snapshot worker failed")
+        .expect("snapshot worker failed");
+    notify_tray_state(
+        snap.connected,
+        snap.active_mode,
+        snap.auto_failover_bypass || snap.active_scenario == TrafficScenario::Bypass,
+        snap.busy,
+    );
+    snap
 }
 
 fn push_event_js(proxy: &EventLoopProxy<UserEvent>, event_type: &str, data: &Value) {
@@ -179,44 +186,40 @@ fn percent_decode_path_segment(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn handle_custom_protocol(
-    shared: &SharedApp,
-    req: wry::http::Request<Vec<u8>>,
-) -> Response<Cow<'static, [u8]>> {
-    let path = req.uri().path();
+fn handle_static_custom_protocol(path: &str) -> Option<Response<Cow<'static, [u8]>>> {
     if path == "/" || path == "/index.html" {
-        return build_http_response(
+        return Some(build_http_response(
             StatusCode::OK,
             "text/html; charset=utf-8",
             Cow::Borrowed(INDEX_HTML.as_bytes()),
-        );
+        ));
     }
     if path == "/tokens.css" {
-        return build_http_response(
+        return Some(build_http_response(
             StatusCode::OK,
             "text/css; charset=utf-8",
             Cow::Borrowed(TOKENS_CSS.as_bytes()),
-        );
+        ));
     }
     if path == "/app.css" {
-        return build_http_response(
+        return Some(build_http_response(
             StatusCode::OK,
             "text/css; charset=utf-8",
             Cow::Borrowed(APP_CSS.as_bytes()),
-        );
+        ));
     }
     if let Some(font_name) = path.strip_prefix("/fonts/") {
         if let Some(bytes) = font_woff2_bytes(font_name) {
-            return build_http_response(StatusCode::OK, "font/woff2", Cow::Borrowed(bytes));
+            return Some(build_http_response(StatusCode::OK, "font/woff2", Cow::Borrowed(bytes)));
         }
-        return build_http_response(StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(b"Not Found"));
+        return Some(build_http_response(StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(b"Not Found")));
     }
     if path == "/app.js" {
-        return build_http_response(
+        return Some(build_http_response(
             StatusCode::OK,
             "application/javascript; charset=utf-8",
             Cow::Borrowed(APP_JS.as_bytes()),
-        );
+        ));
     }
     if let Some(state_name) = path.strip_prefix("/mascot/") {
         let state = match state_name {
@@ -224,40 +227,42 @@ fn handle_custom_protocol(
             "bypass.svg" => MascotState::Bypass,
             _ => MascotState::Off,
         };
-        return build_http_response(
+        return Some(build_http_response(
             StatusCode::OK,
             "image/svg+xml; charset=utf-8",
             Cow::Borrowed(mascot_svg_bytes(state)),
-        );
+        ));
     }
     if path == "/icon-default.svg" {
-        return build_http_response(
+        return Some(build_http_response(
             StatusCode::OK,
             "image/svg+xml; charset=utf-8",
             Cow::Borrowed(APP_DEFAULT_SVG),
-        );
+        ));
     }
     if let Some(rest) = path.strip_prefix("/flag/") {
         let code = rest.strip_suffix(".svg").unwrap_or(rest);
-        return build_http_response(
+        return Some(build_http_response(
             StatusCode::OK,
             "image/svg+xml; charset=utf-8",
             Cow::Borrowed(flag_svg_bytes(code)),
-        );
+        ));
     }
-    if let Some(rest) = path.strip_prefix("/icon/") {
-        let encoded = rest.strip_suffix(".png").unwrap_or(rest);
-        let decoded = percent_decode_path_segment(encoded);
-        if let Some(png) = get_app_icon_png(&decoded, &shared.app_icons_cache) {
-            return build_http_response(StatusCode::OK, "image/png", Cow::Owned(png));
-        }
-        return build_http_response(
-            StatusCode::OK,
-            "image/svg+xml; charset=utf-8",
-            Cow::Borrowed(APP_DEFAULT_SVG),
-        );
+    None
+}
+
+fn is_safe_icon_request_target(decoded: &str) -> bool {
+    let trimmed = decoded.trim().trim_matches('"');
+    if trimmed.is_empty()
+        || trimmed.len() > 260
+        || trimmed.contains("..")
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return false;
     }
-    build_http_response(StatusCode::NOT_FOUND, "text/plain", Cow::Borrowed(b"Not Found"))
+    trimmed.to_ascii_lowercase().ends_with(".exe")
 }
 
 fn create_main_window(
@@ -277,9 +282,11 @@ fn create_main_window(
 
     apply_win32_chrome_to_tao_window(&window);
 
+    WEBVIEW_READY.store(false, Ordering::SeqCst);
     let shared_proto = Arc::clone(&shared);
     let shared_ipc = Arc::clone(&shared);
     let proxy_ipc = proxy.clone();
+    let rt_proto = rt_handle.clone();
     let rt_ipc = rt_handle.clone();
 
     let webview = WebViewBuilder::new_with_web_context(web_context)
@@ -296,8 +303,43 @@ fn create_main_window(
         .with_additional_browser_args(
             "--disable-extensions --disable-background-networking --disable-component-update --disable-sync --disable-features=msEdgeOnRamp,msSmartScreenProtection,Translate,MediaRouter,OptimizationHints,InterestFeedContentSuggestions --js-flags=--max-old-space-size=64",
         )
-        .with_custom_protocol("ambi".into(), move |_id, req| {
-            handle_custom_protocol(&shared_proto, req)
+        .with_asynchronous_custom_protocol("ambi".into(), move |_id, req, responder| {
+            let path = req.uri().path();
+            if let Some(resp) = handle_static_custom_protocol(path) {
+                responder.respond(resp);
+                return;
+            }
+            if let Some(rest) = path.strip_prefix("/icon/") {
+                let encoded = rest.strip_suffix(".png").unwrap_or(rest);
+                let decoded = percent_decode_path_segment(encoded);
+                if !is_safe_icon_request_target(&decoded) {
+                    responder.respond(build_http_response(
+                        StatusCode::OK,
+                        "image/svg+xml; charset=utf-8",
+                        Cow::Borrowed(APP_DEFAULT_SVG),
+                    ));
+                    return;
+                }
+                let sh = Arc::clone(&shared_proto);
+                rt_proto.spawn_blocking(move || {
+                    let resp = if let Some(png) = get_app_icon_png(&decoded, &sh.app_icons_cache) {
+                        build_http_response(StatusCode::OK, "image/png", Cow::Owned(png))
+                    } else {
+                        build_http_response(
+                            StatusCode::OK,
+                            "image/svg+xml; charset=utf-8",
+                            Cow::Borrowed(APP_DEFAULT_SVG),
+                        )
+                    };
+                    responder.respond(resp);
+                });
+                return;
+            }
+            responder.respond(build_http_response(
+                StatusCode::NOT_FOUND,
+                "text/plain",
+                Cow::Borrowed(b"Not Found"),
+            ));
         })
         .with_url("http://ambi.localhost/")
         .with_ipc_handler(move |req| {
@@ -385,6 +427,7 @@ async fn dispatch_ipc(
 ) -> Result<Value, String> {
     match cmd.as_str() {
         "ready" => {
+            WEBVIEW_READY.store(true, Ordering::SeqCst);
             let snap = refresh_and_build_snapshot(Arc::clone(&shared)).await;
             let val = serde_json::to_value(&snap).unwrap_or(Value::Null);
             // Replay cached update banner / pending conflict prompt if window was reopened from tray
@@ -711,7 +754,9 @@ async fn dispatch_ipc(
                 "browsers" => rf_vpn_core::app_rules::AppPresetId::Browsers,
                 "messengers" => rf_vpn_core::app_rules::AppPresetId::Messengers,
                 "terminals" => rf_vpn_core::app_rules::AppPresetId::Terminals,
-                _ => rf_vpn_core::app_rules::AppPresetId::Games,
+                "games" => rf_vpn_core::app_rules::AppPresetId::Games,
+                "torrents" => rf_vpn_core::app_rules::AppPresetId::Torrents,
+                _ => return Err("Неизвестный набор программ".into()),
             };
             let r = apply_app_preset_impl(&shared, preset_id);
             push_snapshot_bg(shared, proxy.clone());
@@ -1020,6 +1065,11 @@ async fn dispatch_ipc(
 
 static PENDING_DEEPLINK: Mutex<Option<String>> = Mutex::new(None);
 static WINDOW_VISIBLE_FLAG: AtomicBool = AtomicBool::new(false);
+static WEBVIEW_READY: AtomicBool = AtomicBool::new(false);
+
+fn ui_is_ready() -> bool {
+    WINDOW_VISIBLE_FLAG.load(Ordering::Relaxed) && WEBVIEW_READY.load(Ordering::Relaxed)
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -1126,7 +1176,7 @@ fn main() {
                         push_snapshot_bg(Arc::clone(&sh_boot), px_boot.clone());
                     } else {
                         let payload = json!({ "mode": mode, "report": report });
-                        if WINDOW_VISIBLE_FLAG.load(Ordering::Relaxed) {
+                        if ui_is_ready() {
                             push_event_js(&px_boot, "tun_conflicts", &payload);
                         } else {
                             *lock_or_recover(&sh_boot.pending_tun_conflicts) = Some(payload);
@@ -1143,7 +1193,7 @@ fn main() {
             tokio::time::sleep(Duration::from_secs(3)).await;
             if let Ok(Some(info)) = check_desktop_update_async(Arc::clone(&sh_boot)).await {
                 *lock_or_recover(&sh_boot.pending_update) = Some(info.clone());
-                if WINDOW_VISIBLE_FLAG.load(Ordering::Relaxed) {
+                if ui_is_ready() {
                     if let Ok(v) = serde_json::to_value(&info) {
                         push_event_js(&px_boot, "update_available", &v);
                     }
@@ -1181,12 +1231,28 @@ fn main() {
                 // Every 15 minutes refresh due subscriptions in background
                 if ticks.is_multiple_of(900) {
                     let count = auto_refresh_due_subscriptions_impl(Arc::clone(&sh_mon)).await;
-                    if count > 0 && WINDOW_VISIBLE_FLAG.load(Ordering::Relaxed) {
+                    if count > 0 && ui_is_ready() {
                         push_snapshot_bg(Arc::clone(&sh_mon), px_mon.clone());
                     }
                 }
 
-                if !WINDOW_VISIBLE_FLAG.load(Ordering::Relaxed) {
+                if !ui_is_ready() {
+                    let busy_now = sh_mon.busy.load(Ordering::Relaxed);
+                    let failover_now = sh_mon.auto_failover_bypass.load(Ordering::Relaxed);
+                    if busy_now != last_busy {
+                        last_busy = busy_now;
+                        let st_mode = {
+                            let _g = sh_mon.lock_state();
+                            let st = load_state(&sh_mon.paths);
+                            (st.mode, st.active_scenario)
+                        };
+                        notify_tray_state(
+                            last_connected,
+                            last_connected.then_some(st_mode.0),
+                            failover_now || st_mode.1 == TrafficScenario::Bypass,
+                            busy_now,
+                        );
+                    }
                     continue;
                 }
 
@@ -1300,12 +1366,14 @@ fn main() {
                 };
                 if min_to_tray && !shared.exit_requested.load(Ordering::Relaxed) {
                     WINDOW_VISIBLE_FLAG.store(false, Ordering::SeqCst);
+                    WEBVIEW_READY.store(false, Ordering::SeqCst);
                     active_window = None;
                 } else {
                     shared.exit_requested.store(true, Ordering::SeqCst);
                     stop_traffic_watcher(&shared);
                     let _ = stop_active(&shared.paths);
                     WINDOW_VISIBLE_FLAG.store(false, Ordering::SeqCst);
+                    WEBVIEW_READY.store(false, Ordering::SeqCst);
                     active_window = None;
                     *control_flow = ControlFlow::Exit;
                 }
@@ -1320,6 +1388,7 @@ fn main() {
                 stop_traffic_watcher(&shared);
                 let _ = stop_active(&shared.paths);
                 WINDOW_VISIBLE_FLAG.store(false, Ordering::SeqCst);
+                WEBVIEW_READY.store(false, Ordering::SeqCst);
                 active_window = None;
                 *control_flow = ControlFlow::Exit;
             }
@@ -1345,7 +1414,11 @@ fn main() {
                         aw.window.set_minimized(false);
                         aw.window.set_visible(true);
                         aw.window.set_focus();
-                        push_event_js(&proxy, "deeplink", &Value::String(link));
+                        if WEBVIEW_READY.load(Ordering::Relaxed) {
+                            push_event_js(&proxy, "deeplink", &Value::String(link));
+                        } else if let Ok(mut g) = PENDING_DEEPLINK.lock() {
+                            *g = Some(link);
+                        }
                     } else {
                         if let Ok(mut g) = PENDING_DEEPLINK.lock() {
                             *g = Some(link);
@@ -1370,7 +1443,7 @@ fn main() {
                             let report = check_tun_conflicts_async(Arc::clone(&sh)).await;
                             if !report.is_empty() {
                                 let payload = json!({ "mode": mode, "report": report });
-                                if WINDOW_VISIBLE_FLAG.load(Ordering::Relaxed) {
+                                if ui_is_ready() {
                                     push_event_js(&px, "tun_conflicts", &payload);
                                 } else {
                                     *lock_or_recover(&sh.pending_tun_conflicts) = Some(payload);
@@ -1408,6 +1481,7 @@ fn main() {
                     stop_traffic_watcher(&shared);
                     let _ = stop_active(&shared.paths);
                     WINDOW_VISIBLE_FLAG.store(false, Ordering::SeqCst);
+                    WEBVIEW_READY.store(false, Ordering::SeqCst);
                     active_window = None;
                     *control_flow = ControlFlow::Exit;
                 }

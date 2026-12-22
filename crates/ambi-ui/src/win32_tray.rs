@@ -7,13 +7,13 @@ use crate::platform::{
 use rf_vpn_core::models::{AppMode, RoutePolicy, TrafficScenario};
 use rf_vpn_core::runner::read_active_vpn_control;
 use rf_vpn_core::store::load_state;
-use rf_vpn_core::win_net::clear_system_proxy;
+use rf_vpn_core::win_net::restore_or_clear_system_proxy;
 use std::ffi::OsString;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -30,17 +30,77 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu,
+    GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
     TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
     WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP,
-    WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
     WS_OVERLAPPED,
 };
 
 const WM_APP_TRAY: u32 = WM_APP + 1;
+const WM_APP_SYNC_TRAY: u32 = WM_APP + 2;
 const TRAY_UID: u32 = 1;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrayVisualState {
+    pub connected: bool,
+    pub mode: Option<AppMode>,
+    pub is_bypass: bool,
+    pub is_busy: bool,
+}
+
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRAY_VISUAL_STATE: OnceLock<Mutex<TrayVisualState>> = OnceLock::new();
+
+fn visual_state_slot() -> &'static Mutex<TrayVisualState> {
+    TRAY_VISUAL_STATE.get_or_init(|| Mutex::new(TrayVisualState::default()))
+}
+
+pub fn notify_tray_state(connected: bool, mode: Option<AppMode>, is_bypass: bool, is_busy: bool) {
+    let next = TrayVisualState {
+        connected,
+        mode,
+        is_bypass,
+        is_busy,
+    };
+    let changed = {
+        let mut g = match visual_state_slot().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if *g == next {
+            false
+        } else {
+            *g = next;
+            true
+        }
+    };
+    if changed {
+        let raw = TRAY_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(raw as *mut core::ffi::c_void),
+                    WM_APP_SYNC_TRAY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+}
+
+unsafe fn remove_tray_icon_sync(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+}
 
 const ID_STATUS: usize = 1001;
 const ID_SHOW: usize = 1002;
@@ -158,21 +218,19 @@ impl NativeTray {
     fn sync_visual(&self, hwnd: HWND) {
         if self.shared.exit_requested.load(Ordering::Relaxed) {
             unsafe {
+                remove_tray_icon_sync(hwnd);
                 let _ = DestroyWindow(hwnd);
             }
             return;
         }
-        let ctrl = read_active_vpn_control(&self.shared.paths);
-        let is_busy = self.shared.busy.load(Ordering::Relaxed);
-        let failover = self.shared.auto_failover_bypass.load(Ordering::Relaxed);
-        let scenario = {
-            let _g = self.shared.lock_state();
-            load_state(&self.shared.paths).active_scenario
+        let vs = match visual_state_slot().lock() {
+            Ok(g) => *g,
+            Err(p) => *p.into_inner(),
         };
-        let is_bypass = failover || scenario == TrafficScenario::Bypass;
-        let key = match &ctrl {
-            Some(c) => format!("on:{:?}:{is_bypass}:{is_busy}", c.mode),
-            None => format!("off:{is_busy}"),
+        let key = if vs.connected {
+            format!("on:{:?}:{}:{}", vs.mode, vs.is_bypass, vs.is_busy)
+        } else {
+            format!("off:{}", vs.is_busy)
         };
         {
             let mut last = self.last_visual_key.borrow_mut();
@@ -182,15 +240,15 @@ impl NativeTray {
             *last = key;
         }
 
-        let (hicon, tip) = if is_busy {
+        let (hicon, tip) = if vs.is_busy {
             (self.icon_bypass, "Ambi — Переключение…".to_string())
-        } else if let Some(c) = ctrl {
-            let ic = if is_bypass {
+        } else if vs.connected {
+            let ic = if vs.is_bypass {
                 self.icon_bypass
             } else {
                 self.icon_normal
             };
-            match (c.mode, is_bypass) {
+            match (vs.mode.unwrap_or(AppMode::Tun), vs.is_bypass) {
                 (AppMode::Tun, true) => (ic, "Ambi — Подключено (Автообход)".to_string()),
                 (AppMode::Tun, false) => (ic, "Ambi — Подключено".to_string()),
                 (AppMode::Proxy, true) => (ic, "Ambi — Proxy (Автообход)".to_string()),
@@ -305,6 +363,7 @@ impl NativeTray {
             ID_RESET => Some(TrayCommand::ResetNetwork),
             ID_EXIT => {
                 unsafe {
+                    remove_tray_icon_sync(hwnd);
                     let _ = DestroyWindow(hwnd);
                 }
                 Some(TrayCommand::ExitApp)
@@ -398,14 +457,14 @@ unsafe extern "system" fn tray_wnd_proc(
                 app.handle_command(hwnd, cmd_id);
                 return LRESULT(0);
             }
-            WM_TIMER => {
+            WM_APP_SYNC_TRAY => {
                 app.sync_visual(hwnd);
                 return LRESULT(0);
             }
             WM_QUERYENDSESSION => {
                 if let Some(ctrl) = read_active_vpn_control(&app.shared.paths) {
                     if ctrl.system_proxy_applied {
-                        let _ = clear_system_proxy();
+                        let _ = restore_or_clear_system_proxy(&app.shared.paths.runtime_dir);
                     }
                 }
                 return LRESULT(1);
@@ -413,9 +472,10 @@ unsafe extern "system" fn tray_wnd_proc(
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
                     app.shared.exit_requested.store(true, Ordering::SeqCst);
+                    remove_tray_icon_sync(hwnd);
                     if let Some(ctrl) = read_active_vpn_control(&app.shared.paths) {
                         if ctrl.system_proxy_applied {
-                            let _ = clear_system_proxy();
+                            let _ = restore_or_clear_system_proxy(&app.shared.paths.runtime_dir);
                         }
                     }
                     (app.on_command)(TrayCommand::ExitApp);
@@ -423,13 +483,8 @@ unsafe extern "system" fn tray_wnd_proc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
-                let nid = NOTIFYICONDATAW {
-                    cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-                    hWnd: hwnd,
-                    uID: TRAY_UID,
-                    ..Default::default()
-                };
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                TRAY_HWND.store(0, Ordering::SeqCst);
+                remove_tray_icon_sync(hwnd);
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
@@ -503,15 +558,36 @@ where
             let ptr = Box::into_raw(state);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
 
-            (*ptr).register_icon(hwnd);
+            let tray_ref = &*ptr;
+            let init_ctrl = read_active_vpn_control(&tray_ref.shared.paths);
+            let init_failover = tray_ref.shared.auto_failover_bypass.load(Ordering::Relaxed);
+            let init_busy = tray_ref.shared.busy.load(Ordering::Relaxed);
+            let init_scenario = {
+                let _g = tray_ref.shared.lock_state();
+                load_state(&tray_ref.shared.paths).active_scenario
+            };
+            {
+                let mut g = match visual_state_slot().lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                *g = TrayVisualState {
+                    connected: init_ctrl.is_some(),
+                    mode: init_ctrl.as_ref().map(|c| c.mode),
+                    is_bypass: init_failover || init_scenario == TrafficScenario::Bypass,
+                    is_busy: init_busy,
+                };
+            }
+            TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+            tray_ref.register_icon(hwnd);
+            tray_ref.sync_visual(hwnd);
 
-            let timer_id = SetTimer(hwnd, 1, 500, None);
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            let _ = KillTimer(hwnd, timer_id);
+            TRAY_HWND.store(0, Ordering::SeqCst);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let boxed = Box::from_raw(ptr);
             let _ = DestroyIcon(boxed.icon_off);

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
@@ -412,37 +413,54 @@ fun ServersScreen(
                 }
             }
         } else {
-            item {
-                AmbiPanelList {
-                    filteredNodes.forEachIndexed { index, node ->
-                        if (index > 0) AmbiPanelDivider()
-                        val isSelectedMain = if (node.role == NodeRoles.BYPASS) {
-                            snapshot.selectedBypassTag == node.tag
-                        } else {
-                            snapshot.selectedMainTag == node.tag
-                        }
-                        val isSelectedAi = snapshot.selectedAiTag == node.tag &&
-                            (snapshot.activeScenario == TrafficScenarios.BYPASS || node.role != NodeRoles.BYPASS)
+            val lastIdx = filteredNodes.lastIndex
+            itemsIndexed(filteredNodes, key = { _, n -> n.tag }) { index, node ->
+                val isSelectedMain = if (node.role == NodeRoles.BYPASS) {
+                    snapshot.selectedBypassTag == node.tag
+                } else {
+                    snapshot.selectedMainTag == node.tag
+                }
+                val isSelectedAi = snapshot.selectedAiTag == node.tag &&
+                    (snapshot.activeScenario == TrafficScenarios.BYPASS || node.role != NodeRoles.BYPASS)
+                val rowShape = when {
+                    filteredNodes.size == 1 -> RoundedCornerShape(AmbiDimens.RadiusSurface)
+                    index == 0 -> RoundedCornerShape(topStart = AmbiDimens.RadiusSurface, topEnd = AmbiDimens.RadiusSurface)
+                    index == lastIdx -> RoundedCornerShape(bottomStart = AmbiDimens.RadiusSurface, bottomEnd = AmbiDimens.RadiusSurface)
+                    else -> RoundedCornerShape(0.dp)
+                }
 
-                        ServerTableRow(
-                            snapshot = snapshot,
-                            node = node,
-                            selectedMain = isSelectedMain,
-                            selectedAi = isSelectedAi,
-                            aiFilterActive = (filter == ServerFilter.AI),
-                            scanning = scan.running,
-                            onClick = {
-                                if (filter == ServerFilter.AI) {
-                                    onSelectAiNode(if (isSelectedAi) null else node.tag)
-                                } else {
-                                    onSelectMainNode(if (isSelectedMain) null else node.tag)
-                                }
-                            },
-                            onSelectMain = { onSelectMainNode(node.tag) },
-                            onSelectAi = { onSelectAiNode(node.tag) },
-                            onTestSpeed = { onStartScan("single", node.tag) },
-                            onConfigureRole = { onOpenNodeRole(node) },
-                        )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 0.dp),
+                ) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = rowShape,
+                        color = AmbiColors.BgSurface,
+                    ) {
+                        Column {
+                            ServerTableRow(
+                                snapshot = snapshot,
+                                node = node,
+                                selectedMain = isSelectedMain,
+                                selectedAi = isSelectedAi,
+                                aiFilterActive = (filter == ServerFilter.AI),
+                                scanning = scan.running,
+                                onClick = {
+                                    if (filter == ServerFilter.AI) {
+                                        onSelectAiNode(if (isSelectedAi) null else node.tag)
+                                    } else {
+                                        onSelectMainNode(if (isSelectedMain) null else node.tag)
+                                    }
+                                },
+                                onSelectMain = { onSelectMainNode(node.tag) },
+                                onSelectAi = { onSelectAiNode(node.tag) },
+                                onTestSpeed = { onStartScan("single", node.tag) },
+                                onConfigureRole = { onOpenNodeRole(node) },
+                            )
+                            if (index < lastIdx) AmbiPanelDivider()
+                        }
                     }
                 }
             }
@@ -677,7 +695,7 @@ private fun ServerTableRow(
                     } else if (metrics?.udpOk == true) {
                         val loss = metrics.udpLossPct ?: 0
                         val rtt = metrics.udpRttMs ?: 0L
-                        val udpTone = if (loss >= 3) AmbiColors.AmberText else AmbiColors.AccentConnect
+                        val udpTone = if (loss >= 3) AmbiColors.AmberText else AmbiColors.OkText
                         withStyle(SpanStyle(color = udpTone)) {
                             if (loss >= 3) append(" · UDP $loss%")
                             else append(" · UDP ${rtt}мс")

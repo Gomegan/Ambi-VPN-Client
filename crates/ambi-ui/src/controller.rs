@@ -179,6 +179,7 @@ pub struct AppSnapshot {
     pub local_proxy_user: String,
     pub local_proxy_password: String,
     pub local_proxy_dirty: bool,
+    pub tunnel_settings_dirty: bool,
     pub clash_port: Option<u16>,
     pub has_xray_bridge: bool,
     pub adapter_summary: String,
@@ -326,6 +327,19 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
             && (c.local_proxy_user != st.local_proxy_user
                 || c.local_proxy_password != st.local_proxy_password)
     });
+    let tunnel_settings_dirty = ctrl.as_ref().is_some_and(|c| {
+        let dns_changed = c
+            .direct_dns
+            .as_deref()
+            .is_some_and(|d| d.trim() != st.direct_dns.trim());
+        let frag_changed = c
+            .force_tls_fragment
+            .is_some_and(|f| f != st.force_tls_fragment);
+        let tun_params_changed = c.mode == AppMode::Tun
+            && c.stack.is_some()
+            && (c.stack != Some(st.stack) || c.tun_mtu != st.tun_mtu);
+        dns_changed || frag_changed || tun_params_changed
+    });
     let domain_rules = DomainRulesView {
         direct: read_user_rule_domains(&shared.paths, "direct").unwrap_or_default(),
         eu: read_user_rule_domains(&shared.paths, "eu").unwrap_or_default(),
@@ -400,6 +414,7 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
         local_proxy_user: st.local_proxy_user.clone(),
         local_proxy_password: st.local_proxy_password.clone(),
         local_proxy_dirty,
+        tunnel_settings_dirty,
         clash_port: ctrl.as_ref().map(|c| c.clash_port),
         has_xray_bridge: ctrl.as_ref().map(|c| c.has_xray_bridge).unwrap_or(false),
         adapter_summary: {

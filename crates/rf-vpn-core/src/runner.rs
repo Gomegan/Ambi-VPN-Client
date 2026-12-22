@@ -1543,6 +1543,7 @@ fn run_runner_inner(
         }
     };
 
+    let run_state = load_state(paths);
     let ctrl_info = ControlInfo {
         pid: std::process::id(),
         port: ctrl_srv.port,
@@ -1560,6 +1561,10 @@ fn run_runner_inner(
         clash_secret: meta.clash_secret.clone(),
         mode,
         route_policy: meta.route_policy,
+        stack: Some(stack),
+        tun_mtu: run_state.tun_mtu,
+        force_tls_fragment: Some(run_state.force_tls_fragment),
+        direct_dns: Some(direct_dns_ip.trim().to_string()),
         elevated: is_elevated(),
         has_xray_bridge: meta.has_xray_bridge,
         system_proxy_applied: set_sysproxy,
@@ -1712,6 +1717,10 @@ pub fn spawn_tunnel_for_service(
         clash_secret: meta.clash_secret.clone(),
         mode: AppMode::Tun,
         route_policy: meta.route_policy,
+        stack: Some(state.stack),
+        tun_mtu: state.tun_mtu,
+        force_tls_fragment: Some(state.force_tls_fragment),
+        direct_dns: Some(state.direct_dns.trim().to_string()),
         elevated: true,
         has_xray_bridge: meta.has_xray_bridge,
         system_proxy_applied: false,

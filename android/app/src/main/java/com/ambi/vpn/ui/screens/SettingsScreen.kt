@@ -2,6 +2,7 @@ package com.ambi.vpn.ui.screens
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -9,6 +10,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -52,6 +56,7 @@ import com.ambi.vpn.ui.theme.AmbiButton
 import com.ambi.vpn.ui.theme.AmbiButtonKind
 import com.ambi.vpn.ui.theme.AmbiColors
 import com.ambi.vpn.ui.theme.AmbiDimens
+import com.ambi.vpn.ui.theme.AmbiFilterPill
 import com.ambi.vpn.ui.theme.AmbiPanelDivider
 import com.ambi.vpn.ui.theme.AmbiPanelList
 import com.ambi.vpn.ui.theme.AmbiSectionLabel
@@ -67,10 +72,12 @@ private enum class DiagLogTab {
     XRAY,
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     snapshot: AppSnapshot?,
     autoConnectOnLaunch: Boolean,
+    tunnelSettingsDirty: Boolean = false,
     geoUpdating: Boolean,
     diagnostics: DiagnosticsReport?,
     availableUpdate: AndroidUpdateInfo?,
@@ -131,6 +138,33 @@ fun SettingsScreen(
             letterSpacing = (-0.20).sp,
             color = AmbiColors.TextPrimary,
         )
+
+        if (tunnelSettingsDirty) {
+            Surface(
+                shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
+                color = AmbiColors.AmberBg,
+                border = BorderStroke(1.dp, AmbiColors.AmberBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Параметры туннеля изменены — переподключитесь для применения.",
+                        fontSize = 12.5.sp,
+                        color = AmbiColors.AmberText,
+                        modifier = Modifier.weight(1f),
+                    )
+                    AmbiButton(
+                        text = "Переподключить",
+                        onClick = onReconnectTunnel,
+                        compact = true,
+                    )
+                }
+            }
+        }
 
         // 1. Поведение
         AmbiSectionLabel("Поведение")
@@ -246,7 +280,7 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Стек TUN", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = AmbiColors.TextPrimary)
-                            Text("Userspace-стек gVisor для стабильной работы Android VpnService", fontSize = 12.sp, color = AmbiColors.TextMuted)
+                            Text("Фиксирован на gVisor (встроен в Android VpnService, переключение недоступно)", fontSize = 12.sp, color = AmbiColors.TextMuted)
                         }
                         Text(
                             text = "gVisor",
@@ -263,17 +297,26 @@ fun SettingsScreen(
                     ) {
                         Text("TUN MTU", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = AmbiColors.TextPrimary)
                         Text("Размер пакета туннеля (применится после переподключения)", fontSize = 12.sp, color = AmbiColors.TextMuted)
-                        AmbiSegmentedControl(
-                            items = listOf(
-                                0 to "Авто",
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            val currentMtu = snapshot.tunMtu ?: 0
+                            for ((mtuVal, mtuLabel) in listOf(
+                                0 to "Авто (1280)",
                                 1280 to "1280",
                                 1360 to "1360",
                                 1400 to "1400",
                                 1420 to "1420",
-                            ),
-                            selected = snapshot.tunMtu ?: 0,
-                            onSelect = { v -> onSetTunMtu(if (v == 0) null else v) },
-                        )
+                            )) {
+                                AmbiFilterPill(
+                                    text = mtuLabel,
+                                    selected = currentMtu == mtuVal,
+                                    onClick = { onSetTunMtu(if (mtuVal == 0) null else mtuVal) },
+                                )
+                            }
+                        }
                     }
 
                     AmbiPanelDivider()

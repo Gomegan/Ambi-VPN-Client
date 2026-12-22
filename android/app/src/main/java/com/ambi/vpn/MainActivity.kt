@@ -207,6 +207,7 @@ private fun AmbiAppShell(
     val tunnelState by repository.tunnelState.collectAsState()
     val initError by repository.initError.collectAsState()
     val appRulesDirty by repository.appRulesDirty.collectAsState()
+    val tunnelSettingsDirty by repository.tunnelSettingsDirty.collectAsState()
     val autoConnectOnLaunch by repository.autoConnectOnLaunch.collectAsState()
 
     val scope = rememberCoroutineScope()
@@ -463,8 +464,10 @@ private fun AmbiAppShell(
                 runCatching { repository.connectVpn() }
             }
         }
-        delay(3_000L)
-        checkForUpdates(manual = false)
+        if (repository.claimAutoUpdateCheck()) {
+            delay(3_000L)
+            checkForUpdates(manual = false)
+        }
     }
 
     LaunchedEffect(activeTab) {
@@ -633,6 +636,7 @@ private fun AmbiAppShell(
                     snapshot = snapshot,
                     tunnelState = tunnelState,
                     appRulesDirty = appRulesDirty,
+                    tunnelSettingsDirty = tunnelSettingsDirty,
                     initError = initError,
                     onToggleConnect = {
                         val busy = tunnelState.phase == TunnelPhase.CONNECTED ||
@@ -768,6 +772,7 @@ private fun AmbiAppShell(
                 MainTab.SETTINGS -> SettingsScreen(
                     snapshot = snapshot,
                     autoConnectOnLaunch = autoConnectOnLaunch,
+                    tunnelSettingsDirty = tunnelSettingsDirty,
                     geoUpdating = geoUpdating,
                     diagnostics = diagnostics,
                     availableUpdate = availableUpdate,

@@ -5,6 +5,9 @@
   let appVersion = "1.0.16";
   let lastScanRunning = false;
   let lastMascotState = "";
+  let lastHeroMascotState = "";
+  let connectPending = false;
+  let deferredSnapshot = null;
   let activeTab = "connect";
   let appsSubTab = "apps";
   let domainCategory = "direct";
@@ -160,7 +163,7 @@
   }
 
   function pluralProgramsAccRu(n) {
-    return pluralRu(n, "программа", "программы", "программ");
+    return pluralRu(n, "программу", "программы", "программ");
   }
 
   function pluralSitesRu(n) {
@@ -214,6 +217,7 @@
     });
     pop.innerHTML = html;
     triggerEl.after(pop);
+    pop.addEventListener("click", (e) => e.stopPropagation());
 
     pop.querySelectorAll("[data-pop-idx]").forEach((b) => {
       b.addEventListener("click", async (e) => {
@@ -231,6 +235,13 @@
       triggerEl.setAttribute("aria-expanded", String(opening));
       if (opening) {
         requestAnimationFrame(() => positionPopoverToTrigger(triggerEl, pop));
+      }
+    });
+    pop.addEventListener("toggle", (e) => {
+      if (e.newState === "closed" && deferredSnapshot && !document.querySelector(".popover-menu:popover-open")) {
+        const next = deferredSnapshot;
+        deferredSnapshot = null;
+        applySnapshot(next, false);
       }
     });
 
@@ -297,8 +308,17 @@
     lastScanRunning = nextRunning;
     if (isBoot) {
       subsExpanded = true;
+      deferredSnapshot = null;
     }
-    renderAll();
+    const activePanel = $(`tab-${activeTab}`);
+    if (!isBoot && activePanel && activePanel.querySelector(".popover-menu:popover-open")) {
+      deferredSnapshot = nextSnap;
+      renderSidebarStatusOnly();
+      renderUpdateBanner();
+    } else {
+      deferredSnapshot = null;
+      renderAll();
+    }
     if (!isBoot && prevRunning && !nextRunning && nextScan) {
       const phase = nextScan.phase || "";
       const msg = nextScan.message || "Проверка завершена";
@@ -320,6 +340,7 @@
       if (data.resolved_ai_now !== undefined) snap.resolved_ai_now = data.resolved_ai_now;
       if (data.ai_delay_ms !== undefined) snap.ai_delay_ms = data.ai_delay_ms;
       renderSidebarStatusOnly();
+      if (activeTab === "connect") patchConnectLiveMetrics();
     } else if (type === "notice") {
       showNotice(!!data.is_err, data.text || "");
     } else if (type === "tun_conflicts") {
@@ -430,18 +451,31 @@
   }
 
   function withPreservedFocusAndScroll(container, renderFn) {
-    closeAllPopovers();
     const scrollHost = $("main-scroll");
     const prevScroll = scrollHost ? scrollHost.scrollTop : 0;
+    const prevLog = container.querySelector(".log-box");
+    const prevLogTop = prevLog ? prevLog.scrollTop : 0;
+    const prevLogLeft = prevLog ? prevLog.scrollLeft : 0;
     const active = document.activeElement;
     let saved = null;
-    if (active && container.contains(active) && active.id && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT")) {
+    if (
+      active &&
+      container.contains(active) &&
+      active.id &&
+      (active.tagName === "INPUT" ||
+        active.tagName === "TEXTAREA" ||
+        active.tagName === "SELECT" ||
+        active.tagName === "BUTTON")
+    ) {
+      const isText =
+        active.tagName === "TEXTAREA" ||
+        (active.tagName === "INPUT" && ["text", "search", "url", "password"].includes(active.type));
       saved = {
         id: active.id,
         value: active.value,
-        isText: active.tagName === "TEXTAREA" || (active.tagName === "INPUT" && ["text", "search", "url", "password"].includes(active.type)),
-        selStart: active.selectionStart,
-        selEnd: active.selectionEnd,
+        isText,
+        selStart: isText ? active.selectionStart : null,
+        selEnd: isText ? active.selectionEnd : null,
       };
     }
     renderFn();
@@ -456,6 +490,11 @@
           } catch {}
         }
       }
+    }
+    const nextLog = container.querySelector(".log-box");
+    if (nextLog && (prevLogTop > 0 || prevLogLeft > 0)) {
+      nextLog.scrollTop = prevLogTop;
+      nextLog.scrollLeft = prevLogLeft;
     }
     if (scrollHost) scrollHost.scrollTop = prevScroll;
   }
@@ -564,9 +603,13 @@
 
   function switchTab(tab) {
     closeAllPopovers();
+    deferredSnapshot = null;
     activeTab = tab;
     document.querySelectorAll(".nav-btn").forEach((b) => {
-      b.classList.toggle("is-active", b.dataset.tab === tab);
+      const isCur = b.dataset.tab === tab;
+      b.classList.toggle("is-active", isCur);
+      if (isCur) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
     });
     ["connect", "servers", "apps", "settings"].forEach((t) => {
       $(`tab-${t}`).hidden = t !== tab;
@@ -583,6 +626,15 @@
   });
   $("main-scroll").addEventListener("scroll", closeAllPopovers, { passive: true });
 
+  // CSP-safe capture-phase image error fallback for exe icons (replaces inline onerror attributes).
+  document.addEventListener("error", (e) => {
+    const t = e.target;
+    if (t && t.tagName === "IMG" && t.classList.contains("app-icon-img") && !t.dataset.fallbackApplied) {
+      t.dataset.fallbackApplied = "1";
+      t.src = "http://ambi.localhost/icon-default.svg";
+    }
+  }, true);
+
   // ── CONNECT TAB ────────────────────────────────────────────────────────────
   function buildSummaryAppIconsHtml(items) {
     const picked = (items || []).slice(0, 3);
@@ -591,23 +643,18 @@
       if (it.kind === "process_path_regex") {
         return `<svg class="summary-app-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--warning)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2H10l2 2.2h6.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>`;
       }
-      return `<img class="summary-app-icon" width="18" height="18" src="http://ambi.localhost/icon/${encodeURIComponent(it.pattern)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">`;
+      return `<img class="summary-app-icon app-icon-img" width="18" height="18" src="http://ambi.localhost/icon/${encodeURIComponent(it.pattern)}.png" alt="">`;
     }).join("")}</div>`;
   }
 
-  function renderConnect() {
-    if (!snap) return;
-    const el = $("tab-connect");
-    const mode = snap.active_mode || snap.mode;
+  function computeConnectRouteView() {
     const nodes = snap.nodes || [];
     const findNode = (tag) => (tag ? nodes.find((n) => n.tag === tag) : null);
-
     const hasStaleScanCache = nodes.some((n) => {
       if (n.role === "direct" || n.isReserve) return false;
       const m = nodeMetrics(n);
       return m && m.phase2_mbps != null && m.measured_via_bridge !== n.needsXrayBridge;
     });
-
     const formatRouteRightHtml = (node, fallbackText) => {
       if (!node) return `<span class="route-row-fallback">${esc(fallbackText)}</span>${SVG_CHEVRON_RIGHT}`;
       const m = nodeMetrics(node);
@@ -618,8 +665,6 @@
       }
       return `${pingSpan}${speedSpan}${SVG_CHEVRON_RIGHT}`;
     };
-
-    // Main route row
     const pinnedMainTag = snap.selected_bypass_tag || snap.selected_main_tag;
     const activeMain = findNode(pinnedMainTag) || findNode(snap.resolved_eu_now);
     const mainName = activeMain ? activeMain.displayName : "Автовыбор";
@@ -627,8 +672,6 @@
     const mainFallback = hasStaleScanCache
       ? "нужен замер скорости"
       : (!pinnedMainTag && snap.auto_failover_bypass ? "автообход" : "по пингу и скорости");
-
-    // AI route row
     const activeAi =
       findNode(snap.selected_ai_tag) ||
       findNode(snap.resolved_ai_now) ||
@@ -636,12 +679,53 @@
       nodes.find((n) => isGeminiOk(nodeMetrics(n)) && !n.isReserve && n.role !== "bypass");
     const aiName = activeAi ? activeAi.displayName : "Автовыбор ИИ";
     const aiCc = activeAi ? activeAi.countryCode : "GLOBE";
+    const mainMetricsHtml = formatRouteRightHtml(activeMain, mainFallback);
+    const aiMetricsHtml = snap.connected && snap.ai_delay_ms != null && snap.ai_delay_ms > 900
+      ? `<span class="num" style="color:var(--warning)" title="Высокий пинг ИИ-сервера — выберите более быстрый узел">${snap.ai_delay_ms} мс · медленно</span>${SVG_CHEVRON_RIGHT}`
+      : formatRouteRightHtml(activeAi, "Gemini, ChatGPT");
+    return { mainName, mainCc, mainMetricsHtml, aiName, aiCc, aiMetricsHtml };
+  }
+
+  function patchConnectLiveMetrics() {
+    if (!snap) return;
+    const mState = mascotStateName();
+    const sway = !!(snap.connected && !snap.busy);
+    const mascotKey = `${mState}:${sway}`;
+    const mascotWrap = $("hero-mascot-wrap");
+    if (mascotWrap && mascotKey !== lastHeroMascotState) {
+      lastHeroMascotState = mascotKey;
+      const mascotLabel = `Маскот Ambi, ${mState === "off" ? "отключено" : mState === "bypass" ? "автообход" : "подключено"}`;
+      mascotWrap.innerHTML = mascotSvgHtml(mState, 118, sway, mascotLabel);
+    }
+    const rv = computeConnectRouteView();
+    const mainFlag = $("route-main-flag");
+    const mainNameEl = $("route-main-name");
+    const mainMetricsEl = $("route-main-metrics");
+    if (mainFlag) mainFlag.innerHTML = flagOrGlobeHtml(rv.mainCc, rv.mainName, 22);
+    if (mainNameEl) mainNameEl.textContent = rv.mainName;
+    if (mainMetricsEl) mainMetricsEl.innerHTML = rv.mainMetricsHtml;
+
+    const aiFlag = $("route-ai-flag");
+    const aiNameEl = $("route-ai-name");
+    const aiMetricsEl = $("route-ai-metrics");
+    if (aiFlag) aiFlag.innerHTML = flagOrGlobeHtml(rv.aiCc, rv.aiName, 22);
+    if (aiNameEl) aiNameEl.textContent = rv.aiName;
+    if (aiMetricsEl) aiMetricsEl.innerHTML = rv.aiMetricsHtml;
+  }
+
+  function renderConnect() {
+    if (!snap) return;
+    const el = $("tab-connect");
+    const mode = snap.active_mode || snap.mode;
+    const rv = computeConnectRouteView();
 
     const mState = mascotStateName();
     const mascotLabel = `Маскот Ambi, ${mState === "off" ? "отключено" : mState === "bypass" ? "автообход" : "подключено"}`;
     const sway = !!(snap.connected && !snap.busy);
+    lastHeroMascotState = `${mState}:${sway}`;
 
-    const ctaLabel = snap.busy
+    const isCtaBusy = !!(snap.busy || connectPending);
+    const ctaLabel = isCtaBusy
       ? "Переключение…"
       : snap.connected
         ? "Отключить"
@@ -733,34 +817,30 @@
     let html = `
       <div class="connect-center">
         <div class="hero">
-          ${mascotSvgHtml(mState, 118, sway, mascotLabel)}
+          <span id="hero-mascot-wrap">${mascotSvgHtml(mState, 118, sway, mascotLabel)}</span>
           <h1 class="hero-status">${esc(snap.status_text)}</h1>
           <span id="hero-failover-badge" class="badge is-warn" ${snap.connected && snap.auto_failover_bypass ? "" : "hidden"}>${snap.bypass_failover_reason === "whitelist" ? "Белые списки · Автообход" : "Автообход активен"}</span>
         </div>
 
-        <button id="btn-connect-cta" type="button" class="${ctaClass}" ${snap.busy ? "disabled" : ""}>${ctaLabel}</button>
+        <button id="btn-connect-cta" type="button" class="${ctaClass}" ${isCtaBusy ? "disabled" : ""}>${ctaLabel}</button>
 
         <section class="routes-surface" aria-label="Выбор маршрутов">
           <button id="card-route-main" type="button" class="route-row">
             <span class="route-row-label">Основной трафик</span>
             <span class="route-row-node">
-              ${flagOrGlobeHtml(mainCc, mainName, 22)}
-              <span class="route-row-name">${esc(mainName)}</span>
+              <span id="route-main-flag">${flagOrGlobeHtml(rv.mainCc, rv.mainName, 22)}</span>
+              <span id="route-main-name" class="route-row-name">${esc(rv.mainName)}</span>
             </span>
-            <span class="route-row-metrics">${formatRouteRightHtml(activeMain, mainFallback)}</span>
+            <span id="route-main-metrics" class="route-row-metrics">${rv.mainMetricsHtml}</span>
           </button>
 
           <button id="card-route-ai" type="button" class="route-row">
             <span class="route-row-label">ИИ-сервисы</span>
             <span class="route-row-node">
-              ${flagOrGlobeHtml(aiCc, aiName, 22)}
-              <span class="route-row-name">${esc(aiName)}</span>
+              <span id="route-ai-flag">${flagOrGlobeHtml(rv.aiCc, rv.aiName, 22)}</span>
+              <span id="route-ai-name" class="route-row-name">${esc(rv.aiName)}</span>
             </span>
-            <span class="route-row-metrics">${
-              snap.connected && snap.ai_delay_ms != null && snap.ai_delay_ms > 900
-                ? `<span class="num" style="color:var(--warning)" title="Высокий пинг ИИ-сервера — выберите более быстрый узел">${snap.ai_delay_ms} мс · медленно</span>${SVG_CHEVRON_RIGHT}`
-                : formatRouteRightHtml(activeAi, "Gemini, ChatGPT")
-            }</span>
+            <span id="route-ai-metrics" class="route-row-metrics">${rv.aiMetricsHtml}</span>
           </button>
         </section>
 
@@ -798,10 +878,15 @@
         </div>
       `;
     }
-    if (snap.app_rules_dirty) {
+    if (snap.app_rules_dirty || snap.tunnel_settings_dirty) {
+      const dirtyText = snap.app_rules_dirty && snap.tunnel_settings_dirty
+        ? "Настройки туннеля и список программ изменены — переподключитесь для применения."
+        : snap.tunnel_settings_dirty
+          ? "Параметры туннеля (стек / MTU / DNS / фрагментация) изменены — переподключитесь для применения."
+          : "Список программ изменён — переподключитесь для применения.";
       html += `
         <div class="alert-banner">
-          <span>Список программ изменён — переподключитесь для применения.</span>
+          <span>${dirtyText}</span>
           <button id="btn-reconnect-dirty" type="button" class="btn btn-sm">Переподключить</button>
         </div>
       `;
@@ -837,30 +922,46 @@
   }
 
   async function handleReconnect() {
-    if (!snap || snap.busy) return;
+    if (!snap || snap.busy || connectPending) return;
+    connectPending = true;
+    const cta = $("btn-connect-cta");
+    if (cta) cta.disabled = true;
     try {
-      const res = await rpc("reconnect", { mode: snap.mode });
+      const res = await rpc("reconnect", { mode: snap.active_mode || snap.mode });
       if (res && res.conflicts) {
-        openConflictModal(res.mode || snap.mode, res.report || res.conflicts);
+        openConflictModal(res.mode || snap.active_mode || snap.mode, res.report || res.conflicts);
       }
     } catch (e) {
       showNotice(true, e.message);
+    } finally {
+      connectPending = false;
+      const curCta = $("btn-connect-cta");
+      if (curCta && snap && !snap.busy) curCta.disabled = false;
     }
   }
 
   async function handleConnectToggle() {
-    if (!snap || snap.busy) return;
-    if (snap.connected) {
-      await runAction("disconnect");
-    } else {
-      try {
+    if (!snap || snap.busy || connectPending) return;
+    connectPending = true;
+    const cta = $("btn-connect-cta");
+    if (cta) {
+      cta.disabled = true;
+      cta.textContent = "Переключение…";
+    }
+    try {
+      if (snap.connected) {
+        await runAction("disconnect");
+      } else {
         const res = await rpc("connect", { mode: snap.mode });
         if (res && res.conflicts) {
           openConflictModal(res.mode || snap.mode, res.report || res.conflicts);
         }
-      } catch (e) {
-        showNotice(true, e.message);
       }
+    } catch (e) {
+      showNotice(true, e.message);
+    } finally {
+      connectPending = false;
+      if (activeTab === "connect") renderConnect();
     }
   }
 
@@ -1000,7 +1101,7 @@
             ["reserve", "Резерв"],
             ["ai", "ИИ"],
             ["bypass", "Обход"],
-          ].map(([k, lbl]) => `<button type="button" class="seg-btn ${serverFilter === k ? "is-active" : ""}" data-filter="${k}">${lbl}</button>`).join("")}
+          ].map(([k, lbl]) => `<button type="button" class="seg-btn ${serverFilter === k ? "is-active" : ""}" aria-pressed="${serverFilter === k}" data-filter="${k}">${lbl}</button>`).join("")}
         </div>
       </div>
     `;
@@ -1012,10 +1113,10 @@
         <section class="panel-list">
           <div class="srv-grid-row srv-header">
             <span></span>
-            <button type="button" class="srv-sort-btn ${serverSort === "default" ? "is-active" : ""}" data-sort="default">Сервер</button>
+            <button type="button" class="srv-sort-btn ${serverSort === "default" ? "is-active" : ""}" aria-pressed="${serverSort === "default"}" data-sort="default">Сервер</button>
             <span>Роль</span>
-            <button type="button" class="srv-sort-btn is-right ${serverSort === "speed" ? "is-active" : ""}" data-sort="speed">Скорость, Мбит/с${sortArrow("speed")}</button>
-            <button type="button" class="srv-sort-btn is-right ${serverSort === "ping" ? "is-active" : ""}" data-sort="ping">Пинг${sortArrow("ping")}</button>
+            <button type="button" class="srv-sort-btn is-right ${serverSort === "speed" ? "is-active" : ""}" aria-pressed="${serverSort === "speed"}" data-sort="speed">Скорость, Мбит/с${sortArrow("speed")}</button>
+            <button type="button" class="srv-sort-btn is-right ${serverSort === "ping" ? "is-active" : ""}" aria-pressed="${serverSort === "ping"}" data-sort="ping">Пинг${sortArrow("ping")}</button>
             <span></span>
           </div>
       `;
@@ -1046,7 +1147,7 @@
         const pingText = m?.ttfb_ms != null ? `${m.ttfb_ms} мс` : "—";
 
         html += `
-          <div class="srv-grid-row srv-row${selected ? " is-selected" : ""}" data-select-node="${esc(n.tag)}" tabindex="0">
+          <div class="srv-grid-row srv-row${selected ? " is-selected" : ""}" role="button" aria-pressed="${selected}" data-select-node="${esc(n.tag)}" tabindex="0">
             ${flagOrGlobeHtml(n.countryCode, n.countryNameRu || n.countryCode, 22)}
             <div class="srv-name-col">
               <div class="srv-name-line">
@@ -1202,8 +1303,8 @@
       <div class="page-header">
         <h1 class="page-title">Программы и сайты</h1>
         <div class="segmented on-surface" role="group" aria-label="Раздел правил">
-          <button type="button" class="seg-btn ${appsSubTab === "apps" ? "is-active" : ""}" data-subtab="apps">Программы<span class="seg-count num">${activeAppsCount}</span></button>
-          <button type="button" class="seg-btn ${appsSubTab === "sites" ? "is-active" : ""}" data-subtab="sites">Сайты и домены<span class="seg-count num">${totalDomains}</span></button>
+          <button type="button" class="seg-btn ${appsSubTab === "apps" ? "is-active" : ""}" aria-pressed="${appsSubTab === "apps"}" data-subtab="apps">Программы<span class="seg-count num">${activeAppsCount}</span></button>
+          <button type="button" class="seg-btn ${appsSubTab === "sites" ? "is-active" : ""}" aria-pressed="${appsSubTab === "sites"}" data-subtab="sites">Сайты и домены<span class="seg-count num">${totalDomains}</span></button>
         </div>
       </div>
     `;
@@ -1240,8 +1341,8 @@
       html += `
         <div class="policy-inline-row">
           <div class="segmented on-surface" role="group" aria-label="Режим программ">
-            <button type="button" class="seg-btn ${isVariantA ? "is-active" : ""}" data-policy="variant_a">Только выбранные</button>
-            <button type="button" class="seg-btn ${!isVariantA ? "is-active" : ""}" data-policy="variant_b">Все, кроме исключений</button>
+            <button type="button" class="seg-btn ${isVariantA ? "is-active" : ""}" aria-pressed="${isVariantA}" data-policy="variant_a">Только выбранные</button>
+            <button type="button" class="seg-btn ${!isVariantA ? "is-active" : ""}" aria-pressed="${!isVariantA}" data-policy="variant_b">Все, кроме исключений</button>
           </div>
           <span class="policy-explain">${policyExplain}</span>
         </div>
@@ -1272,7 +1373,7 @@
             const isFolder = item.kind === "process_path_regex";
             const iconHtml = isFolder
               ? SVG_FOLDER
-              : `<img class="app-icon-bare" width="20" height="20" src="http://ambi.localhost/icon/${encodeURIComponent(item.pattern)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">`;
+              : `<img class="app-icon-bare app-icon-img" width="20" height="20" src="http://ambi.localhost/icon/${encodeURIComponent(item.pattern)}.png" alt="">`;
             const subKind = isFolder ? formatFolderPatternRu(item.pattern) : item.pattern;
             html += `
               <div class="app-item-row">
@@ -1300,7 +1401,7 @@
             ["eu", "Через VPN"],
             ["us", "Через ИИ"],
             ["block", "Блокировка"],
-          ].map(([k, lbl]) => `<button type="button" class="seg-btn ${domainCategory === k ? "is-active" : ""}" data-dom-cat="${k}">${lbl}<span class="seg-count num">${snap.domain_rules?.[k]?.length || 0}</span></button>`).join("")}
+          ].map(([k, lbl]) => `<button type="button" class="seg-btn ${domainCategory === k ? "is-active" : ""}" aria-pressed="${domainCategory === k}" data-dom-cat="${k}">${lbl}<span class="seg-count num">${snap.domain_rules?.[k]?.length || 0}</span></button>`).join("")}
         </div>
         <div class="field-row">
           <input id="dom-input" type="text" class="input" placeholder="Например: example.com" aria-label="Домен для добавления">
@@ -1364,6 +1465,7 @@
         ["messengers", "Мессенджеры"],
         ["terminals", "Терминалы"],
         ["games", "Игры"],
+        ["torrents", "Торренты"],
       ];
       bindPopoverMenu($("btn-presets-menu"), presetDefs.map(([key, label]) => ({
         label,
@@ -1386,10 +1488,15 @@
       });
     });
     $("btn-add-dom")?.addEventListener("click", async () => {
-      const val = $("dom-input").value.trim();
+      const inp = $("dom-input");
+      if (!inp) return;
+      const val = inp.value.trim();
       if (!val) return;
       const ok = await runAction("add_domain_rule", { category: domainCategory, domain: val });
-      if (ok !== null) $("dom-input").value = "";
+      const cur = $("dom-input");
+      if (ok !== null && cur && cur.value.trim() === val) {
+        cur.value = "";
+      }
     });
     $("dom-input")?.addEventListener("keydown", (e) => {
       if (e.key === "Enter") $("btn-add-dom")?.click();
@@ -1441,6 +1548,12 @@
 
     const html = `
       <div class="page-header"><h1 class="page-title">Настройки</h1></div>
+      ${snap.tunnel_settings_dirty ? `
+        <div class="alert-banner">
+          <span>Параметры туннеля изменены — переподключитесь, чтобы применить их.</span>
+          <button id="btn-reconnect-settings" type="button" class="btn btn-sm">Переподключить</button>
+        </div>
+      ` : ""}
 
       <div class="section-label">Поведение</div>
       <section class="panel-list">
@@ -1474,7 +1587,7 @@
         <div class="panel-row">
           <div class="row-meta"><div class="row-title">Интервал обновления</div></div>
           <div class="segmented on-surface">
-            ${[6, 12, 24, 72].map((h) => `<button type="button" class="seg-btn ${snap.sub_update_interval_hours === h ? "is-active" : ""}" data-sub-int="${h}">${h} ч</button>`).join("")}
+            ${[6, 12, 24, 72].map((h) => `<button type="button" class="seg-btn ${snap.sub_update_interval_hours === h ? "is-active" : ""}" aria-pressed="${snap.sub_update_interval_hours === h}" data-sub-int="${h}">${h} ч</button>`).join("")}
           </div>
         </div>
       </section>
@@ -1517,8 +1630,8 @@
             <div class="panel-row">
               <div class="row-meta"><div class="row-title">Режим работы</div></div>
               <div class="segmented on-surface">
-                <button type="button" class="seg-btn ${snap.mode === "tun" ? "is-active" : ""}" data-mode="tun">TUN</button>
-                <button type="button" class="seg-btn ${snap.mode === "proxy" ? "is-active" : ""}" data-mode="proxy">Системный прокси</button>
+                <button type="button" class="seg-btn ${snap.mode === "tun" ? "is-active" : ""}" aria-pressed="${snap.mode === "tun"}" data-mode="tun">TUN</button>
+                <button type="button" class="seg-btn ${snap.mode === "proxy" ? "is-active" : ""}" aria-pressed="${snap.mode === "proxy"}" data-mode="proxy">Системный прокси</button>
               </div>
             </div>
             <div class="panel-row">
@@ -1527,9 +1640,9 @@
                 <div class="row-sub">System — ниже задержка для игр; gVisor — выше совместимость</div>
               </div>
               <div class="segmented on-surface">
-                <button type="button" class="seg-btn ${snap.stack === "gvisor" ? "is-active" : ""}" data-stack="gvisor">gVisor</button>
-                <button type="button" class="seg-btn ${snap.stack === "mixed" ? "is-active" : ""}" data-stack="mixed">Mixed</button>
-                <button type="button" class="seg-btn ${snap.stack === "system" ? "is-active" : ""}" data-stack="system">System</button>
+                <button type="button" class="seg-btn ${snap.stack === "gvisor" ? "is-active" : ""}" aria-pressed="${snap.stack === "gvisor"}" data-stack="gvisor">gVisor</button>
+                <button type="button" class="seg-btn ${snap.stack === "mixed" ? "is-active" : ""}" aria-pressed="${snap.stack === "mixed"}" data-stack="mixed">Mixed</button>
+                <button type="button" class="seg-btn ${snap.stack === "system" ? "is-active" : ""}" aria-pressed="${snap.stack === "system"}" data-stack="system">System</button>
               </div>
             </div>
             <div class="panel-row" style="flex-wrap:wrap">
@@ -1546,7 +1659,7 @@
                   ["1420", "1420"],
                 ].map(([val, lbl]) => {
                   const cur = snap.tun_mtu == null ? "" : String(snap.tun_mtu);
-                  return `<button type="button" class="seg-btn ${cur === val ? "is-active" : ""}" data-mtu="${val}">${lbl}</button>`;
+                  return `<button type="button" class="seg-btn ${cur === val ? "is-active" : ""}" aria-pressed="${cur === val}" data-mtu="${val}">${lbl}</button>`;
                 }).join("")}
               </div>
             </div>
@@ -1673,7 +1786,7 @@
                 ["singbox", "sing-box.log"],
                 ["xray", "xray.log"],
                 ["tray", "tray.log"],
-              ].map(([k, lbl]) => `<button type="button" class="seg-btn ${diagLogKind === k ? "is-active" : ""}" data-log-kind="${k}">${lbl}</button>`).join("")}
+              ].map(([k, lbl]) => `<button type="button" class="seg-btn ${diagLogKind === k ? "is-active" : ""}" aria-pressed="${diagLogKind === k}" data-log-kind="${k}">${lbl}</button>`).join("")}
             </div>
             <button id="btn-reload-logs" type="button" class="btn btn-sm">Обновить логи</button>
           </div>
@@ -1730,6 +1843,7 @@
       el.innerHTML = html;
     });
 
+    $("btn-reconnect-settings")?.addEventListener("click", handleReconnect);
     $("btn-toggle-adv").addEventListener("click", () => {
       advancedExpanded = !advancedExpanded;
       renderSettings();
@@ -1820,9 +1934,13 @@
     $("btn-open-data")?.addEventListener("click", () => runAction("open_data_dir"));
     $("btn-open-zash")?.addEventListener("click", () => runAction("open_zashboard"));
     $("btn-copy-diag")?.addEventListener("click", async () => {
-      const logs = await rpc("load_diagnostics_logs");
-      diagLogs = logs;
-      await runAction("copy_text", { text: logs.report_text }, "Диагностический отчёт скопирован");
+      try {
+        const logs = await rpc("load_diagnostics_logs");
+        diagLogs = logs;
+        await runAction("copy_text", { text: logs.report_text }, "Диагностический отчёт скопирован");
+      } catch (e) {
+        showNotice(true, e.message);
+      }
     });
     $("btn-reset-net")?.addEventListener("click", () => runAction("reset_network", {}, "Запущен сброс сети (подтвердите UAC)"));
     el.querySelectorAll("[data-log-kind]").forEach((b) => {
@@ -1855,7 +1973,7 @@
     });
     $("btn-about-upd")?.addEventListener("click", () => $("update-banner-btn").click());
     $("btn-licenses").addEventListener("click", () => runAction("open_third_party_notices"));
-    $("btn-exit-app").addEventListener("click", () => rpc("force_exit"));
+    $("btn-exit-app").addEventListener("click", () => runAction("force_exit"));
   }
 
   async function loadDiagnostics() {
@@ -1892,6 +2010,9 @@
 
       const q = searchVal.trim().toLowerCase();
       let items = (snap.nodes || []).filter((n) => n.role !== "direct");
+      if (isAi && snap.active_scenario !== "bypass") {
+        items = items.filter((n) => n.role !== "bypass");
+      }
       if (q) {
         items = items.filter((n) =>
           n.displayName.toLowerCase().includes(q) ||
@@ -2010,18 +2131,27 @@
 
   function openSubModal(sub = null, prefillUrl = "", prefillName = "", prefillUa = null, prefillRaw = false) {
     const isEdit = !!sub;
-    let sourceType = prefillRaw ? "raw" : "url";
+    let sourceType = isEdit
+      ? (sub.source_type === "raw" ? "raw" : "url")
+      : (prefillRaw ? "raw" : "url");
+    const showUaSection = !isEdit || !!sub?.has_url;
     const uaInit = sub?.ua_profile || prefillUa || "happ";
     const prioInit = sub ? (sub.priority_manual ? sub.priority : "auto") : "auto";
+    const buildSubFieldHtml = (srcType, val) => {
+      if (srcType === "raw") {
+        return `<textarea id="sub-url" class="input mono" rows="4" style="width:100%;resize:vertical" placeholder="vless://...&#10;hy2://...">${esc(val)}</textarea>`;
+      }
+      return `<input id="sub-url" class="input mono" placeholder="https://... или incy://crypt1/..." value="${esc(val)}">`;
+    };
 
     showModal(
       isEdit ? "Настройка подписки" : "Добавить подписку",
       `
         ${
           !isEdit
-            ? `<div class="segmented is-full">
-                 <button type="button" class="seg-btn ${sourceType === "url" ? "is-active" : ""}" data-src="url">Ссылка / incy://</button>
-                 <button type="button" class="seg-btn ${sourceType === "raw" ? "is-active" : ""}" data-src="raw">Список узлов вручную</button>
+            ? `<div class="segmented is-full" role="group" aria-label="Тип источника подписки">
+                 <button type="button" class="seg-btn ${sourceType === "url" ? "is-active" : ""}" aria-pressed="${sourceType === "url"}" data-src="url">Ссылка / incy://</button>
+                 <button type="button" class="seg-btn ${sourceType === "raw" ? "is-active" : ""}" aria-pressed="${sourceType === "raw"}" data-src="raw">Список узлов вручную</button>
                </div>`
             : ""
         }
@@ -2030,14 +2160,14 @@
           <input id="sub-name" class="input" style="width:100%" placeholder="Из подписки" value="${esc(sub?.name || prefillName)}">
         </div>
         <div>
-          <label id="sub-url-lbl" class="field-label" for="sub-url">${isEdit ? "Новая ссылка (оставьте пустым, чтобы не менять)" : sourceType === "raw" ? "Строки vless://, vmess://, ss://, trojan://, hy2:// или JSON" : "Ссылка подписки (https://... или incy://crypt1/...)"}</label>
-          <div class="field-row">
-            <input id="sub-url" class="input mono" placeholder="https://... или incy://crypt1/..." value="${esc(prefillUrl)}">
+          <label id="sub-url-lbl" class="field-label" for="sub-url">${isEdit ? (sourceType === "raw" ? "Новые строки узлов (оставьте пустым, чтобы не менять)" : "Новая ссылка (оставьте пустым, чтобы не менять)") : sourceType === "raw" ? "Строки vless://, vmess://, ss://, trojan://, hy2:// или JSON" : "Ссылка подписки (https://... или incy://crypt1/...)"}</label>
+          <div class="field-row" style="align-items:flex-start">
+            <div id="sub-url-slot" style="flex:1;min-width:0;display:flex">${buildSubFieldHtml(sourceType, prefillUrl)}</div>
             <button id="sub-paste" type="button" class="btn">Вставить</button>
           </div>
         </div>
         <div class="field-row">
-          <div style="flex:1">
+          <div id="sub-ua-wrap" style="flex:1" ${showUaSection && sourceType === "url" ? "" : "hidden"}>
             <label class="field-label" for="sub-ua">Профиль User-Agent</label>
             <select id="sub-ua" class="input" style="width:100%">
               <option value="happ" ${uaInit === "happ" ? "selected" : ""}>Happ (по умолчанию)</option>
@@ -2059,9 +2189,16 @@
             </select>
           </div>
         </div>
-        <div id="sub-custom-ua-wrap" ${uaInit === "custom" ? "" : "hidden"}>
+        <div id="sub-custom-ua-wrap" ${showUaSection && sourceType === "url" && uaInit === "custom" ? "" : "hidden"}>
           <label class="field-label" for="sub-custom-ua">Свой User-Agent</label>
           <input id="sub-custom-ua" class="input mono" style="width:100%" value="${esc(sub?.custom_ua || "")}">
+        </div>
+        <div id="sub-http-warn" class="alert-banner" style="flex-direction:column;align-items:stretch;gap:8px" hidden>
+          <span id="sub-http-warn-text"></span>
+          <div class="flex-row" style="justify-content:flex-end">
+            <button id="sub-http-cancel" type="button" class="btn btn-sm">Отмена</button>
+            <button id="sub-http-confirm" type="button" class="btn btn-danger btn-sm">${isEdit ? "Всё равно сохранить" : "Всё равно добавить"}</button>
+          </div>
         </div>
         <div id="sub-err" class="alert-banner is-err" hidden></div>
         <div class="dialog-actions">
@@ -2071,30 +2208,57 @@
       `,
       {
         onMount: (root) => {
+          const syncUaVisibility = () => {
+            const uaWrap = root.querySelector("#sub-ua-wrap");
+            const customWrap = root.querySelector("#sub-custom-ua-wrap");
+            const showUa = showUaSection && sourceType === "url";
+            if (uaWrap) uaWrap.hidden = !showUa;
+            if (customWrap) customWrap.hidden = !(showUa && root.querySelector("#sub-ua").value === "custom");
+          };
           root.querySelectorAll("[data-src]").forEach((b) => {
             b.addEventListener("click", () => {
-              sourceType = b.dataset.src;
-              root.querySelectorAll("[data-src]").forEach((x) => x.classList.toggle("is-active", x === b));
+              const nextSrc = b.dataset.src;
+              if (nextSrc === sourceType) return;
+              const prevVal = root.querySelector("#sub-url")?.value || "";
+              sourceType = nextSrc;
+              root.querySelectorAll("[data-src]").forEach((x) => {
+                const on = x === b;
+                x.classList.toggle("is-active", on);
+                x.setAttribute("aria-pressed", String(on));
+              });
               root.querySelector("#sub-url-lbl").textContent =
                 sourceType === "raw"
                   ? "Строки vless://, vmess://, ss://, trojan://, hy2:// или JSON"
                   : "Ссылка подписки (https://... или incy://crypt1/...)";
+              root.querySelector("#sub-url-slot").innerHTML = buildSubFieldHtml(sourceType, prevVal);
+              root.querySelector("#sub-http-warn").hidden = true;
+              syncUaVisibility();
             });
           });
-          root.querySelector("#sub-ua").addEventListener("change", (e) => {
-            root.querySelector("#sub-custom-ua-wrap").hidden = e.target.value !== "custom";
-          });
+          root.querySelector("#sub-ua").addEventListener("change", syncUaVisibility);
           root.querySelector("#sub-paste").addEventListener("click", async () => {
-            const clip = await rpc("read_clipboard");
-            if (clip) root.querySelector("#sub-url").value = clip;
+            try {
+              const clip = await rpc("read_clipboard");
+              const inp = root.querySelector("#sub-url");
+              if (clip && inp) inp.value = clip;
+            } catch (e) {
+              showNotice(true, e.message);
+            }
           });
           root.querySelector("#sub-cancel").addEventListener("click", closeModal);
+          const httpWarn = root.querySelector("#sub-http-warn");
+          const httpWarnText = root.querySelector("#sub-http-warn-text");
+          const saveBtn = root.querySelector("#sub-save");
+          const errEl = root.querySelector("#sub-err");
+          const resetSaveBtn = () => {
+            saveBtn.disabled = false;
+            saveBtn.textContent = isEdit ? "Сохранить" : "Добавить";
+          };
           const submitSub = async (allowHttp) => {
-            const saveBtn = root.querySelector("#sub-save");
-            const errEl = root.querySelector("#sub-err");
             saveBtn.disabled = true;
             saveBtn.textContent = "Сохранение…";
             errEl.hidden = true;
+            if (!allowHttp) httpWarn.hidden = true;
             const payload = {
               id: sub?.id,
               name: root.querySelector("#sub-name").value,
@@ -2112,33 +2276,23 @@
             } catch (e) {
               const msg = String(e.message || "");
               if (msg.startsWith("HTTP_CONFIRM_REQUIRED:") && !allowHttp) {
-                const warnText = msg.slice("HTTP_CONFIRM_REQUIRED:".length).trim();
-                openConfirmModal(
-                  "Незашифрованное HTTP-соединение",
-                  warnText,
-                  isEdit ? "Всё равно сохранить" : "Всё равно добавить",
-                  true,
-                  async () => {
-                    try {
-                      await rpc(isEdit ? "update_subscription" : "add_subscription", {
-                        ...payload,
-                        allow_http: true,
-                      });
-                      showNotice(false, isEdit ? "Подписка обновлена" : "Подписка добавлена");
-                    } catch (err2) {
-                      showNotice(true, err2.message);
-                    }
-                  }
-                );
+                httpWarnText.textContent = msg.slice("HTTP_CONFIRM_REQUIRED:".length).trim();
+                httpWarn.hidden = false;
+                resetSaveBtn();
                 return;
               }
+              httpWarn.hidden = true;
               errEl.textContent = msg;
               errEl.hidden = false;
-              saveBtn.disabled = false;
-              saveBtn.textContent = isEdit ? "Сохранить" : "Добавить";
+              resetSaveBtn();
             }
           };
-          root.querySelector("#sub-save").addEventListener("click", () => submitSub(false));
+          root.querySelector("#sub-http-cancel").addEventListener("click", () => {
+            httpWarn.hidden = true;
+            resetSaveBtn();
+          });
+          root.querySelector("#sub-http-confirm").addEventListener("click", () => submitSub(true));
+          saveBtn.addEventListener("click", () => submitSub(false));
         },
       }
     );
@@ -2193,7 +2347,7 @@
       }
       listEl.innerHTML = filtered.map((p) => `
         <button type="button" class="picker-item" data-exe="${esc(p.exeName)}" data-lbl="${esc(p.displayName)}">
-          <img class="app-icon-bare" width="20" height="20" src="http://ambi.localhost/icon/${encodeURIComponent(p.exeName)}.png" onerror="this.onerror=null;this.src='http://ambi.localhost/icon-default.svg'" alt="">
+          <img class="app-icon-bare app-icon-img" width="20" height="20" src="http://ambi.localhost/icon/${encodeURIComponent(p.exeName)}.png" alt="">
           <div class="row-meta">
             <div class="row-title">${esc(p.displayName)}</div>
             <div class="row-sub-ellipsis mono">${esc(p.exeName)}</div>

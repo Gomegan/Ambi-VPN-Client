@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -69,6 +70,8 @@ import com.ambi.vpn.ui.theme.AmbiSegmentedControlRich
 import com.ambi.vpn.ui.theme.AmbiSquareIconButton
 import com.ambi.vpn.ui.theme.JetBrainsMonoFontFamily
 import com.ambi.vpn.ui.theme.ambiMono
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private enum class AppsSubTab {
     APPS,
@@ -303,10 +306,19 @@ private fun AppsSubTabContent(
         onApplyPresetMessage("Добавлено $addedCount прил. из набора «$labelRu»")
     }
 
-    val displayedPackages = remember(currentPackages, appsByPkg, search, sortAlpha) {
+    var resolvedLabels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    LaunchedEffect(currentPackages, appsByPkg) {
+        val map = withContext(Dispatchers.IO) {
+            currentPackages.associateWith { pkg -> resolvePackageLabel(context, pkg, appsByPkg) }
+        }
+        resolvedLabels = map
+    }
+
+    val displayedPackages = remember(currentPackages, appsByPkg, resolvedLabels, search, sortAlpha) {
         val q = search.trim().lowercase()
         val pairs = currentPackages.map { pkg ->
-            pkg to resolvePackageLabel(context, pkg, appsByPkg)
+            val lbl = resolvedLabels[pkg] ?: appsByPkg[pkg]?.label?.takeIf { it.isNotBlank() } ?: pkg
+            pkg to lbl
         }.filter { (pkg, lbl) ->
             q.isEmpty() || lbl.lowercase().contains(q) || pkg.lowercase().contains(q)
         }
@@ -453,56 +465,79 @@ private fun AppsSubTabContent(
                 }
             }
         } else {
-            item {
-                AmbiPanelList {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "Выбрано ${currentPackages.size}",
-                            style = TextStyle(fontSize = 12.sp).ambiMono(),
-                            color = AmbiColors.TextSecondary,
-                        )
-                        Text(
-                            text = if (sortAlpha) "По алфавиту" else "По порядку",
-                            fontSize = 12.sp,
-                            color = AmbiColors.TextSecondary,
+            item(key = "apps_list_header") {
+                val hdrShape = if (displayedPackages.isEmpty()) {
+                    RoundedCornerShape(AmbiDimens.RadiusSurface)
+                } else {
+                    RoundedCornerShape(topStart = AmbiDimens.RadiusSurface, topEnd = AmbiDimens.RadiusSurface)
+                }
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = hdrShape,
+                    color = AmbiColors.BgSurface,
+                ) {
+                    Column {
+                        Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(AmbiDimens.RadiusControl))
-                                .clickable { sortAlpha = !sortAlpha }
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
-
-                    if (displayedPackages.isEmpty()) {
-                        AmbiPanelDivider()
-                        Text(
-                            text = "Ничего не найдено",
-                            fontSize = 13.sp,
-                            color = AmbiColors.TextMuted,
-                            modifier = Modifier.padding(16.dp),
-                        )
-                    } else {
-                        for ((pkg, label) in displayedPackages) {
-                            AmbiPanelDivider()
-                            SelectedPackageRow(
-                                packageName = pkg,
-                                label = label,
-                                isVariantA = isVariantA,
-                                onRemove = {
-                                    val updated = currentPackages.filterNot { it == pkg }
-                                    if (isVariantA) {
-                                        onUpdatePackages(updated, snapshot.androidExcludedPackages)
-                                    } else {
-                                        onUpdatePackages(snapshot.androidSelectedPackages, updated)
-                                    }
-                                },
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Выбрано ${currentPackages.size}",
+                                style = TextStyle(fontSize = 12.sp).ambiMono(),
+                                color = AmbiColors.TextSecondary,
+                            )
+                            Text(
+                                text = if (sortAlpha) "По алфавиту" else "По порядку",
+                                fontSize = 12.sp,
+                                color = AmbiColors.TextSecondary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(AmbiDimens.RadiusControl))
+                                    .clickable { sortAlpha = !sortAlpha }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
                             )
                         }
+                        AmbiPanelDivider()
+                        if (displayedPackages.isEmpty()) {
+                            Text(
+                                text = "Ничего не найдено",
+                                fontSize = 13.sp,
+                                color = AmbiColors.TextMuted,
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            val lastIdx = displayedPackages.lastIndex
+            itemsIndexed(displayedPackages, key = { _, (pkg, _) -> pkg }) { index, (pkg, label) ->
+                val rowShape = if (index == lastIdx) {
+                    RoundedCornerShape(bottomStart = AmbiDimens.RadiusSurface, bottomEnd = AmbiDimens.RadiusSurface)
+                } else {
+                    RoundedCornerShape(0.dp)
+                }
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = rowShape,
+                    color = AmbiColors.BgSurface,
+                ) {
+                    Column {
+                        SelectedPackageRow(
+                            packageName = pkg,
+                            label = label,
+                            isVariantA = isVariantA,
+                            onRemove = {
+                                val updated = currentPackages.filterNot { it == pkg }
+                                if (isVariantA) {
+                                    onUpdatePackages(updated, snapshot.androidExcludedPackages)
+                                } else {
+                                    onUpdatePackages(snapshot.androidSelectedPackages, updated)
+                                }
+                            },
+                        )
+                        if (index < lastIdx) AmbiPanelDivider()
                     }
                 }
             }
@@ -685,10 +720,20 @@ private fun DomainsSubTabContent(
                 }
             }
         } else {
-            item {
-                AmbiPanelList {
-                    domains.forEachIndexed { index, domain ->
-                        if (index > 0) AmbiPanelDivider()
+            val lastIdx = domains.lastIndex
+            itemsIndexed(domains, key = { _, d -> "${category.apiName}:$d" }) { index, domain ->
+                val rowShape = when {
+                    domains.size == 1 -> RoundedCornerShape(AmbiDimens.RadiusSurface)
+                    index == 0 -> RoundedCornerShape(topStart = AmbiDimens.RadiusSurface, topEnd = AmbiDimens.RadiusSurface)
+                    index == lastIdx -> RoundedCornerShape(bottomStart = AmbiDimens.RadiusSurface, bottomEnd = AmbiDimens.RadiusSurface)
+                    else -> RoundedCornerShape(0.dp)
+                }
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = rowShape,
+                    color = AmbiColors.BgSurface,
+                ) {
+                    Column {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -716,6 +761,7 @@ private fun DomainsSubTabContent(
                                 )
                             }
                         }
+                        if (index < lastIdx) AmbiPanelDivider()
                     }
                 }
             }

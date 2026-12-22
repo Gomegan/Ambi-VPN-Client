@@ -37,6 +37,8 @@ select {
 
 button:focus-visible,
 a:focus-visible,
+select:focus-visible,
+.switch-input:focus-visible,
 [tabindex]:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring);
   outline-offset: var(--focus-ring-offset);
@@ -477,7 +479,7 @@ a:focus-visible,
 }
 
 .srv-udp-tag.is-ok {
-  color: var(--success);
+  color: var(--ok-text);
 }
 
 .srv-udp-tag.is-warn {
@@ -485,7 +487,7 @@ a:focus-visible,
 }
 
 .srv-udp-tag.is-err {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 /* Flags & Icons */

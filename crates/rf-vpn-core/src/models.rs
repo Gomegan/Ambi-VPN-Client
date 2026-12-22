@@ -284,6 +284,14 @@ pub struct ControlInfo {
     pub clash_secret: String,
     pub mode: AppMode,
     pub route_policy: RoutePolicy,
+    #[serde(default)]
+    pub stack: Option<TunStack>,
+    #[serde(default)]
+    pub tun_mtu: Option<u16>,
+    #[serde(default)]
+    pub force_tls_fragment: Option<bool>,
+    #[serde(default)]
+    pub direct_dns: Option<String>,
     pub elevated: bool,
     pub has_xray_bridge: bool,
     pub system_proxy_applied: bool,

@@ -76,6 +76,8 @@ import com.ambi.vpn.ui.theme.ambiMono
 import com.ambi.vpn.ui.theme.formatSpeed
 import com.ambi.vpn.ui.theme.isGeminiOk
 import com.ambi.vpn.ui.theme.nodeScanMetrics
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 @Composable
@@ -83,6 +85,7 @@ fun ConnectScreen(
     snapshot: AppSnapshot?,
     tunnelState: TunnelRuntimeState,
     appRulesDirty: Boolean,
+    tunnelSettingsDirty: Boolean = false,
     initError: String?,
     onToggleConnect: () -> Unit,
     onReconnect: () -> Unit,
@@ -162,7 +165,10 @@ fun ConnectScreen(
                 color = AmbiColors.TextPrimary,
             )
 
-            if (phase == TunnelPhase.CONNECTED && activeScenario == TrafficScenarios.BYPASS) {
+            if (phase == TunnelPhase.CONNECTED &&
+                activeScenario == TrafficScenarios.BYPASS &&
+                !tunnelState.bypassReason.isNullOrBlank()
+            ) {
                 AmbiBadge(
                     text = if (tunnelState.bypassReason == "whitelist") {
                         "Белые списки · Автообход"
@@ -366,7 +372,12 @@ fun ConnectScreen(
                         )
                     }
                 }
-            } else if (appRulesDirty) {
+            } else if (appRulesDirty || tunnelSettingsDirty) {
+                val dirtyMsg = when {
+                    appRulesDirty && tunnelSettingsDirty -> "Настройки туннеля и список приложений изменены — переподключитесь для применения."
+                    tunnelSettingsDirty -> "Параметры туннеля изменены — переподключитесь для применения."
+                    else -> "Список приложений изменён — переподключитесь для применения."
+                }
                 Surface(
                     shape = RoundedCornerShape(AmbiDimens.RadiusSurface),
                     color = AmbiColors.AmberBg,
@@ -379,7 +390,7 @@ fun ConnectScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            text = "Список приложений изменён — переподключитесь для применения.",
+                            text = dirtyMsg,
                             color = AmbiColors.AmberText,
                             fontSize = 12.5.sp,
                             modifier = Modifier.weight(1f),
@@ -485,8 +496,16 @@ private fun TrafficSummaryCard(
     val tunSites = snapshot.domainRules.eu.size + snapshot.domainRules.us.size
     val directSites = snapshot.domainRules.direct.size
 
-    val appNames = remember(activePkgs) {
-        activePkgs.take(2).map { resolveAppLabelSafe(context, it) }
+    var appNames by remember(activePkgs) {
+        mutableStateOf(activePkgs.take(2).map { it.substringAfterLast('.') })
+    }
+    LaunchedEffect(activePkgs) {
+        val sample = activePkgs.take(2)
+        if (sample.isNotEmpty()) {
+            appNames = withContext(Dispatchers.IO) {
+                sample.map { resolveAppLabelSafe(context, it) }
+            }
+        }
     }
 
     AmbiCard {
