@@ -15,23 +15,21 @@ use controller::{
     auto_refresh_due_subscriptions_impl, build_snapshot, check_desktop_update_async,
     check_live_control, check_tun_conflicts_async, connect_vpn, delete_app_rule_impl,
     delete_subscription_impl, disconnect_vpn, download_and_launch_desktop_update,
-    export_backup_to_file_impl, list_running_processes_async, load_and_validate_backup_file,
-    lock_or_recover, open_data_dir_impl, open_third_party_notices_impl, open_zashboard_impl,
-    read_diagnostics_logs, refresh_all_subscriptions_impl, refresh_clash_resolved_routes,
-    refresh_subscription_impl, regenerate_local_proxy_credentials_impl, remove_domain_rule_impl,
-    reset_all_settings_impl, reset_device_hwid_impl, reset_network_impl,
-    resolve_conflicts_and_connect_vpn,
+    ensure_traffic_and_failover, export_backup_to_file_impl, list_running_processes_async,
+    load_and_validate_backup_file, lock_or_recover, open_data_dir_impl,
+    open_third_party_notices_impl, open_zashboard_impl, read_diagnostics_logs,
+    refresh_all_subscriptions_impl, refresh_clash_resolved_routes, refresh_subscription_impl,
+    regenerate_local_proxy_credentials_impl, remove_domain_rule_impl, reset_all_settings_impl,
+    reset_device_hwid_impl, reset_network_impl, resolve_conflicts_and_connect_vpn,
     select_ai_node_impl, select_main_node_impl, set_allow_insecure_tls_impl,
     set_auto_connect_on_launch_impl, set_auto_update_subscriptions_impl, set_autostart_impl,
     set_device_hwid_impl, set_direct_dns_impl, set_force_tls_fragment_impl,
-    set_minimize_to_tray_impl, set_mode_impl,
-    set_node_role_impl, set_route_policy_impl, set_stack_impl, set_sub_update_interval_hours_impl,
-    set_tun_mtu_impl, start_auto_failover_watcher, start_ping_scan_impl, start_primary_scan_impl,
-    start_reserve_scan_impl, start_single_speed_test_impl, start_udp_telemetry_watcher,
-    stop_auto_failover_watcher, stop_scan_impl, stop_udp_telemetry_watcher, toggle_app_rule_impl,
-    try_classify_clipboard_subscription, uninstall_ambi_impl,
-    update_rf_geo_databases_impl, update_subscription_settings_impl, AppSnapshot,
-    ResolvedRoutesCache, SharedApp, APP_VERSION,
+    set_minimize_to_tray_impl, set_mode_impl, set_node_role_impl, set_route_policy_impl,
+    set_stack_impl, set_sub_update_interval_hours_impl, set_tun_mtu_impl, start_ping_scan_impl,
+    start_primary_scan_impl, start_reserve_scan_impl, start_single_speed_test_impl,
+    stop_all_watchers, stop_scan_impl, toggle_app_rule_impl, try_classify_clipboard_subscription,
+    uninstall_ambi_impl, update_rf_geo_databases_impl, update_subscription_settings_impl,
+    AppSnapshot, ResolvedRoutesCache, SharedApp, APP_VERSION,
 };
 use flags::flag_svg_bytes;
 use fonts::font_woff2_bytes;
@@ -40,9 +38,8 @@ use platform::{
     acquire_single_instance, apply_win32_chrome_to_tao_window, extract_deeplink_from_args,
     install_panic_hook, SingleInstanceGuard,
 };
-use rf_vpn_core::clash_api::{stream_clash_traffic, TrafficTick};
 use rf_vpn_core::conflicts::ConflictReport;
-use rf_vpn_core::models::{AppMode, ControlInfo, RoleOverride, RoutePolicy, TunStack};
+use rf_vpn_core::models::{AppMode, RoleOverride, RoutePolicy, TunStack};
 use rf_vpn_core::runner::{cleanup_orphan_system_proxy, stop_active, Paths};
 use rf_vpn_core::scanner::ScannerManager;
 use rf_vpn_core::store::load_state;
@@ -91,37 +88,8 @@ fn read_file_mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
-fn ensure_traffic_and_failover(shared: &Arc<SharedApp>, ctrl: &ControlInfo) {
-    start_auto_failover_watcher(shared, ctrl);
-    start_udp_telemetry_watcher(shared, ctrl);
-    {
-        let guard = lock_or_recover(&shared.traffic_cancel);
-        if guard.is_some() {
-            return;
-        }
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-    *lock_or_recover(&shared.traffic_cancel) = Some(Arc::clone(&cancel));
-
-    let ctrl_c = ctrl.clone();
-    let shared_c = Arc::clone(shared);
-    let shared_cb = Arc::clone(shared);
-    tokio::spawn(async move {
-        stream_clash_traffic(ctrl_c, Arc::clone(&cancel), move |tick: TrafficTick| {
-            *lock_or_recover(&shared_cb.traffic_stats) = (tick.up, tick.down);
-        })
-        .await;
-        *lock_or_recover(&shared_c.traffic_cancel) = None;
-    });
-}
-
 fn stop_traffic_watcher(shared: &SharedApp) {
-    if let Some(prev) = lock_or_recover(&shared.traffic_cancel).take() {
-        prev.store(true, Ordering::SeqCst);
-    }
-    *lock_or_recover(&shared.traffic_stats) = (0, 0);
-    stop_auto_failover_watcher(shared);
-    stop_udp_telemetry_watcher(shared);
+    stop_all_watchers(shared);
 }
 
 async fn refresh_and_build_snapshot(shared: Arc<SharedApp>) -> AppSnapshot {
@@ -480,11 +448,22 @@ async fn dispatch_ipc(
             r.map(|_| Value::Null)
         }
 
-        "reconnect_tun" => {
-            let _ = disconnect_vpn(Arc::clone(&shared)).await;
-            let r = connect_vpn(Arc::clone(&shared), Some(AppMode::Tun)).await;
+        "reconnect" | "reconnect_tun" => {
+            let mode = parse_mode_str(p.get("mode").and_then(|v| v.as_str())).unwrap_or_else(|| {
+                let _g = shared.lock_state();
+                load_state(&shared.paths).mode
+            });
+            if mode == AppMode::Tun {
+                let report = check_tun_conflicts_async(Arc::clone(&shared)).await;
+                if !report.is_empty() {
+                    return Ok(json!({ "conflicts": report, "mode": mode }));
+                }
+            }
+            // Perform atomic stop + restart inside `connect_vpn` under a single `busy` lock
+            // so disconnect errors or races cannot leave the user silently disconnected.
+            let r = connect_vpn(Arc::clone(&shared), Some(mode)).await;
             push_snapshot_bg(shared, proxy.clone());
-            r.map(|_| Value::Null)
+            r.map(|_| json!({ "connected": true }))
         }
 
         "select_main_node" => {
@@ -759,7 +738,7 @@ async fn dispatch_ipc(
             let domain = p.get("domain").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let r = add_domain_rule_impl(Arc::clone(&shared), cat, domain).await;
             push_snapshot_bg(shared, proxy.clone());
-            r.map(|_| Value::Null)
+            r.map(|_| json!({ "ok": true }))
         }
 
         "remove_domain_rule" => {
@@ -843,7 +822,13 @@ async fn dispatch_ipc(
         }
 
         "set_sub_update_interval" => {
-            let hours = p.get("hours").and_then(|v| v.as_u64()).unwrap_or(24) as u32;
+            let hours = match p.get("hours") {
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| "Некорректный интервал обновления".to_string())?,
+                None => 24,
+            };
             let r = set_sub_update_interval_hours_impl(&shared, hours);
             push_snapshot_bg(shared, proxy.clone());
             r.map(|_| Value::Null)
@@ -864,11 +849,22 @@ async fn dispatch_ipc(
         }
 
         "set_tun_mtu" => {
-            let mtu_opt = p
-                .get("mtu")
-                .and_then(|v| v.as_u64())
-                .filter(|&v| v > 0)
-                .map(|v| v as u16);
+            let mtu_opt = match p.get("mtu") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let raw = v
+                        .as_u64()
+                        .ok_or_else(|| "Некорректное значение MTU".to_string())?;
+                    if raw == 0 {
+                        None
+                    } else {
+                        Some(
+                            u16::try_from(raw)
+                                .map_err(|_| "Некорректное значение MTU".to_string())?,
+                        )
+                    }
+                }
+            };
             let r = set_tun_mtu_impl(&shared, mtu_opt);
             push_snapshot_bg(shared, proxy.clone());
             r.map(|_| Value::Null)

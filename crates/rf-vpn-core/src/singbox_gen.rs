@@ -1645,13 +1645,33 @@ fn generate_singbox_config_inner(
         ConfigTarget::Android => Vec::new(),
     };
 
+    // Rule-based policies stay above Desktop VariantA's inverted matcher so system DNS
+    // client (`svchost.exe`) lookups for selected apps do not leak to `dns-direct`,
+    // while non-selected apps (e.g. Steam CDN) still fall through to `VariantA -> dns-direct`.
+    dns_rules.push(json!({
+        "rule_set": ["user-block"],
+        "action": "predefined",
+        "rcode": "NXDOMAIN"
+    }));
+    dns_rules.push(json!({
+        "domain_suffix": ["resolver.arpa", "in-addr.arpa", "ip6.arpa"],
+        "action": "predefined",
+        "rcode": "NXDOMAIN"
+    }));
+    dns_rules.push(json!({
+        "query_type": ["HTTPS", "SVCB"],
+        "action": "predefined",
+        "rcode": "NOERROR"
+    }));
+
+    let mut deferred_variant_a_dns_rule: Option<Value> = None;
     if mode == AppMode::Tun {
         match target {
             ConfigTarget::Desktop { .. } => match state.route_policy {
                 RoutePolicy::VariantA => {
                     if let Some(mut m) = build_tun_app_matcher(&state.variant_a_apps, true) {
                         m["server"] = json!("dns-direct");
-                        dns_rules.push(m);
+                        deferred_variant_a_dns_rule = Some(m);
                     } else {
                         // No selected apps in VariantA: keep all TUN DNS queries on direct DNS
                         dns_rules.push(json!({
@@ -1661,6 +1681,7 @@ fn generate_singbox_config_inner(
                     }
                 }
                 RoutePolicy::VariantB => {
+                    // Explicit user exclusions in VariantB stay above proxy domain rules.
                     if let Some(mut m) =
                         build_tun_app_matcher(&state.variant_b_excluded_apps, false)
                     {
@@ -1682,21 +1703,6 @@ fn generate_singbox_config_inner(
         }
     }
 
-    dns_rules.push(json!({
-        "rule_set": ["user-block"],
-        "action": "predefined",
-        "rcode": "NXDOMAIN"
-    }));
-    dns_rules.push(json!({
-        "domain_suffix": ["resolver.arpa", "in-addr.arpa", "ip6.arpa"],
-        "action": "predefined",
-        "rcode": "NXDOMAIN"
-    }));
-    dns_rules.push(json!({
-        "query_type": ["HTTPS", "SVCB"],
-        "action": "predefined",
-        "rcode": "NOERROR"
-    }));
     dns_rules.push(json!({
         "rule_set": ["user-direct"],
         "server": "dns-direct"
@@ -1726,7 +1732,7 @@ fn generate_singbox_config_inner(
 
     dns_rules.push(json!({
         "rule_set": ["user-eu"],
-        "server": "dns-proxy-backup"
+        "server": "dns-proxy"
     }));
     dns_rules.push(json!({
         "rule_set": ru_dns_rule_sets,
@@ -1736,6 +1742,9 @@ fn generate_singbox_config_inner(
         "domain_suffix": RU_DIRECT_DOMAIN_SUFFIXES,
         "server": "dns-direct"
     }));
+    if let Some(va_dns_rule) = deferred_variant_a_dns_rule {
+        dns_rules.push(va_dns_rule);
+    }
 
     let direct_dns_server = match target {
         ConfigTarget::Desktop { .. } => {
@@ -1782,13 +1791,6 @@ fn generate_singbox_config_inner(
     }));
     dns_servers_list.push(json!({
         "type": "https",
-        "tag": "dns-proxy-backup",
-        "server": "8.8.8.8",
-        "path": "/dns-query",
-        "detour": "proxy-eu"
-    }));
-    dns_servers_list.push(json!({
-        "type": "https",
         "tag": "dns-ai",
         "server": "8.8.8.8",
         "path": "/dns-query",
@@ -1819,14 +1821,42 @@ fn generate_singbox_config_inner(
             "port": [853],
             "action": "reject"
         }),
-        // Prevent SSRF to loopback / local TUN subnets via local `mixed-in` (and `sysproxy-in`).
+        // Prevent SSRF to loopback / unspecified / link-local / ULA / IPv4-mapped IPv6 / local TUN subnets
+        // via local `mixed-in` (and `sysproxy-in`). Keep private LAN blocked strictly on `mixed-in` so
+        // system-proxy users can still reach local devices if WinINET bypass does not catch them.
         json!({
             "inbound": if active_sysproxy_port.is_some() {
                 json!(["mixed-in", "sysproxy-in"])
             } else {
                 json!(["mixed-in"])
             },
-            "ip_cidr": ["127.0.0.0/8", "::1/128", "172.19.10.0/30", "fdfe:dcba:9876::/126"],
+            "ip_cidr": [
+                "0.0.0.0/8",
+                "127.0.0.0/8",
+                "169.254.0.0/16",
+                "172.19.10.0/30",
+                "::/128",
+                "::1/128",
+                "::ffff:0:0/96",
+                "fe80::/10",
+                "fc00::/7",
+                "fdfe:dcba:9876::/126"
+            ],
+            "action": "reject"
+        }),
+        json!({
+            "inbound": if active_sysproxy_port.is_some() {
+                json!(["mixed-in", "sysproxy-in"])
+            } else {
+                json!(["mixed-in"])
+            },
+            "domain": ["localhost"],
+            "domain_suffix": [".localhost", ".local"],
+            "action": "reject"
+        }),
+        json!({
+            "inbound": ["mixed-in"],
+            "ip_is_private": true,
             "action": "reject"
         }),
     ];
@@ -3237,8 +3267,8 @@ mod tests {
             .expect("socks-telemetry -> proxy-udp rule must exist");
         let priv_idx = rules
             .iter()
-            .position(|r| r["ip_is_private"] == true)
-            .expect("ip_is_private rule must exist");
+            .position(|r| r["inbound"].is_null() && r["ip_is_private"] == true)
+            .expect("global ip_is_private rule must exist");
 
         assert!(
             dot_localhost_idx < priv_idx,
@@ -3593,7 +3623,7 @@ mod tests {
             .unwrap();
         }
 
-        // Desktop config: MTU 1400, dns-ai, dns-proxy-backup, dns-bootstrap, force_tls_fragment, has_ipv6=true
+        // Desktop config: MTU 1400, dns-ai, dns-proxy, dns-bootstrap, force_tls_fragment, has_ipv6=true
         let gen_desk = generate_singbox_config_desktop_ex(
             &tmp,
             &repo_root.join("ui"),
@@ -3623,11 +3653,16 @@ mod tests {
         assert_eq!(gen_desk.config["route"]["default_domain_resolver"], "dns-bootstrap");
         let dns_srvs = gen_desk.config["dns"]["servers"].as_array().unwrap();
         assert!(dns_srvs.iter().any(|s| s["tag"] == "dns-ai" && s["detour"] == "proxy-ai"));
-        assert!(dns_srvs.iter().any(|s| s["tag"] == "dns-proxy-backup" && s["server"] == "8.8.8.8" && s["detour"] == "proxy-eu"));
+        assert!(!dns_srvs.iter().any(|s| s["tag"] == "dns-proxy-backup"));
+        assert!(dns_srvs.iter().any(|s| s["tag"] == "dns-proxy" && s["server"] == "1.1.1.1" && s["detour"] == "proxy-eu"));
         assert!(dns_srvs.iter().any(|s| s["tag"] == "dns-bootstrap" && s["server"] == "1.1.1.1"));
         let dns_rules = gen_desk.config["dns"]["rules"].as_array().unwrap();
         assert!(dns_rules.iter().any(|r| r["rule_set"] == json!(["user-us"]) && r["server"] == "dns-ai"));
-        assert!(dns_rules.iter().any(|r| r["rule_set"] == json!(["user-eu"]) && r["server"] == "dns-proxy-backup"));
+        assert!(dns_rules.iter().any(|r| r["rule_set"] == json!(["user-eu"]) && r["server"] == "dns-proxy"));
+        let route_rules = gen_desk.config["route"]["rules"].as_array().unwrap();
+        assert!(route_rules.iter().any(|r| r["inbound"] == json!(["mixed-in"]) && r["ip_is_private"] == true && r["action"] == "reject"));
+        assert!(route_rules.iter().any(|r| r["inbound"] == json!(["mixed-in"]) && r["domain"] == json!(["localhost"]) && r["action"] == "reject"));
+        assert!(route_rules.iter().any(|r| r["inbound"] == json!(["mixed-in"]) && r["ip_cidr"].as_array().is_some_and(|a| a.iter().any(|x| x == "::ffff:0:0/96") && a.iter().any(|x| x == "0.0.0.0/8"))));
 
         let anytls_ob = gen_desk.config["outbounds"]
             .as_array()
@@ -3858,6 +3893,114 @@ mod tests {
                 String::from_utf8_lossy(&xr_out.stderr)
             );
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn variant_a_dns_places_domain_policies_above_inverted_app_rule_and_variant_b_keeps_exclusions_first() {
+        let tmp = std::env::temp_dir().join(format!("rfvpn_dns_ord_{}", random_hex(4)));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("rules")).unwrap();
+        std::fs::create_dir_all(tmp.join("runtime")).unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        for name in ["user-direct.json", "user-eu.json", "user-us.json", "user-block.json"] {
+            std::fs::write(
+                tmp.join("rules").join(name),
+                r#"{"version":2,"rules":[{"domain_suffix":["example.invalid"]}]}"#,
+            )
+            .unwrap();
+        }
+        let parsed = crate::parser::parse_subscription_text(
+            "vless://11111111-1111-4111-8111-111111111111@de.example.invalid:443?encryption=none&security=tls&sni=de.example.invalid#DE",
+        )
+        .unwrap();
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            sysproxy_port: None,
+            test_socks_port: 17899,
+            telemetry_socks_port: 17900,
+            clash_port: 19097,
+            xray_bridge_port: 18080,
+        };
+
+        let st_a = AppState {
+            route_policy: RoutePolicy::VariantA,
+            variant_a_apps: vec![AppRuleEntry {
+                id: "a1".into(),
+                label: "Chrome".into(),
+                kind: AppMatchKind::ProcessName,
+                pattern: "chrome.exe".into(),
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        let gen_a = generate_singbox_config_desktop_ex(
+            &tmp,
+            &repo_root.join("ui"),
+            Some(&tmp.join("rules")),
+            &parsed,
+            &[],
+            &st_a,
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let rules_a = gen_a.config["dns"]["rules"].as_array().unwrap();
+        let idx_block = rules_a.iter().position(|r| r["rule_set"] == json!(["user-block"])).unwrap();
+        let idx_us = rules_a.iter().position(|r| r["rule_set"] == json!(["user-us"])).unwrap();
+        let idx_eu = rules_a.iter().position(|r| r["rule_set"] == json!(["user-eu"])).unwrap();
+        let idx_ru = rules_a.iter().position(|r| r["domain_suffix"] == json!(RU_DIRECT_DOMAIN_SUFFIXES)).unwrap();
+        let idx_va = rules_a
+            .iter()
+            .position(|r| {
+                r["rules"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|sub| sub["invert"] == true))
+            })
+            .unwrap();
+        assert!(idx_block < idx_va && idx_us < idx_va && idx_eu < idx_va && idx_ru < idx_va);
+
+        let st_b = AppState {
+            route_policy: RoutePolicy::VariantB,
+            variant_b_excluded_apps: vec![AppRuleEntry {
+                id: "b1".into(),
+                label: "Game".into(),
+                kind: AppMatchKind::ProcessName,
+                pattern: "game.exe".into(),
+                enabled: true,
+            }],
+            ..Default::default()
+        };
+        let gen_b = generate_singbox_config_desktop_ex(
+            &tmp,
+            &repo_root.join("ui"),
+            Some(&tmp.join("rules")),
+            &parsed,
+            &[],
+            &st_b,
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let rules_b = gen_b.config["dns"]["rules"].as_array().unwrap();
+        let idx_us_b = rules_b.iter().position(|r| r["rule_set"] == json!(["user-us"])).unwrap();
+        let idx_vb = rules_b
+            .iter()
+            .position(|r| {
+                r["rules"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|sub| sub["invert"] == false))
+            })
+            .unwrap();
+        assert!(idx_vb < idx_us_b);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

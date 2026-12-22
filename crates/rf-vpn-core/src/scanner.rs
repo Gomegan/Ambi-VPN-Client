@@ -453,6 +453,8 @@ impl ScannerManager {
 
         // Skip Phase 1 in single-speed mode only if we run fresh Phase 1+2 cleanly
         let sem = Arc::new(Semaphore::new(PHASE1_CONCURRENCY));
+        let active_probe_tags: Arc<std::sync::Mutex<HashMap<String, String>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
         let mut handles = Vec::with_capacity(scannable_nodes.len());
 
         for node in scannable_nodes.iter().cloned() {
@@ -460,6 +462,7 @@ impl ScannerManager {
             let snap = Arc::clone(&self.snapshot);
             let rev = Arc::clone(&self.revision);
             let cancel = Arc::clone(&self.cancel_flag);
+            let probe_tags_c = Arc::clone(&active_probe_tags);
             let port = ctrl.test_socks_port;
             let pass = ctrl.test_socks_password.clone();
 
@@ -475,48 +478,55 @@ impl ScannerManager {
                     }
                     rev.fetch_add(1, Ordering::Release);
                 }
-                let mut metrics = match tokio::time::timeout(
+                let (metrics, used_probe_tag) = match tokio::time::timeout(
                     Duration::from_secs(PHASE1_NODE_HARD_TIMEOUT_SECS),
                     run_phase1_node(&node, port, &pass, &cancel),
                 )
                 .await
                 {
-                    Ok(m) => m,
-                    Err(_) => NodeScanMetrics {
-                        tag: node.tag.clone(),
-                        key: node.key.clone(),
-                        name: if node.display_name.is_empty() {
-                            node.name.clone()
-                        } else {
-                            node.display_name.clone()
+                    Ok(pair) => pair,
+                    Err(_) => (
+                        NodeScanMetrics {
+                            tag: node.tag.clone(),
+                            key: node.key.clone(),
+                            name: if node.display_name.is_empty() {
+                                node.name.clone()
+                            } else {
+                                node.display_name.clone()
+                            },
+                            status_text: "Таймаут проверки".to_string(),
+                            ttfb_ms: None,
+                            probe_bytes: 0,
+                            anti_tspu_ok: Some(false),
+                            exit_ip: None,
+                            country: None,
+                            gemini_status: None,
+                            openai_status: None,
+                            phase2_mbps: None,
+                            measured_via_bridge: Some(node.needs_xray_bridge),
+                            udp_ok: None,
+                            udp_rtt_ms: None,
+                            udp_jitter_ms: None,
+                            udp_loss_pct: None,
+                            needs_fragment: None,
                         },
-                        status_text: "Таймаут проверки".to_string(),
-                        ttfb_ms: None,
-                        probe_bytes: 0,
-                        anti_tspu_ok: Some(false),
-                        exit_ip: None,
-                        country: None,
-                        gemini_status: None,
-                        openai_status: None,
-                        phase2_mbps: None,
-                        measured_via_bridge: Some(node.needs_xray_bridge),
-                        udp_ok: None,
-                        udp_rtt_ms: None,
-                        udp_jitter_ms: None,
-                        udp_loss_pct: None,
-                        needs_fragment: None,
-                    },
+                        node.tag.clone(),
+                    ),
                 };
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let mut st = snap.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(prev) = st.results.get(&node.tag) {
-                    if metrics.phase2_mbps.is_none() {
-                        metrics.phase2_mbps = prev.phase2_mbps;
-                    }
+                {
+                    let mut pt = probe_tags_c.lock().unwrap_or_else(|e| e.into_inner());
+                    pt.insert(node.tag.clone(), used_probe_tag);
                 }
-                st.results.insert(node.tag.clone(), metrics);
+                let mut st = snap.lock().unwrap_or_else(|e| e.into_inner());
+                let merged = merge_phase1_metrics(
+                    st.results.get(&node.tag),
+                    metrics,
+                    node.needs_xray_bridge,
+                );
+                st.results.insert(node.tag.clone(), merged);
                 st.completed += 1;
                 rev.fetch_add(1, Ordering::Release);
             }));
@@ -591,13 +601,19 @@ impl ScannerManager {
             }
             self.bump_revision();
 
+            let phase2_probe_tag = active_probe_tags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&node.tag)
+                .cloned()
+                .unwrap_or_else(|| node.tag.clone());
             let mut cancel_rx = self.cancel_tx.subscribe();
             let speed_res = tokio::select! {
                 _ = cancel_rx.wait_for(|&c| c) => return Ok(true),
                 res = tokio::time::timeout(
                     Duration::from_secs(PHASE2_NODE_HARD_TIMEOUT_SECS),
                     run_phase2_node(
-                        node,
+                        &phase2_probe_tag,
                         ctrl.test_socks_port,
                         &ctrl.test_socks_password,
                         &self.cancel_flag,
@@ -922,12 +938,34 @@ fn build_socks_client(
         .map_err(|_| "Ошибка инициализации HTTP-клиента".to_string())
 }
 
+/// Preserves prior Phase 2 speed and `needs_fragment = Some(true)` across rescans when the
+/// backend (`needs_xray_bridge`) is unchanged, preventing ping-pong resets after `singbox_gen`
+/// bakes fragmentation directly onto the primary `node.tag`.
+fn merge_phase1_metrics(
+    prev: Option<&NodeScanMetrics>,
+    mut fresh: NodeScanMetrics,
+    node_needs_bridge: bool,
+) -> NodeScanMetrics {
+    if let Some(prev) = prev {
+        if fresh.phase2_mbps.is_none() {
+            fresh.phase2_mbps = prev.phase2_mbps;
+        }
+        if fresh.needs_fragment.is_none()
+            && prev.needs_fragment == Some(true)
+            && prev.measured_via_bridge == Some(node_needs_bridge)
+        {
+            fresh.needs_fragment = Some(true);
+        }
+    }
+    fresh
+}
+
 async fn run_phase1_node(
     node: &Node,
     socks_port: u16,
     password: &str,
     cancel: &AtomicBool,
-) -> NodeScanMetrics {
+) -> (NodeScanMetrics, String) {
     let mut out = NodeScanMetrics {
         tag: node.tag.clone(),
         key: node.key.clone(),
@@ -958,7 +996,7 @@ async fn run_phase1_node(
         Err(e) => {
             out.status_text = e;
             out.anti_tspu_ok = Some(false);
-            return out;
+            return (out, node.tag.clone());
         }
     };
 
@@ -967,7 +1005,7 @@ async fn run_phase1_node(
     if cancel.load(Ordering::Relaxed) {
         out.status_text = "Отменено".to_string();
         out.anti_tspu_ok = None;
-        return out;
+        return (out, node.tag.clone());
     }
 
     let mut active_probe_tag = node.tag.clone();
@@ -982,7 +1020,7 @@ async fn run_phase1_node(
             if cancel.load(Ordering::Relaxed) {
                 out.status_text = "Отменено".to_string();
                 out.anti_tspu_ok = None;
-                return out;
+                return (out, node.tag.clone());
             }
             if f_ok {
                 probe_ok = true;
@@ -1002,7 +1040,7 @@ async fn run_phase1_node(
     out.status_text = probe_msg;
 
     if !probe_ok {
-        return out;
+        return (out, active_probe_tag);
     }
 
     // 2. Exit IP + Country + Gemini + OpenAI + real 20-pkt UDP STUN burst concurrently for alive nodes
@@ -1025,7 +1063,7 @@ async fn run_phase1_node(
         out.udp_jitter_ms = u.jitter_ms;
         out.udp_loss_pct = u.loss_pct;
     }
-    out
+    (out, active_probe_tag)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1683,12 +1721,12 @@ async fn check_openai(client: &reqwest::Client) -> String {
 }
 
 async fn run_phase2_node(
-    node: &Node,
+    probe_tag: &str,
     socks_port: u16,
     password: &str,
     cancel: &AtomicBool,
 ) -> Result<f64, String> {
-    let client = build_socks_client(&node.tag, password, socks_port, 9)?;
+    let client = build_socks_client(probe_tag, password, socks_port, 9)?;
     let targets = [
         (format!("https://speed.cloudflare.com/__down?bytes={PHASE2_BYTES_TARGET}"), false),
         ("https://proof.ovh.net/files/10Mb.dat".to_string(), true),
@@ -1787,6 +1825,46 @@ async fn run_phase2_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_phase1_preserves_needs_fragment_and_speed_only_for_same_backend() {
+        let mk_metric = |bridge: Option<bool>, frag: Option<bool>, mbps: Option<f64>| {
+            NodeScanMetrics {
+                tag: "DE-1".into(),
+                key: "DE-1".into(),
+                name: "DE-1".into(),
+                status_text: "ОК".into(),
+                ttfb_ms: Some(120),
+                probe_bytes: 131_072,
+                anti_tspu_ok: Some(true),
+                exit_ip: None,
+                country: None,
+                gemini_status: None,
+                openai_status: None,
+                phase2_mbps: mbps,
+                measured_via_bridge: bridge,
+                udp_ok: None,
+                udp_rtt_ms: None,
+                udp_jitter_ms: None,
+                udp_loss_pct: None,
+                needs_fragment: frag,
+            }
+        };
+
+        let prev = mk_metric(Some(false), Some(true), Some(85.0));
+        let fresh = mk_metric(Some(false), None, None);
+        let merged = merge_phase1_metrics(Some(&prev), fresh, false);
+        assert_eq!(merged.needs_fragment, Some(true));
+        assert_eq!(merged.phase2_mbps, Some(85.0));
+
+        let fresh_bridge_changed = mk_metric(Some(true), None, None);
+        let merged_changed = merge_phase1_metrics(Some(&prev), fresh_bridge_changed, true);
+        assert_eq!(merged_changed.needs_fragment, None);
+
+        let fresh_explicit_false = mk_metric(Some(false), Some(false), None);
+        let merged_false = merge_phase1_metrics(Some(&prev), fresh_explicit_false, false);
+        assert_eq!(merged_false.needs_fragment, Some(false));
+    }
 
     #[test]
     fn gemini_detects_ok_with_google_region_code() {

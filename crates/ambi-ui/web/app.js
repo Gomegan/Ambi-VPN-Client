@@ -832,8 +832,20 @@
       b.addEventListener("click", () => runAction("set_route_policy", { policy: b.dataset.policy }));
     });
     $("btn-empty-add-sub")?.addEventListener("click", handleQuickAddSub);
-    $("btn-reconnect-dirty")?.addEventListener("click", () => runAction("reconnect_tun"));
+    $("btn-reconnect-dirty")?.addEventListener("click", handleReconnect);
     $("btn-allow-insecure-connect")?.addEventListener("click", openAllowInsecureTlsModal);
+  }
+
+  async function handleReconnect() {
+    if (!snap || snap.busy) return;
+    try {
+      const res = await rpc("reconnect", { mode: snap.mode });
+      if (res && res.conflicts) {
+        openConflictModal(res.mode || snap.mode, res.report || res.conflicts);
+      }
+    } catch (e) {
+      showNotice(true, e.message);
+    }
   }
 
   async function handleConnectToggle() {
@@ -1385,7 +1397,7 @@
     el.querySelectorAll("[data-del-dom]").forEach((b) => {
       b.addEventListener("click", () => runAction("remove_domain_rule", { category: domainCategory, domain: b.dataset.delDom }));
     });
-    $("btn-reconnect-apps")?.addEventListener("click", () => runAction("reconnect_tun"));
+    $("btn-reconnect-apps")?.addEventListener("click", handleReconnect);
   }
 
   // ── SETTINGS TAB ───────────────────────────────────────────────────────────
@@ -1744,7 +1756,7 @@
         ? "Новые логин и пароль сохранены — переподключите VPN"
         : "Новые логин и пароль сгенерированы"
     ));
-    $("btn-reconnect-proxy")?.addEventListener("click", () => runAction("reconnect_tun"));
+    $("btn-reconnect-proxy")?.addEventListener("click", handleReconnect);
     $("sw-allow-insecure")?.addEventListener("change", (e) => {
       if (e.target.checked) {
         e.target.checked = false;

@@ -14,6 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const BACKUP_FORMAT: &str = "ambi-backup-v1";
 pub const BACKUP_VERSION: u32 = 1;
+const MAX_BACKUP_APPS: usize = 500;
+const MAX_BACKUP_DOMAINS_PER_LIST: usize = 2000;
+const MAX_BACKUP_OVERRIDES: usize = 2000;
+const MAX_BACKUP_SUBS: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupSettings {
@@ -31,6 +35,10 @@ pub struct BackupSettings {
     pub sub_update_interval_hours: u32,
     #[serde(default)]
     pub active_scenario: TrafficScenario,
+    #[serde(default)]
+    pub tun_mtu: Option<u16>,
+    #[serde(default)]
+    pub force_tls_fragment: bool,
 }
 
 fn default_true() -> bool {
@@ -134,6 +142,8 @@ pub fn build_backup(
             auto_update_subscriptions: state.auto_update_subscriptions,
             sub_update_interval_hours: state.sub_update_interval_hours.clamp(1, 168),
             active_scenario: state.active_scenario,
+            tun_mtu: state.tun_mtu,
+            force_tls_fragment: state.force_tls_fragment,
         },
         role_overrides: state.role_overrides.clone(),
         variant_a_apps: state.variant_a_apps.clone(),
@@ -157,13 +167,90 @@ fn validate_ipv4_dns(raw: &str) -> Result<String, String> {
         .trim()
         .parse()
         .map_err(|_| "В резервной копии указан некорректный direct_dns".to_string())?;
-    if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
-        return Err("В резервной копии указан недопустимый direct_dns".to_string());
+    if !crate::http_safe::is_public_routable_ipv4(ip) {
+        return Err("В резервной копии указан непубличный direct_dns".to_string());
     }
     Ok(ip.to_string())
 }
 
+fn validate_tun_mtu(mtu: Option<u16>) -> Result<Option<u16>, String> {
+    match mtu {
+        None => Ok(None),
+        Some(v) if (1280..=1500).contains(&v) => Ok(Some(v)),
+        Some(v) => Err(format!(
+            "В резервной копии указан некорректный tun_mtu ({v}): ожидается 1280–1500"
+        )),
+    }
+}
+
+fn validate_process_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let has_invalid_chars = trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\\' | '/' | '*' | '?' | '<' | '>' | '|' | ':' | '"'));
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || has_invalid_chars
+        || trimmed.len() <= 4
+        || !trimmed.to_ascii_lowercase().ends_with(".exe")
+    {
+        return Err(format!(
+            "Некорректное имя процесса в резервной копии: {trimmed}"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_android_package(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 || !trimmed.contains('.') {
+        return Err(format!(
+            "Некорректное имя Android-пакета в резервной копии: {trimmed}"
+        ));
+    }
+    for (idx, seg) in trimmed.split('.').enumerate() {
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return Err(format!(
+                "Некорректное имя Android-пакета в резервной копии: {trimmed}"
+            ));
+        };
+        let first_ok = if idx == 0 {
+            first.is_ascii_alphabetic()
+        } else {
+            first.is_ascii_alphanumeric() || first == '_'
+        };
+        if !first_ok || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!(
+                "Некорректное имя Android-пакета в резервной копии: {trimmed}"
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn clean_android_package_list(raw: &[String]) -> Result<Vec<String>, String> {
+    if raw.len() > MAX_BACKUP_APPS {
+        return Err(format!(
+            "Слишком много Android-пакетов в резервной копии (максимум {MAX_BACKUP_APPS})"
+        ));
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let valid = validate_android_package(item)?;
+        if !out.contains(&valid) {
+            out.push(valid);
+        }
+    }
+    Ok(out)
+}
+
 fn clean_domain_list(raw: &[String]) -> Result<Vec<String>, String> {
+    if raw.len() > MAX_BACKUP_DOMAINS_PER_LIST {
+        return Err(format!(
+            "Слишком много доменов в одном списке резервной копии (максимум {MAX_BACKUP_DOMAINS_PER_LIST})"
+        ));
+    }
     let mut out = Vec::new();
     for item in raw {
         let trimmed = item.trim();
@@ -228,21 +315,51 @@ pub fn parse_and_validate_backup(raw: &str) -> Result<AmbiBackupV1, String> {
     }
 
     backup.settings.direct_dns = validate_ipv4_dns(&backup.settings.direct_dns)?;
+    backup.settings.tun_mtu = validate_tun_mtu(backup.settings.tun_mtu)?;
     backup.settings.sub_update_interval_hours =
         backup.settings.sub_update_interval_hours.clamp(1, 168);
 
+    if backup.role_overrides.len() > MAX_BACKUP_OVERRIDES {
+        return Err(format!(
+            "Слишком много ролей серверов в резервной копии (максимум {MAX_BACKUP_OVERRIDES})"
+        ));
+    }
+    if backup.variant_a_apps.len() > MAX_BACKUP_APPS
+        || backup.variant_b_excluded_apps.len() > MAX_BACKUP_APPS
+    {
+        return Err(format!(
+            "Слишком много правил приложений в резервной копии (максимум {MAX_BACKUP_APPS})"
+        ));
+    }
+
     for entry in backup
         .variant_a_apps
-        .iter()
-        .chain(backup.variant_b_excluded_apps.iter())
+        .iter_mut()
+        .chain(backup.variant_b_excluded_apps.iter_mut())
     {
-        if entry.id.trim().is_empty() || entry.pattern.trim().is_empty() {
+        if entry.id.trim().is_empty()
+            || entry.id.len() > 128
+            || entry.id.chars().any(|c| c.is_control())
+            || entry.label.len() > 256
+            || entry.label.chars().any(|c| c.is_control())
+            || entry.pattern.trim().is_empty()
+        {
             return Err("Некорректное правило приложения в резервной копии".to_string());
         }
-        if entry.kind == AppMatchKind::ProcessPathRegex {
-            validate_process_path_regex(&entry.pattern)?;
+        match entry.kind {
+            AppMatchKind::ProcessName => {
+                entry.pattern = validate_process_name(&entry.pattern)?;
+            }
+            AppMatchKind::ProcessPathRegex => {
+                validate_process_path_regex(&entry.pattern)?;
+            }
         }
     }
+
+    backup.android_selected_packages =
+        clean_android_package_list(&backup.android_selected_packages)?;
+    backup.android_excluded_packages =
+        clean_android_package_list(&backup.android_excluded_packages)?;
 
     backup.domain_rules.direct = clean_domain_list(&backup.domain_rules.direct)?;
     backup.domain_rules.direct_exact = clean_domain_list(&backup.domain_rules.direct_exact)?;
@@ -254,8 +371,19 @@ pub fn parse_and_validate_backup(raw: &str) -> Result<AmbiBackupV1, String> {
     backup.domain_rules.block_exact = clean_domain_list(&backup.domain_rules.block_exact)?;
 
     if backup.includes_subscriptions {
+        if backup.subscriptions.len() > MAX_BACKUP_SUBS {
+            return Err(format!(
+                "Слишком много подписок в резервной копии (максимум {MAX_BACKUP_SUBS})"
+            ));
+        }
         for sub in &mut backup.subscriptions {
-            if sub.id.trim().is_empty() || sub.name.trim().is_empty() {
+            if sub.id.trim().is_empty()
+                || sub.id.len() > 128
+                || sub.id.chars().any(|c| c.is_control())
+                || sub.name.trim().is_empty()
+                || sub.name.len() > 128
+                || sub.name.chars().any(|c| c.is_control())
+            {
                 return Err("Некорректная подписка в резервной копии (пустой id или имя)".to_string());
             }
             let stype = sub.source_type.trim().to_ascii_lowercase();
@@ -402,6 +530,8 @@ pub fn apply_backup(
     next_state.auto_update_subscriptions = backup.settings.auto_update_subscriptions;
     next_state.sub_update_interval_hours = backup.settings.sub_update_interval_hours.clamp(1, 168);
     next_state.active_scenario = backup.settings.active_scenario;
+    next_state.tun_mtu = backup.settings.tun_mtu;
+    next_state.force_tls_fragment = backup.settings.force_tls_fragment;
     next_state.role_overrides = backup.role_overrides.clone();
     next_state.variant_a_apps = backup.variant_a_apps.clone();
     next_state.variant_b_excluded_apps = backup.variant_b_excluded_apps.clone();
@@ -459,6 +589,8 @@ mod tests {
         let mut st_a = load_state(&paths_a);
         st_a.direct_dns = "1.1.1.1".to_string();
         st_a.sub_update_interval_hours = 12;
+        st_a.tun_mtu = Some(1380);
+        st_a.force_tls_fragment = true;
         st_a.subscriptions.push(sample_sub("sub-1", "https://secret.example.invalid/token"));
         st_a.role_overrides.insert("node-key-1".into(), RoleOverride::AiUs);
         let _ = add_user_rule_domain(&paths_a, "us", "custom-ai.example.com").unwrap();
@@ -477,6 +609,8 @@ mod tests {
         assert_eq!(summary.subscriptions_imported, 0);
         assert_eq!(st_b.direct_dns, "1.1.1.1");
         assert_eq!(st_b.sub_update_interval_hours, 12);
+        assert_eq!(st_b.tun_mtu, Some(1380));
+        assert!(st_b.force_tls_fragment);
         assert_eq!(st_b.subscriptions.len(), 1);
         assert_eq!(st_b.subscriptions[0].id, "sub-keep");
         assert_eq!(st_b.role_overrides.get("node-key-1"), Some(&RoleOverride::AiUs));
@@ -485,6 +619,21 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_a);
         let _ = fs::remove_dir_all(&tmp_b);
+    }
+
+    #[test]
+    fn backup_rejects_private_dns_bad_mtu_bad_process_and_bad_android_pkg() {
+        let base = |dns: &str, mtu: &str, proc_pat: &str, pkg: &str| {
+            format!(
+                r#"{{"format":"ambi-backup-v1","version":1,"exported_at":0,"settings":{{"mode":"tun","stack":"gvisor","route_policy":"variant_a","direct_dns":"{dns}","tun_mtu":{mtu}}},"variant_a_apps":[{{"id":"a1","label":"App","kind":"process_name","pattern":"{proc_pat}","enabled":true}}],"android_selected_packages":["{pkg}"]}}"#
+            )
+        };
+        assert!(parse_and_validate_backup(&base("1.1.1.1", "1400", "chrome.exe", "com.example.app")).is_ok());
+        assert!(parse_and_validate_backup(&base("127.0.0.1", "null", "chrome.exe", "com.example.app")).is_err());
+        assert!(parse_and_validate_backup(&base("192.168.1.1", "null", "chrome.exe", "com.example.app")).is_err());
+        assert!(parse_and_validate_backup(&base("1.1.1.1", "900", "chrome.exe", "com.example.app")).is_err());
+        assert!(parse_and_validate_backup(&base("1.1.1.1", "1400", "bad/name.exe", "com.example.app")).is_err());
+        assert!(parse_and_validate_backup(&base("1.1.1.1", "1400", "chrome.exe", "../evil.pkg")).is_err());
     }
 
     #[test]
