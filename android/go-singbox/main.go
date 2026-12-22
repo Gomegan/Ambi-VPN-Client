@@ -17,17 +17,31 @@ static int bind_fd_to_net(uint64_t net_handle, int fd) {
 }
 
 static pthread_mutex_t g_jni_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_jni_key_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_jni_key;
 static JavaVM *g_jvm = NULL;
 static jclass g_cls = NULL;
 static jmethodID g_mid_protect = NULL;
 static jmethodID g_mid_find_owner = NULL;
 static jmethodID g_mid_pkg_by_uid = NULL;
 
+static void jni_thread_detach(void *arg) {
+	JavaVM *jvm = (JavaVM *)arg;
+	if (jvm != NULL) {
+		(*jvm)->DetachCurrentThread(jvm);
+	}
+}
+
+static void init_jni_key(void) {
+	pthread_key_create(&g_jni_key, jni_thread_detach);
+}
+
 static void log_android(int prio, const char *msg) {
 	__android_log_print(prio, "AMBI_SINGBOX", "%s", msg ? msg : "");
 }
 
 static void init_jni_bridge(JNIEnv *env) {
+	pthread_once(&g_jni_key_once, init_jni_key);
 	pthread_mutex_lock(&g_jni_mu);
 	if (g_jvm == NULL) {
 		(*env)->GetJavaVM(env, &g_jvm);
@@ -65,28 +79,23 @@ static void init_jni_bridge(JNIEnv *env) {
 	pthread_mutex_unlock(&g_jni_mu);
 }
 
-static JNIEnv* attach_jni_env(JavaVM *jvm, int *did_attach) {
-	*did_attach = 0;
+static JNIEnv* attach_jni_env(JavaVM *jvm) {
 	if (jvm == NULL) {
 		return NULL;
 	}
+	pthread_once(&g_jni_key_once, init_jni_key);
 	JNIEnv *env = NULL;
 	jint rc = (*jvm)->GetEnv(jvm, (void**)&env, JNI_VERSION_1_6);
 	if (rc == JNI_EDETACHED) {
 		if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK) {
 			return NULL;
 		}
-		*did_attach = 1;
+		// Automatically detach only when this OS thread exits (avoids attach/detach churn per packet).
+		pthread_setspecific(g_jni_key, (void*)jvm);
 	} else if (rc != JNI_OK) {
 		return NULL;
 	}
 	return env;
-}
-
-static void detach_jni_env(JavaVM *jvm, int did_attach) {
-	if (did_attach && jvm != NULL) {
-		(*jvm)->DetachCurrentThread(jvm);
-	}
 }
 
 static int call_protect_socket(int fd) {
@@ -99,8 +108,7 @@ static int call_protect_socket(int fd) {
 	if (jvm == NULL || cls == NULL || mid == NULL) {
 		return 0;
 	}
-	int did_attach = 0;
-	JNIEnv *env = attach_jni_env(jvm, &did_attach);
+	JNIEnv *env = attach_jni_env(jvm);
 	if (env == NULL) {
 		return 0;
 	}
@@ -109,7 +117,6 @@ static int call_protect_socket(int fd) {
 		(*env)->ExceptionClear(env);
 		ok = JNI_FALSE;
 	}
-	detach_jni_env(jvm, did_attach);
 	return ok == JNI_TRUE ? 1 : 0;
 }
 
@@ -122,8 +129,7 @@ static int call_find_owner(int proto, const char *src_ip, int src_port, const ch
 	if (jvm == NULL || cls == NULL || mid == NULL) {
 		return -1;
 	}
-	int did_attach = 0;
-	JNIEnv *env = attach_jni_env(jvm, &did_attach);
+	JNIEnv *env = attach_jni_env(jvm);
 	if (env == NULL) {
 		return -1;
 	}
@@ -140,7 +146,6 @@ static int call_find_owner(int proto, const char *src_ip, int src_port, const ch
 	}
 	if (jsrc != NULL) (*env)->DeleteLocalRef(env, jsrc);
 	if (jdst != NULL) (*env)->DeleteLocalRef(env, jdst);
-	detach_jni_env(jvm, did_attach);
 	return (int)uid;
 }
 
@@ -153,8 +158,7 @@ static char* call_pkg_by_uid(int uid) {
 	if (jvm == NULL || cls == NULL || mid == NULL) {
 		return NULL;
 	}
-	int did_attach = 0;
-	JNIEnv *env = attach_jni_env(jvm, &did_attach);
+	JNIEnv *env = attach_jni_env(jvm);
 	if (env == NULL) {
 		return NULL;
 	}
@@ -170,7 +174,6 @@ static char* call_pkg_by_uid(int uid) {
 		}
 		(*env)->DeleteLocalRef(env, jpkg);
 	}
-	detach_jni_env(jvm, did_attach);
 	return out;
 }
 
@@ -283,12 +286,16 @@ type ifaceSnapshot struct {
 	netHandle uint64
 }
 
+const maxSingboxLogBytes int64 = 2 * 1024 * 1024
+
 type ambiPlatform struct {
 	mu         sync.Mutex
 	isVpnMode  bool
 	tunFd      int32
 	tunTaken   bool
 	logFile    *os.File
+	logPath    string
+	logBytes   int64
 	ifListener libbox.InterfaceUpdateListener
 	iface      ifaceSnapshot
 }
@@ -298,6 +305,10 @@ var (
 	svcMu                 sync.Mutex
 	activeSvc             *libbox.BoxService
 	activePlat            *ambiPlatform
+	dohPoolMu             sync.Mutex
+	dohPoolNetHandle      uint64
+	dohPoolTransport      *http.Transport
+	dohPoolClient         *http.Client
 	resolverMu            sync.RWMutex
 	activeResolverDnsList = []string{"77.88.8.8", "8.8.8.8", "1.1.1.1"}
 	cachedIface           = ifaceSnapshot{
@@ -572,17 +583,40 @@ func isSinkholeDnsReply(query, resp []byte) bool {
 	return seenA > 0 && sinkholedA == seenA
 }
 
-func exchangeProtectedDoH(
-	ctx context.Context,
-	message []byte,
-	protectFn func(fd int32) error,
-) ([]byte, error) {
+func getDnsQuestionType(pkt []byte) (uint16, bool) {
+	if len(pkt) < 12 || binary.BigEndian.Uint16(pkt[4:6]) == 0 {
+		return 0, false
+	}
+	_, endOff, ok := extractDnsQuestionName(pkt)
+	if !ok || endOff+4 > len(pkt) {
+		return 0, false
+	}
+	return binary.BigEndian.Uint16(pkt[endOff : endOff+2]), true
+}
+
+func isAddressQueryType(pkt []byte) bool {
+	qtype, ok := getDnsQuestionType(pkt)
+	if !ok {
+		return false
+	}
+	return qtype == 1 || qtype == 28
+}
+
+func getPooledDohClient(netHandle uint64, protectFn func(fd int32) error) *http.Client {
+	dohPoolMu.Lock()
+	defer dohPoolMu.Unlock()
+	if dohPoolClient != nil && dohPoolNetHandle == netHandle {
+		return dohPoolClient
+	}
+	if dohPoolTransport != nil {
+		dohPoolTransport.CloseIdleConnections()
+	}
 	dialer := &net.Dialer{Timeout: 1600 * time.Millisecond}
 	if protectFn != nil {
 		dialer.Control = func(_, _ string, c syscall.RawConn) error {
 			var innerErr error
 			if err := c.Control(func(fd uintptr) {
-				innerErr = protectFn(int32(fd))
+				innerErr = protectActiveSocketControlFd(int32(fd))
 			}); err != nil {
 				return err
 			}
@@ -592,12 +626,41 @@ func exchangeProtectedDoH(
 	tr := &http.Transport{
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          6,
+		MaxIdleConnsPerHost:   2,
+		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   1600 * time.Millisecond,
 		ResponseHeaderTimeout: 1800 * time.Millisecond,
-		DisableKeepAlives:     true,
 	}
-	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr}
+	dohPoolNetHandle = netHandle
+	dohPoolTransport = tr
+	dohPoolClient = &http.Client{Transport: tr}
+	return dohPoolClient
+}
+
+func protectActiveSocketControlFd(fd int32) error {
+	svcMu.Lock()
+	plat := activePlat
+	netHandle := cachedIface.netHandle
+	svcMu.Unlock()
+	if plat != nil {
+		return plat.AutoDetectInterfaceControl(fd)
+	}
+	if netHandle != 0 {
+		_ = C.bind_fd_to_net(C.uint64_t(netHandle), C.int(fd))
+	}
+	return nil
+}
+
+func exchangeProtectedDoH(
+	ctx context.Context,
+	message []byte,
+	protectFn func(fd int32) error,
+) ([]byte, error) {
+	svcMu.Lock()
+	netHandle := cachedIface.netHandle
+	svcMu.Unlock()
+	client := getPooledDohClient(netHandle, protectFn)
 
 	// Prefer foreign DoH first for anti-censorship integrity, then Yandex DoH for domestic/BS reachability.
 	endpoints := []string{
@@ -607,6 +670,9 @@ func exchangeProtectedDoH(
 	}
 	var lastErr error
 	for _, ep := range endpoints {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		reqCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ep, bytes.NewReader(message))
 		if err != nil {
@@ -646,11 +712,14 @@ func exchangeProtectedDoH(
 }
 
 func exchangeRawDNS(
-	ctx context.Context,
+	parentCtx context.Context,
 	servers []string,
 	message []byte,
 	protectFn func(fd int32) error,
 ) ([]byte, error) {
+	ctx, cancelAll := context.WithTimeout(parentCtx, 4500*time.Millisecond)
+	defer cancelAll()
+	retryEmptyOrNx := isAddressQueryType(message)
 	makeDialer := func(timeout time.Duration) *net.Dialer {
 		d := &net.Dialer{Timeout: timeout}
 		if protectFn != nil {
@@ -751,10 +820,11 @@ func exchangeRawDNS(
 			if lastValidResp == nil {
 				lastValidResp = resp
 			}
-			if rcode == 0 && ancount > 0 {
+			// Only retry NODATA/NXDOMAIN across remaining resolvers / DoH for A/AAAA lookups.
+			// HTTPS/SVCB/TXT/PTR/SRV queries legitimately return NODATA from the first resolver.
+			if (rcode == 0 && ancount > 0) || !retryEmptyOrNx {
 				return resp, nil
 			}
-			// Empty answer or ISP-poisoned NXDOMAIN: try next upstream server (e.g. 8.8.8.8 / 1.1.1.1).
 			lastErr = fmt.Errorf("dns server %s returned rcode=%d ancount=%d", server, rcode, ancount)
 			continue
 		}
@@ -830,7 +900,24 @@ func (p *ambiPlatform) WriteLog(message string) {
 	p.mu.Lock()
 	f := p.logFile
 	if f != nil {
-		_, _ = f.WriteString(line + "\n")
+		entry := line + "\n"
+		if p.logBytes >= maxSingboxLogBytes && p.logPath != "" {
+			_ = f.Close()
+			_ = os.Rename(p.logPath, p.logPath+".old")
+			nf, err := os.OpenFile(p.logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+			if err == nil {
+				p.logFile = nf
+				f = nf
+				p.logBytes = 0
+			} else {
+				p.logFile = nil
+				f = nil
+			}
+		}
+		if f != nil {
+			n, _ := f.WriteString(entry)
+			p.logBytes += int64(n)
+		}
 	}
 	p.mu.Unlock()
 }
@@ -1114,10 +1201,21 @@ func Java_com_ambi_vpn_engine_NativeSingbox_nativeStartBytes(
 		isVpnMode: rawTunFd >= 0,
 		tunFd:     tunFd,
 		logFile:   logFile,
+		logPath:   logPath,
 		iface:     snap,
 	}
 
+	// Publish activePlat BEFORE svc.Start() so early outbound dials call VpnService.protect().
+	svcMu.Lock()
+	activePlat = plat
+	svcMu.Unlock()
+
 	cleanupOnFail := func() {
+		svcMu.Lock()
+		if activePlat == plat {
+			activePlat = nil
+		}
+		svcMu.Unlock()
 		plat.mu.Lock()
 		plat.tunFd = -1
 		f := plat.logFile
@@ -1175,6 +1273,14 @@ func stopActiveSingboxLocked() string {
 			_ = f.Close()
 		}
 	}
+	dohPoolMu.Lock()
+	if dohPoolTransport != nil {
+		dohPoolTransport.CloseIdleConnections()
+		dohPoolTransport = nil
+		dohPoolClient = nil
+		dohPoolNetHandle = 0
+	}
+	dohPoolMu.Unlock()
 	debug.FreeOSMemory()
 	return errStr
 }

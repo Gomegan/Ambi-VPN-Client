@@ -16,18 +16,21 @@ use rf_vpn_core::models::{
 };
 use rf_vpn_core::parser::parse_subscription_text;
 use rf_vpn_core::paths::{read_control_file_checked, Paths};
-use rf_vpn_core::scanner::{probe_node_128kb, probe_udp_stun_burst, ScannerManager};
+use rf_vpn_core::scanner::{probe_node_128kb, ScannerManager};
 use rf_vpn_core::singbox_gen::{
     allocate_runtime_ports, build_selector_plan_for_paths, generate_singbox_config_android,
     load_or_create_clash_secret, random_hex, resolve_effective_tun_mtu, SelectorPlan,
 };
 use rf_vpn_core::store::{
-    add_user_rule_domain, build_node_public_views, generate_local_proxy_credentials,
-    load_scan_cache, load_state, read_sanitized_log_tail, read_user_rule_domains,
-    remove_user_rule_domain, reset_user_rule_files_to_defaults,
+    add_user_rule_domain, atomic_write_with_retry, build_node_public_views,
+    generate_local_proxy_credentials, load_scan_cache, load_state, read_sanitized_log_tail,
+    read_user_rule_domains, remove_user_rule_domain, reset_user_rule_files_to_defaults,
     resolve_nodes_and_report_from_state, resolve_nodes_from_state, sanitize_log_line, save_state,
 };
-use rf_vpn_core::updater::{updater_download_file, updater_fetch_text, updater_resolve_latest_url};
+use rf_vpn_core::updater::{
+    check_for_update, is_safe_asset_name, updater_download_file, updater_fetch_text,
+    updater_resolve_latest_url, ReleaseAssetKind,
+};
 use rf_vpn_core::subscriptions::{
     apply_fetched_userinfo, apply_refreshed_userinfo, fetch_subscription_with_fallback,
     normalize_ua_profile, percent_decode_raw, resolve_subscription_input, sanitize_header_str,
@@ -206,6 +209,11 @@ enum ApiCommand {
         tun_mtu: Option<u16>,
     },
     RegenLocalProxy,
+    CheckForUpdate {
+        current_version: String,
+        #[serde(default)]
+        use_active_proxy: bool,
+    },
     UpdaterResolveLatestUrl {
         url: String,
         current_version: String,
@@ -246,7 +254,6 @@ enum ApiCommand {
     ProbeNode128Kb {
         tag: String,
     },
-    ProbeTelemetryUdpStun,
     ReadDiagnostics {
         #[serde(default = "default_diag_lines")]
         max_lines: usize,
@@ -455,6 +462,50 @@ impl AndroidCore {
         }
     }
 
+    fn validate_update_dest_path(&self, raw: &str) -> Result<PathBuf, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Путь назначения для загрузки пуст".to_string());
+        }
+        let dest = PathBuf::from(trimmed);
+        if dest
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("Путь назначения не должен содержать ..".to_string());
+        }
+        let file_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Некорректное имя файла назначения".to_string())?;
+        let base_name = file_name.strip_suffix(".tmp").unwrap_or(file_name);
+        if !is_safe_asset_name(base_name) {
+            return Err("Недопустимое имя файла обновления".to_string());
+        }
+        let parent = dest
+            .parent()
+            .ok_or_else(|| "Некорректный каталог назначения".to_string())?;
+        fs::create_dir_all(parent)
+            .map_err(|_| "Не удалось создать каталог для загрузки обновления".to_string())?;
+        let parent_canon = fs::canonicalize(parent)
+            .map_err(|_| "Не удалось проверить каталог назначения".to_string())?;
+
+        let mut allowed_roots = vec![self.paths.root.join("updates")];
+        if let Some(app_dir) = self.paths.root.parent() {
+            allowed_roots.push(app_dir.join("cache").join("updates"));
+        }
+        let allowed = allowed_roots.iter().any(|root| {
+            let _ = fs::create_dir_all(root);
+            fs::canonicalize(root)
+                .map(|r| parent_canon == r)
+                .unwrap_or(false)
+        });
+        if !allowed {
+            return Err("Путь загрузки выходит за пределы каталога обновлений Ambi".to_string());
+        }
+        Ok(parent_canon.join(file_name))
+    }
+
     fn build_snapshot(&self, refresh_live: bool) -> Result<Value, String> {
         let ctrl = read_control_file_checked(&self.paths);
         let tunnel_running = ctrl.as_ref().is_some_and(|c| is_local_port_open(c.clash_port));
@@ -484,13 +535,26 @@ impl AndroidCore {
         let resolved_raw = resolve_nodes_from_state(&self.paths, &state)
             .map(|(n, _)| n)
             .unwrap_or_default();
-        let auto_ai_tag = build_selector_plan_for_paths(&self.paths, &resolved_raw, &state)
-            .ok()
+        let built_plan = build_selector_plan_for_paths(&self.paths, &resolved_raw, &state).ok();
+        let applied_plan = built_plan.as_ref().map(|p| {
+            json!({
+                "activeScenario": state.active_scenario,
+                "resolvedEuTarget": p.eu_target,
+                "resolvedAiTarget": p.ai_target,
+                "resolvedVoiceTarget": p.voice_target,
+                "resolvedUdpTarget": p.udp_target,
+                "autoModeActive": p.auto_mode_active,
+                "autoAiModeActive": p.ai_auto_mode_active,
+            })
+        });
+        let auto_ai_tag = built_plan
+            .as_ref()
             .filter(|p| p.ai_auto_mode_active)
             .and_then(|p| {
                 p.best_ai_tag
+                    .clone()
                     .or_else(|| p.auto_ai_tags.first().cloned())
-                    .or(p.best_eu_tag)
+                    .or_else(|| p.best_eu_tag.clone())
             });
         let has_insecure_nodes = resolved_raw.iter().any(|n| n.insecure_tls);
         let nodes = build_node_public_views(&resolved_raw, &state);
@@ -548,6 +612,7 @@ impl AndroidCore {
             "clashPort": ctrl.as_ref().map(|c| c.clash_port),
             "mixedPort": ctrl.as_ref().map(|c| c.mixed_port),
             "scan": self.scanner.get_snapshot(),
+            "appliedPlan": applied_plan,
         }))
     }
 
@@ -644,9 +709,13 @@ impl AndroidCore {
                             Some((xray_json, routes)) => {
                                 let text = serde_json::to_string_pretty(&xray_json)
                                     .map_err(|e| format!("Ошибка сериализации xray.json: {e}"))?;
-                                fs::write(&self.paths.xray_cfg, text.as_bytes()).map_err(|e| {
-                                    format!("Ошибка записи {}: {e}", self.paths.xray_cfg.display())
-                                })?;
+                                atomic_write_with_retry(&self.paths.xray_cfg, text.as_bytes())
+                                    .map_err(|e| {
+                                        format!(
+                                            "Ошибка записи {}: {e}",
+                                            self.paths.xray_cfg.display()
+                                        )
+                                    })?;
                                 (routes, true)
                             }
                             None => {
@@ -666,9 +735,9 @@ impl AndroidCore {
                     )?;
                     let sb_text = serde_json::to_string_pretty(&sb_gen.config)
                         .map_err(|e| format!("Ошибка сериализации sing-box.json: {e}"))?;
-                    fs::write(&self.paths.singbox_cfg, sb_text.as_bytes()).map_err(|e| {
-                        format!("Ошибка записи {}: {e}", self.paths.singbox_cfg.display())
-                    })?;
+                    atomic_write_with_retry(&self.paths.singbox_cfg, sb_text.as_bytes()).map_err(
+                        |e| format!("Ошибка записи {}: {e}", self.paths.singbox_cfg.display()),
+                    )?;
 
                     let local_proxy_user = sb_gen.local_proxy_user.clone();
                     let local_proxy_password = sb_gen.local_proxy_password.clone();
@@ -702,12 +771,13 @@ impl AndroidCore {
                     };
                     let ctrl_text = serde_json::to_string_pretty(&ctrl)
                         .map_err(|e| format!("Ошибка сериализации control.json: {e}"))?;
-                    fs::write(&self.paths.control_file, ctrl_text.as_bytes()).map_err(|e| {
-                        format!(
-                            "Ошибка записи {}: {e}",
-                            self.paths.control_file.display()
-                        )
-                    })?;
+                    atomic_write_with_retry(&self.paths.control_file, ctrl_text.as_bytes())
+                        .map_err(|e| {
+                            format!(
+                                "Ошибка записи {}: {e}",
+                                self.paths.control_file.display()
+                            )
+                        })?;
 
                     (
                         plan,
@@ -1152,6 +1222,22 @@ impl AndroidCore {
                 }
                 self.build_snapshot(false)
             }
+            ApiCommand::CheckForUpdate {
+                current_version,
+                use_active_proxy,
+            } => {
+                let proxy = if use_active_proxy {
+                    read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth())
+                } else {
+                    None
+                };
+                let info = self.runtime.block_on(check_for_update(
+                    &current_version,
+                    ReleaseAssetKind::AndroidApk,
+                    proxy.as_ref(),
+                ))?;
+                Ok(json!({ "update": info }))
+            }
             ApiCommand::UpdaterResolveLatestUrl {
                 url,
                 current_version,
@@ -1194,10 +1280,7 @@ impl AndroidCore {
                 dest_path,
                 use_active_proxy,
             } => {
-                let dest = dest_path.trim();
-                if dest.is_empty() {
-                    return Err("Путь назначения для загрузки пуст".to_string());
-                }
+                let safe_dest = self.validate_update_dest_path(&dest_path)?;
                 let proxy = if use_active_proxy {
                     read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth())
                 } else {
@@ -1206,7 +1289,7 @@ impl AndroidCore {
                 let sha256 = self.runtime.block_on(updater_download_file(
                     &url,
                     &current_version,
-                    Path::new(dest),
+                    &safe_dest,
                     proxy.as_ref(),
                 ))?;
                 Ok(json!({ "sha256": sha256 }))
@@ -1309,36 +1392,6 @@ impl AndroidCore {
                     "probeBytes": probe_bytes,
                     "statusText": status_text,
                 }))
-            }
-            ApiCommand::ProbeTelemetryUdpStun => {
-                let ctrl = read_control_file_checked(&self.paths)
-                    .ok_or_else(|| "Туннель не запущен".to_string())?;
-                if ctrl.telemetry_socks_port == 0 {
-                    return Err("Телеметрический SOCKS5-порт недоступен".to_string());
-                }
-                let cancel = std::sync::atomic::AtomicBool::new(false);
-                let res = self.runtime.block_on(probe_udp_stun_burst(
-                    &ctrl.telemetry_socks_user,
-                    &ctrl.telemetry_socks_password,
-                    ctrl.telemetry_socks_port,
-                    5,
-                    30,
-                    &cancel,
-                ));
-                match res {
-                    Some(r) => Ok(json!({
-                        "ok": r.ok,
-                        "rttMs": r.rtt_ms,
-                        "jitterMs": r.jitter_ms,
-                        "lossPct": r.loss_pct,
-                    })),
-                    None => Ok(json!({
-                        "ok": false,
-                        "rttMs": null,
-                        "jitterMs": null,
-                        "lossPct": 100,
-                    })),
-                }
             }
             ApiCommand::ReadDiagnostics { max_lines } => {
                 let ctrl = read_control_file_checked(&self.paths);

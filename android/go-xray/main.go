@@ -83,17 +83,20 @@ import (
 	_ "golang.org/x/crypto/x509roots/fallback"
 )
 
+const maxXrayLogBytes int64 = 2 * 1024 * 1024
+
 var (
-	opMu            sync.Mutex
-	xrayMu          sync.Mutex
-	xrayInstance    *core.Instance
-	dnsMu           sync.RWMutex
-	activeDnsList   = []string{"77.88.8.8", "8.8.8.8", "1.1.1.1"}
-	activeNetHandle uint64
-	lastDohSummary  = "не проверялся"
-	lastRawCfgJson  = ""
-	lastLogPath     = ""
-	handoffGen      uint64
+	opMu               sync.Mutex
+	xrayMu             sync.Mutex
+	xrayInstance       *core.Instance
+	dnsMu              sync.RWMutex
+	activeDnsList      = []string{"77.88.8.8", "8.8.8.8", "1.1.1.1"}
+	activeNetHandle    uint64
+	lastDohSummary     = "не проверялся"
+	lastRawCfgJson     = ""
+	lastPatchedCfgJson = ""
+	lastLogPath        = ""
+	handoffGen         uint64
 )
 
 var unexpectedSinkholeCidrs = []string{
@@ -545,9 +548,13 @@ func buildXrayDnsServers(dnsList []string, orderedDoh []dohProbeItem) []map[stri
 
 func injectRuntimeOverrides(cfgJson string, logPath string, dnsList []string, orderedDoh []dohProbeItem, truncateLog bool) string {
 	cleanPath := strings.TrimSpace(logPath)
-	if cleanPath != "" && truncateLog {
-		if f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
-			_ = f.Close()
+	if cleanPath != "" {
+		if truncateLog {
+			if f, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
+				_ = f.Close()
+			}
+		} else if fi, err := os.Stat(cleanPath); err == nil && fi.Size() >= maxXrayLogBytes {
+			_ = os.Rename(cleanPath, cleanPath+".old")
 		}
 	}
 	var root map[string]any
@@ -701,6 +708,7 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeStartBytes(
 
 	dnsMu.Lock()
 	lastRawCfgJson = cfgJson
+	lastPatchedCfgJson = patchedCfg
 	lastLogPath = logPath
 	handoffGen++
 	dnsMu.Unlock()
@@ -730,6 +738,7 @@ func reloadXrayForNetworkHandoff(gen uint64, netHandle uint64) {
 		return
 	}
 	rawCfg := lastRawCfgJson
+	prevPatchedCfg := lastPatchedCfgJson
 	logPath := lastLogPath
 	dnsList := make([]string, len(activeDnsList))
 	copy(dnsList, activeDnsList)
@@ -758,19 +767,48 @@ func reloadXrayForNetworkHandoff(gen uint64, netHandle uint64) {
 		return
 	}
 
+	// Re-check generation before stopping the live instance so stale handoffs cannot bounce Xray.
+	dnsMu.RLock()
+	stillCurrent := handoffGen == gen
+	dnsMu.RUnlock()
+	if !stillCurrent {
+		_ = newInst.Close()
+		return
+	}
+
 	// Stop old instance first so the local SOCKS5 bridge port is released cleanly.
 	stopActiveXrayLocked()
 	if err := newInst.Start(); err != nil {
 		_ = newInst.Close()
-		c := C.CString("[Network handoff] newInst.Start failed: " + err.Error())
+		c := C.CString("[Network handoff] newInst.Start failed, rolling back: " + err.Error())
 		C.log_android(6, c)
 		C.free(unsafe.Pointer(c))
+		if prevPatchedCfg != "" {
+			if rbCfg, rbErr := coreserial.LoadJSONConfig(strings.NewReader(prevPatchedCfg)); rbErr == nil {
+				if rbInst, rbNewErr := core.New(rbCfg); rbNewErr == nil {
+					if rbStartErr := rbInst.Start(); rbStartErr == nil {
+						xrayMu.Lock()
+						xrayInstance = rbInst
+						xrayMu.Unlock()
+						rbMsg := C.CString("[Network handoff] rollback instance restored")
+						C.log_android(4, rbMsg)
+						C.free(unsafe.Pointer(rbMsg))
+					} else {
+						_ = rbInst.Close()
+					}
+				}
+			}
+		}
 		return
 	}
 
 	xrayMu.Lock()
 	xrayInstance = newInst
 	xrayMu.Unlock()
+
+	dnsMu.Lock()
+	lastPatchedCfgJson = patchedCfg
+	dnsMu.Unlock()
 
 	msg := fmt.Sprintf("[Network handoff] Xray reloaded on netHandle=%d (%s)", netHandle, summary)
 	c := C.CString(msg)
@@ -807,6 +845,7 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeStopBytes(env *C.JNIEnv, clazz C.
 	dnsMu.Lock()
 	handoffGen++
 	lastRawCfgJson = ""
+	lastPatchedCfgJson = ""
 	dnsMu.Unlock()
 	return jBytesString(env, stopActiveXrayLocked())
 }

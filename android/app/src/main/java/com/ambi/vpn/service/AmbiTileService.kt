@@ -33,27 +33,39 @@ class AmbiTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        tileScope.launch {
-            val repo = AmbiRepository.getInstance(applicationContext)
-            val snap = runCatching { repo.ensureInitialized() }.getOrNull()
-            val phase = repo.tunnelState.value.phase
-            when (phase) {
-                TunnelPhase.CONNECTED, TunnelPhase.CONNECTING -> {
-                    repo.disconnectVpn()
-                    updateTileAppearance(TunnelPhase.STOPPING)
-                }
+        val runAction = {
+            tileScope.launch {
+                val repo = AmbiRepository.getInstance(applicationContext)
+                val snap = runCatching { repo.ensureInitialized() }.getOrNull()
+                val phase = repo.tunnelState.value.phase
+                when (phase) {
+                    TunnelPhase.CONNECTED, TunnelPhase.CONNECTING, TunnelPhase.SCAN_ONLY -> {
+                        runCatching { repo.disconnectVpn() }
+                        updateTileAppearance(TunnelPhase.STOPPING)
+                    }
 
-                else -> {
-                    val needsPermission = VpnService.prepare(applicationContext) != null
-                    val hasNodes = snap?.nodes?.isNotEmpty() == true
-                    if (!needsPermission && hasNodes) {
-                        runCatching { repo.connectVpn() }
-                        updateTileAppearance(TunnelPhase.CONNECTING)
-                    } else {
-                        openMainActivity(autoConnect = !needsPermission && hasNodes)
+                    else -> {
+                        val needsPermission = VpnService.prepare(applicationContext) != null
+                        val hasNodes = snap?.nodes?.isNotEmpty() == true
+                        if (!needsPermission && hasNodes) {
+                            val res = runCatching { repo.connectVpn() }
+                            if (res.isSuccess) {
+                                updateTileAppearance(TunnelPhase.CONNECTING)
+                            } else {
+                                updateTileAppearance(TunnelPhase.ERROR)
+                                openMainActivity(autoConnect = false)
+                            }
+                        } else {
+                            openMainActivity(autoConnect = !needsPermission && hasNodes)
+                        }
                     }
                 }
             }
+        }
+        if (isLocked) {
+            unlockAndRun { runAction() }
+        } else {
+            runAction()
         }
     }
 

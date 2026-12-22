@@ -30,7 +30,7 @@ try {
         $ndkArgs += "-t"
         $ndkArgs += $abi
     }
-    $ndkArgs += @("--platform", "28", "build", "--release", "-p", "ambi-android-ffi")
+    $ndkArgs += @("--platform", "26", "build", "--release", "-p", "ambi-android-ffi")
     & cargo ndk @ndkArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo ndk failed with exit code $LASTEXITCODE" }
 
@@ -65,7 +65,7 @@ function Build-GoJniShared {
 
         foreach ($abi in $Abis) {
             $goArch = if ($abi -eq "arm64-v8a") { "arm64" } else { "amd64" }
-            $clangPrefix = if ($abi -eq "arm64-v8a") { "aarch64-linux-android28" } else { "x86_64-linux-android28" }
+            $clangPrefix = if ($abi -eq "arm64-v8a") { "aarch64-linux-android26" } else { "x86_64-linux-android26" }
             $dstDir = Join-Path $JniLibsRoot $abi
             New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
             $outSo = Join-Path $dstDir $OutputName

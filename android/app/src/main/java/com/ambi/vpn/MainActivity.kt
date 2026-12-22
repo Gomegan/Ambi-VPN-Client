@@ -72,6 +72,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.ambi.vpn.core.AmbiRepository
 import com.ambi.vpn.core.AndroidUpdateInfo
@@ -166,7 +167,9 @@ class MainActivity : ComponentActivity() {
         // Resume pending verified APK installation after returning from Unknown App Sources settings
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
             AppUpdater.consumePendingApk(this)?.let { apk ->
-                runCatching { AppUpdater.launchApkInstaller(this, apk) }
+                lifecycleScope.launch {
+                    runCatching { AppUpdater.launchApkInstaller(this@MainActivity, apk) }
+                }
             }
         }
     }

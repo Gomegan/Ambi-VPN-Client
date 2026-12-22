@@ -147,6 +147,13 @@ private data class CmdReadDiagnostics(
 )
 
 @Serializable
+private data class CmdCheckForUpdate(
+    val cmd: String = "check_for_update",
+    val current_version: String,
+    val use_active_proxy: Boolean = false,
+)
+
+@Serializable
 private data class CmdUpdaterResolveLatestUrl(
     val cmd: String = "updater_resolve_latest_url",
     val url: String,
@@ -349,6 +356,16 @@ object AmbiCoreBridge {
 
     suspend fun regenLocalProxy(): AppSnapshot =
         invokeTyped(CmdSimple("regen_local_proxy"))
+
+    suspend fun checkForUpdate(
+        currentVersion: String,
+        useActiveProxy: Boolean,
+    ): CoreUpdateInfoDto? = invokeTyped<CmdCheckForUpdate, CheckForUpdateResult>(
+        CmdCheckForUpdate(
+            current_version = currentVersion,
+            use_active_proxy = useActiveProxy,
+        ),
+    ).update
 
     suspend fun updaterResolveLatestUrl(
         url: String,

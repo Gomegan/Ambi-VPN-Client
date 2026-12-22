@@ -607,12 +607,24 @@ pub fn parse_expanded_assets_html(html: &str, tag: &str) -> Vec<GitHubAssetDto> 
 async fn fetch_verified_sha256_for_asset(
     assets: &[GitHubAssetDto],
     asset_name: &str,
+    kind: ReleaseAssetKind,
     current_version: &str,
     active_proxy: Option<&LocalProxyAuth>,
 ) -> Result<String, String> {
+    let pubkey_opt = effective_update_signing_pubkey_hex();
     let sums_asset = assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .or_else(|| {
+            // Allow SHA256SUMS-android.txt only when no Ed25519 release pubkey is pinned.
+            if kind == ReleaseAssetKind::AndroidApk && pubkey_opt.is_none() {
+                assets
+                    .iter()
+                    .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS-android.txt"))
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| {
             "В релизе отсутствует файл контрольных сумм SHA256SUMS.txt — установка отклонена"
                 .to_string()
@@ -629,7 +641,7 @@ async fn fetch_verified_sha256_for_asset(
     .await
     .map_err(|_| "Не удалось загрузить SHA256SUMS.txt для проверки обновления".to_string())?;
 
-    if let Some(pubkey_hex) = effective_update_signing_pubkey_hex() {
+    if let Some(pubkey_hex) = pubkey_opt {
         let sig_asset = assets
             .iter()
             .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt.sig"))
@@ -655,9 +667,37 @@ async fn fetch_verified_sha256_for_asset(
 
     let sums_txt = std::str::from_utf8(&sums_bytes)
         .map_err(|_| "Файл контрольных сумм SHA256SUMS.txt содержит некорректную кодировку".to_string())?;
-    parse_sha256sums(sums_txt, asset_name).ok_or_else(|| {
-        format!("В SHA256SUMS.txt не найдена контрольная сумма для файла {asset_name}")
-    })
+    if let Some(found) = parse_sha256sums(sums_txt, asset_name) {
+        return Ok(found);
+    }
+    // If unsigned Android build published APK checksum only in SHA256SUMS-android.txt alongside SHA256SUMS.txt.
+    if kind == ReleaseAssetKind::AndroidApk && pubkey_opt.is_none() {
+        if let Some(android_sums) = assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS-android.txt"))
+            .filter(|a| !a.name.eq_ignore_ascii_case(&sums_asset.name))
+        {
+            if is_allowed_download_url(&android_sums.browser_download_url) {
+                if let Ok(a_bytes) = get_bytes_with_fallback(
+                    &android_sums.browser_download_url,
+                    current_version,
+                    active_proxy,
+                    true,
+                )
+                .await
+                {
+                    if let Ok(a_txt) = std::str::from_utf8(&a_bytes) {
+                        if let Some(found) = parse_sha256sums(a_txt, asset_name) {
+                            return Ok(found);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(format!(
+        "В SHA256SUMS.txt не найдена контрольная сумма для файла {asset_name}"
+    ))
 }
 
 async fn check_for_update_via_web(
@@ -699,7 +739,7 @@ async fn check_for_update_via_web(
     }
 
     let expected_sha256 =
-        fetch_verified_sha256_for_asset(&assets, &asset.name, current_version, active_proxy)
+        fetch_verified_sha256_for_asset(&assets, &asset.name, kind, current_version, active_proxy)
             .await?;
 
     Ok(Some(UpdateInfo {
@@ -767,6 +807,7 @@ pub async fn check_for_update(
     let expected_sha256 = fetch_verified_sha256_for_asset(
         &release.assets,
         &asset.name,
+        kind,
         current_version,
         active_proxy,
     )

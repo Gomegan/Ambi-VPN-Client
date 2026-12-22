@@ -191,6 +191,18 @@ data class AppSnapshot(
     val clashPort: Int? = null,
     val mixedPort: Int? = null,
     val scan: ScanSnapshot = ScanSnapshot(),
+    val appliedPlan: AppliedSelectorPlan? = null,
+)
+
+@Serializable
+data class AppliedSelectorPlan(
+    val activeScenario: String = TrafficScenarios.NORMAL,
+    val resolvedEuTarget: String = "auto-eu",
+    val resolvedAiTarget: String = "auto-ai",
+    val resolvedVoiceTarget: String = "proxy-udp",
+    val resolvedUdpTarget: String = "auto-udp",
+    val autoModeActive: Boolean = false,
+    val autoAiModeActive: Boolean = false,
 )
 
 @Serializable
@@ -261,6 +273,23 @@ data class UpdaterFetchTextResult(
 @Serializable
 data class UpdaterDownloadResult(
     val sha256: String,
+)
+
+@Serializable
+data class CoreUpdateInfoDto(
+    val currentVersion: String = "",
+    val latestVersion: String = "",
+    val releaseUrl: String = "",
+    val notes: String = "",
+    val assetName: String = "",
+    val downloadUrl: String = "",
+    val assetSize: Long = 0L,
+    val expectedSha256: String? = null,
+)
+
+@Serializable
+data class CheckForUpdateResult(
+    val update: CoreUpdateInfoDto? = null,
 )
 
 @Serializable

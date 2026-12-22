@@ -20,6 +20,7 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Dedicated `:xray` process hosting `libxray_jni.so` (`Xray-core v26.10.31`) for
@@ -30,6 +31,7 @@ import java.net.Socket
 class XrayBridgeService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
+    private val myInstanceGen = instanceGen.incrementAndGet()
     private var networkTracker: PhysicalNetworkTracker? = null
 
     private val incomingHandler = object : Handler(Looper.getMainLooper()) {
@@ -72,7 +74,9 @@ class XrayBridgeService : Service() {
                     serviceScope.launch {
                         val err = lifecycleMutex.withLock {
                             stopNetworkTracker()
-                            runCatching { NativeXray.nativeStop() }.getOrElse { it.message }
+                            synchronized(nativeLifecycleLock) {
+                                runCatching { NativeXray.nativeStop() }.getOrElse { it.message }
+                            }
                         }
                         sendReply(replyTo, ok = err.isNullOrEmpty(), error = err?.ifEmpty { null })
                     }
@@ -90,7 +94,16 @@ class XrayBridgeService : Service() {
     override fun onDestroy() {
         stopNetworkTracker()
         serviceScope.cancel()
-        Thread { runCatching { NativeXray.nativeStop() } }.start()
+        // Serialize stop with a process-wide generation guard so a dying service instance never
+        // stops a newly bound XrayBridgeService instance in the same `:xray` process.
+        val destroyedGen = myInstanceGen
+        Thread {
+            synchronized(nativeLifecycleLock) {
+                if (instanceGen.get() == destroyedGen) {
+                    runCatching { NativeXray.nativeStop() }
+                }
+            }
+        }.start()
         super.onDestroy()
     }
 
@@ -130,16 +143,20 @@ class XrayBridgeService : Service() {
         val initialSnap = tracker.start()
         val initialHandle = initialSnap.network?.networkHandle ?: 0L
 
-        val err = runCatching {
-            NativeXray.nativeStart(cfgJson, logPath, initialSnap.mergedDnsCsv, initialHandle)
-        }.getOrElse { return "Сбой вызова NativeXray.nativeStart: ${it.message}" }
+        val err = synchronized(nativeLifecycleLock) {
+            runCatching {
+                NativeXray.nativeStart(cfgJson, logPath, initialSnap.mergedDnsCsv, initialHandle)
+            }.getOrElse { return "Сбой вызова NativeXray.nativeStart: ${it.message}" }
+        }
         if (err.isNotEmpty()) {
             stopNetworkTracker()
             return "Ошибка запуска Xray: $err"
         }
 
         if (bridgePort > 0 && !waitForBridgePort(bridgePort, timeoutMs = 4_500L)) {
-            runCatching { NativeXray.nativeStop() }
+            synchronized(nativeLifecycleLock) {
+                runCatching { NativeXray.nativeStop() }
+            }
             stopNetworkTracker()
             return "Xray не открыл локальный SOCKS5-мост 127.0.0.1:$bridgePort"
         }
@@ -198,5 +215,10 @@ class XrayBridgeService : Service() {
             }
         }
         runCatching { replyTo.send(msg) }
+    }
+
+    companion object {
+        private val nativeLifecycleLock = Any()
+        private val instanceGen = AtomicLong(0L)
     }
 }
