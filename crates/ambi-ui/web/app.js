@@ -514,6 +514,11 @@
     return snap.scan.results[node.tag] || snap.scan.results[node.key] || null;
   }
 
+  function isGeminiGeoblocked(m) {
+    const s = m && m.gemini_status;
+    return !!(s && (s.startsWith("Геоблок") || s.startsWith("Нет доступа")));
+  }
+
   function isGeminiOk(m) {
     const s = m && m.gemini_status;
     return !!(s && (s.startsWith("ОК") || s.startsWith("OK")));
@@ -1014,7 +1019,10 @@
     const filtered = nodes.filter((n) => {
       if (serverFilter === "primary" && n.isReserve) return false;
       if (serverFilter === "reserve" && !n.isReserve) return false;
-      if (serverFilter === "ai" && !isGeminiOk(nodeMetrics(n)) && n.role !== "aius") return false;
+      if (serverFilter === "ai") {
+        if (snap.active_scenario !== "bypass" && n.role === "bypass") return false;
+        if (!isGeminiOk(nodeMetrics(n)) && n.role !== "aius") return false;
+      }
       if (serverFilter === "bypass" && n.role !== "bypass") return false;
       if (!q) return true;
       return (
@@ -2093,9 +2101,11 @@
           ? "Резерв"
           : n.role === "bypass"
             ? "Обход"
-            : n.role === "aius"
-              ? "ИИ"
-              : (isGeminiOk(m) ? (geminiBadgeLabel(m) || "ИИ") : roleLabelRu(n.role));
+            : isAi && isGeminiGeoblocked(m)
+              ? "Геоблок ИИ"
+              : n.role === "aius"
+                ? "ИИ"
+                : (isGeminiOk(m) ? (geminiBadgeLabel(m) || "ИИ") : roleLabelRu(n.role));
         const metricsParts = [];
         if (m?.ttfb_ms != null) metricsParts.push(`${m.ttfb_ms} мс`);
         if (m?.phase2_mbps != null) metricsParts.push(m.phase2_mbps.toFixed(1));

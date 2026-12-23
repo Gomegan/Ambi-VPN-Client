@@ -243,6 +243,22 @@ pub async fn select_proxy_group(
 }
 
 /// Returns true when `entry` is an internal per-node dual-backend selector (`<tag>-native` / `<tag>-bridge`).
+pub fn is_clash_group_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "auto-eu"
+            | "auto-ai"
+            | "auto-udp"
+            | "auto-bypass"
+            | "proxy-eu"
+            | "proxy-ai"
+            | "proxy-voice"
+            | "proxy-udp"
+            | "direct"
+            | "direct-local"
+    )
+}
+
 pub fn is_dual_backend_selector(entry: &ClashProxyEntry, tag: &str) -> bool {
     let nat = format!("{tag}-native");
     let br = format!("{tag}-bridge");
@@ -702,6 +718,11 @@ mod tests {
             resolve_clash_chain(&proxies, "proxy-udp").as_deref(),
             Some("HY2-Node")
         );
+        assert!(is_clash_group_tag("auto-eu"));
+        assert!(is_clash_group_tag("auto-udp"));
+        assert!(is_clash_group_tag("proxy-voice"));
+        assert!(!is_clash_group_tag("HY2-Node"));
+        assert!(!is_clash_group_tag("EU-Lithuania"));
 
         let proxied_udp = ClashConnectionInfo {
             id: "1".to_string(),

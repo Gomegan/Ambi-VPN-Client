@@ -1136,6 +1136,7 @@ fn main() {
         failover_cancel: Mutex::new(None),
         auto_failover_bypass: AtomicBool::new(false),
         bypass_failover_reason: Mutex::new(None),
+        demoted_until: Mutex::new(std::collections::HashMap::new()),
         udp_cancel: Mutex::new(None),
         udp_timeline: Mutex::new(VecDeque::new()),
         app_icons_cache: Mutex::new(AppIconCache::new()),

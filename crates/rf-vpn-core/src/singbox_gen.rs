@@ -260,6 +260,31 @@ pub fn is_gemini_ok_status(status: Option<&str>) -> bool {
     status.is_some_and(|s| s.starts_with("ОК") || s.starts_with("OK"))
 }
 
+pub fn is_gemini_geoblocked_status(status: Option<&str>) -> bool {
+    status.is_some_and(|s| s.starts_with("Геоблок") || s.starts_with("Нет доступа"))
+}
+
+fn is_xhttp_node(node: &Node) -> bool {
+    if node.bridge_reason.as_deref().is_some_and(|r| {
+        let low = r.to_ascii_lowercase();
+        low.contains("xhttp") || low.contains("splithttp")
+    }) {
+        return true;
+    }
+    match &node.backend {
+        NodeBackend::XrayJson { outbound } => outbound
+            .get("streamSettings")
+            .and_then(|s| s.get("network"))
+            .and_then(|n| n.as_str())
+            .is_some_and(|n| matches!(n.to_ascii_lowercase().as_str(), "xhttp" | "splithttp")),
+        NodeBackend::SingBox(v) => v
+            .get("transport")
+            .and_then(|t| t.get("type"))
+            .and_then(|n| n.as_str())
+            .is_some_and(|n| matches!(n.to_ascii_lowercase().as_str(), "xhttp" | "splithttp")),
+    }
+}
+
 pub fn is_openai_ok_status(status: Option<&str>) -> bool {
     status.is_some_and(|s| s.starts_with("ОК") || s.starts_with("OK"))
 }
@@ -530,64 +555,69 @@ pub fn build_selector_plan_with_cache(
     let has_auto_bypass = !bypass_urltest_tags.is_empty();
 
     let ai_urltest_tags: Vec<String> = if let Some(cache) = scan_cache {
+        let node_metric = |tag: &str| {
+            node_by_tag.get(tag).copied().and_then(|n| {
+                lookup_node_metric(cache, n)
+                    .filter(|m| m.measured_via_bridge == Some(n.needs_xray_bridge))
+            })
+        };
         let gemini_ok: Vec<String> = primary_regular_non_specialty_tags
             .iter()
             .filter(|tag| {
-                node_by_tag
-                    .get(tag.as_str())
-                    .copied()
-                    .and_then(|n| {
-                        lookup_node_metric(cache, n)
-                            .filter(|m| m.measured_via_bridge == Some(n.needs_xray_bridge))
-                    })
-                    .is_some_and(|m| {
-                        m.anti_tspu_ok == Some(true)
-                            && is_gemini_ok_status(m.gemini_status.as_deref())
-                    })
+                node_metric(tag).is_some_and(|m| {
+                    m.anti_tspu_ok == Some(true) && is_gemini_ok_status(m.gemini_status.as_deref())
+                })
             })
             .cloned()
             .collect();
         if !gemini_ok.is_empty() {
             gemini_ok
         } else {
-            let openai_ok: Vec<String> = primary_regular_non_specialty_tags
+            // Never silently populate `auto-ai` with nodes confirmed Gemini-geoblocked (e.g. EU nodes
+            // returning `Геоблок (RUS)` even when `api.openai.com` returns 401 OK).
+            let explicit_ai_openai_ok: Vec<String> = primary_ai_tags
                 .iter()
                 .filter(|tag| {
-                    node_by_tag
-                        .get(tag.as_str())
-                        .copied()
-                        .and_then(|n| {
-                            lookup_node_metric(cache, n)
-                                .filter(|m| m.measured_via_bridge == Some(n.needs_xray_bridge))
-                        })
-                        .is_some_and(|m| {
-                            m.anti_tspu_ok == Some(true)
-                                && is_openai_ok_status(m.openai_status.as_deref())
-                        })
+                    node_metric(tag).is_some_and(|m| {
+                        m.anti_tspu_ok == Some(true)
+                            && is_openai_ok_status(m.openai_status.as_deref())
+                            && !is_gemini_geoblocked_status(m.gemini_status.as_deref())
+                    })
                 })
                 .cloned()
                 .collect();
-            if !openai_ok.is_empty() {
-                openai_ok
+            if !explicit_ai_openai_ok.is_empty() {
+                explicit_ai_openai_ok
             } else {
-                let alive_explicit_ai: Vec<String> = primary_ai_tags
+                let non_geoblocked_openai_ok: Vec<String> = primary_regular_non_specialty_tags
                     .iter()
                     .filter(|tag| {
-                        node_by_tag
-                            .get(tag.as_str())
-                            .copied()
-                            .and_then(|n| {
-                                lookup_node_metric(cache, n)
-                                    .filter(|m| m.measured_via_bridge == Some(n.needs_xray_bridge))
-                            })
-                            .is_none_or(|m| m.anti_tspu_ok != Some(false))
+                        node_metric(tag).is_some_and(|m| {
+                            m.anti_tspu_ok == Some(true)
+                                && is_openai_ok_status(m.openai_status.as_deref())
+                                && !is_gemini_geoblocked_status(m.gemini_status.as_deref())
+                        })
                     })
                     .cloned()
                     .collect();
-                if !alive_explicit_ai.is_empty() {
-                    alive_explicit_ai
+                if !non_geoblocked_openai_ok.is_empty() {
+                    non_geoblocked_openai_ok
                 } else {
-                    primary_ai_tags.clone()
+                    let alive_explicit_ai: Vec<String> = primary_ai_tags
+                        .iter()
+                        .filter(|tag| {
+                            node_metric(tag).is_none_or(|m| {
+                                m.anti_tspu_ok != Some(false)
+                                    && !is_gemini_geoblocked_status(m.gemini_status.as_deref())
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    if !alive_explicit_ai.is_empty() {
+                        alive_explicit_ai
+                    } else {
+                        primary_ai_tags.clone()
+                    }
                 }
             }
         }
@@ -684,7 +714,7 @@ pub fn build_selector_plan_with_cache(
                 .is_some_and(|m| m.anti_tspu_ok == Some(true))
         })
     });
-    let mut udp_ranked: Vec<(bool, u8, u64, u8, usize, String)> = udp_base_pool
+    let mut udp_ranked: Vec<(bool, u8, u8, u64, u8, usize, String)> = udp_base_pool
         .iter()
         .enumerate()
         .filter_map(|(idx, tag)| {
@@ -717,6 +747,15 @@ pub fn build_selector_plan_with_cache(
                 Some(true) => 3u8, // working UDP but >=3% packet loss
                 Some(false) => 4u8,
             };
+            // Transport stability tier for real-time UDP/WebRTC:
+            // 0 = native sing-box, 1 = non-XHTTP Xray bridge, 2 = XHTTP/SplitHTTP Xray bridge.
+            let transport_rank = if !node.needs_xray_bridge {
+                0u8
+            } else if !is_xhttp_node(node) {
+                1u8
+            } else {
+                2u8
+            };
             let ttfb = metric.and_then(|m| m.ttfb_ms).unwrap_or(u64::MAX);
             let raw_score_ms = if metric.and_then(|m| m.udp_ok) == Some(true) {
                 let rtt = metric.and_then(|m| m.udp_rtt_ms).unwrap_or(ttfb);
@@ -739,6 +778,7 @@ pub fn build_selector_plan_with_cache(
             Some((
                 udp_broken_or_lossy,
                 udp_health_rank,
+                transport_rank,
                 effective_score_ms,
                 proto_tie_rank,
                 idx,
@@ -752,11 +792,31 @@ pub fn build_selector_plan_with_cache(
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
             .then_with(|| a.4.cmp(&b.4))
+            .then_with(|| a.5.cmp(&b.5))
     });
+    // Exclude Xray-bridge / XHTTP nodes from `auto-udp` when healthy native UDP nodes exist so
+    // HTTP `urltest` spikes never dump Discord voice / games onto an XHTTP double-hop.
+    let healthy_native_count = udp_ranked
+        .iter()
+        .filter(|item| !item.0 && item.1 == 0 && item.2 == 0)
+        .count();
+    let healthy_non_xhttp_count = udp_ranked
+        .iter()
+        .filter(|item| !item.0 && item.1 == 0 && item.2 <= 1)
+        .count();
     let auto_udp_tags: Vec<String> = udp_ranked
         .into_iter()
+        .filter(|item| {
+            if healthy_native_count >= 2 {
+                !item.0 && item.1 == 0 && item.2 == 0
+            } else if healthy_non_xhttp_count >= 1 {
+                item.2 <= 1
+            } else {
+                true
+            }
+        })
         .take(TOP5_SPEED_POOL_SIZE + 1)
-        .map(|(_, _, _, _, _, tag)| tag)
+        .map(|(_, _, _, _, _, _, tag)| tag)
         .collect();
     let has_auto_udp = !auto_udp_tags.is_empty();
     if has_auto_udp {
@@ -1444,7 +1504,7 @@ fn generate_singbox_config_inner(
             "outbounds": plan.auto_udp_tags,
             "url": "https://cp.cloudflare.com/generate_204",
             "interval": urltest_interval,
-            "tolerance": 150,
+            "tolerance": 400,
             "idle_timeout": urltest_idle_timeout,
             "interrupt_exist_connections": false
         }));
@@ -2864,6 +2924,138 @@ mod tests {
         assert!(!plan.auto_ai_tags.contains(&"SE-fast-no-ai".to_string()));
         assert!(!plan.auto_ai_tags.contains(&"CH-gem-6th".to_string()));
         assert!(!plan.auto_ai_tags.contains(&"US-res-gem".to_string()));
+    }
+
+    #[test]
+    fn auto_ai_never_falls_back_to_gemini_geoblocked_eu_nodes() {
+        let mk_m = |tag: &str, anti: bool, ttfb: Option<u64>, gem: Option<&str>, oai: Option<&str>| {
+            NodeScanMetrics {
+                tag: tag.into(),
+                key: tag.into(),
+                name: tag.into(),
+                status_text: "OK".into(),
+                ttfb_ms: ttfb,
+                probe_bytes: 131_072,
+                anti_tspu_ok: Some(anti),
+                exit_ip: None,
+                country: None,
+                gemini_status: gem.map(str::to_string),
+                openai_status: oai.map(str::to_string),
+                phase2_mbps: None,
+                measured_via_bridge: Some(false),
+                udp_ok: None,
+                udp_rtt_ms: None,
+                udp_jitter_ms: None,
+                udp_loss_pct: None,
+                needs_fragment: None,
+            }
+        };
+
+        let nodes = vec![
+            mk_node("eu1", "EU-Lithuania", NodeRole::Eu, false),
+            mk_node("eu2", "SE-shvetsiya", NodeRole::Eu, false),
+            mk_node("us1", "US-ssha-ii-Gemini", NodeRole::AiUs, false),
+        ];
+        let mut cache = HashMap::new();
+        cache.insert(
+            "EU-Lithuania".into(),
+            mk_m("EU-Lithuania", true, Some(170), Some("Геоблок (RUS)"), Some("ОК")),
+        );
+        cache.insert(
+            "SE-shvetsiya".into(),
+            mk_m("SE-shvetsiya", true, Some(220), Some("Геоблок (RUS)"), Some("ОК")),
+        );
+        cache.insert(
+            "US-ssha-ii-Gemini".into(),
+            mk_m("US-ssha-ii-Gemini", false, None, None, None),
+        );
+        let plan = build_selector_plan_with_cache(&nodes, &AppState::default(), Some(&cache)).unwrap();
+        assert_eq!(plan.auto_ai_tags, vec!["US-ssha-ii-Gemini"]);
+        assert!(!plan.auto_ai_tags.contains(&"EU-Lithuania".to_string()));
+        assert!(!plan.auto_ai_tags.contains(&"SE-shvetsiya".to_string()));
+
+        // Without any explicit AiUs node, confirmed geoblocked EU nodes must not enter auto-ai.
+        let eu_only = vec![
+            mk_node("eu1", "EU-Lithuania", NodeRole::Eu, false),
+            mk_node("eu2", "SE-shvetsiya", NodeRole::Eu, false),
+        ];
+        let eu_plan = build_selector_plan_with_cache(&eu_only, &AppState::default(), Some(&cache)).unwrap();
+        assert!(!eu_plan.has_auto_ai);
+        assert!(eu_plan.auto_ai_tags.is_empty());
+    }
+
+    #[test]
+    fn auto_udp_excludes_xhttp_bridge_when_healthy_native_nodes_exist_and_uses_400_tolerance() {
+        let se = mk_node("n1", "SE-shvetsiya", NodeRole::Eu, false);
+        let nl = mk_node("n2", "NL-Netherland", NodeRole::Eu, false);
+        let mut lt = mk_node("n3", "EU-Lithuania", NodeRole::Eu, false);
+        lt.needs_xray_bridge = true;
+        lt.bridge_reason = Some("xhttp_transport".to_string());
+
+        let mk_u = |tag: &str, ttfb: u64, rtt: u64, jit: u64, bridge: bool| NodeScanMetrics {
+            tag: tag.into(),
+            key: tag.into(),
+            name: tag.into(),
+            status_text: "OK".into(),
+            ttfb_ms: Some(ttfb),
+            probe_bytes: 131_072,
+            anti_tspu_ok: Some(true),
+            exit_ip: None,
+            country: None,
+            gemini_status: None,
+            openai_status: None,
+            phase2_mbps: Some(80.0),
+            measured_via_bridge: Some(bridge),
+            udp_ok: Some(true),
+            udp_rtt_ms: Some(rtt),
+            udp_jitter_ms: Some(jit),
+            udp_loss_pct: Some(0),
+            needs_fragment: None,
+        };
+        let mut cache = HashMap::new();
+        cache.insert("SE-shvetsiya".into(), mk_u("SE-shvetsiya", 240, 45, 8, false));
+        cache.insert("NL-Netherland".into(), mk_u("NL-Netherland", 260, 107, 12, false));
+        cache.insert("EU-Lithuania".into(), mk_u("EU-Lithuania", 170, 96, 8, true));
+
+        let nodes = vec![lt.clone(), se, nl];
+        let plan = build_selector_plan_with_cache(&nodes, &AppState::default(), Some(&cache)).unwrap();
+        assert_eq!(plan.auto_udp_tags, vec!["SE-shvetsiya", "NL-Netherland"]);
+        assert!(!plan.auto_udp_tags.contains(&"EU-Lithuania".to_string()));
+
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            test_socks_port: 17899,
+            telemetry_socks_port: 17901,
+            clash_port: 19097,
+            xray_bridge_port: 20170,
+            sysproxy_port: None,
+        };
+        let xray_routes = vec![XrayBridgeRoute {
+            node_id: "n3".to_string(),
+            outbound_tag: "xray-EU-Lithuania".to_string(),
+            username: "xuser-0".to_string(),
+            password: "secret".to_string(),
+            port: 20170,
+            is_fallback: false,
+            is_frag_variant: false,
+        }];
+        let gen = generate_singbox_config_android(
+            Path::new("/nonexistent/android/files"),
+            &nodes,
+            &xray_routes,
+            &AppState::default(),
+            AppMode::Tun,
+            ports,
+            "clash-secret".to_string(),
+        )
+        .unwrap();
+        let auto_udp = gen.config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "auto-udp")
+            .expect("auto-udp outbound");
+        assert_eq!(auto_udp["tolerance"], 400);
     }
 
     #[test]

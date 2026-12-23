@@ -1013,6 +1013,16 @@ pub fn sanitize_log_line(line: &str) -> String {
                 } else {
                     rest = "";
                 }
+            } else if let Some(inner) = after.strip_prefix('[') {
+                // Handle bracket-wrapped log values such as sing-box `username=[foo]` without
+                // leaving a stray trailing `]` after `[REDACTED]`.
+                let val_end = inner.find(']').unwrap_or(inner.len());
+                out.push_str("[REDACTED]");
+                if val_end < inner.len() {
+                    rest = &inner[val_end + 1..];
+                } else {
+                    rest = "";
+                }
             } else {
                 let val_end = after
                     .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '}' | ']' | ')' | '&'))
@@ -1424,5 +1434,12 @@ mod tests {
         let sb_out = sanitize_log_line(sb_auth);
         assert!(!sb_out.contains("uabc123456"), "username leaked: {sb_out}");
         assert!(!sb_out.contains("SecretPassWord99"), "password leaked: {sb_out}");
+
+        let sb_brackets = "ERROR [1 0ms] inbound/socks[socks-test]: socks5: authentication failed, username=[auto-eu], password=[SecretPass99]";
+        let sb_b_out = sanitize_log_line(sb_brackets);
+        assert!(
+            sb_b_out.contains("username=[REDACTED], password=[REDACTED]"),
+            "bracketed credentials must not leave stray ']': {sb_b_out}"
+        );
     }
 }

@@ -15,9 +15,10 @@ use rf_vpn_core::backup::{
 use rf_vpn_core::clash_api::{
     apply_selector_plan_via_clash, close_connections_by_chains, close_connections_for_domain,
     compute_per_conn_byte_deltas, format_group_delays_line, get_connections, get_proxies_state,
-    is_dual_backend_selector, is_proxied_udp_connection, is_telemetry_connection,
-    lookup_proxy_delay_ms, probe_proxy_group_delay, probe_proxy_group_delay_ms,
-    resolve_clash_chain, select_proxy_group, stream_clash_traffic, TrafficTick,
+    is_clash_group_tag, is_dual_backend_selector, is_proxied_udp_connection,
+    is_telemetry_connection, lookup_proxy_delay_ms, probe_proxy_group_delay,
+    probe_proxy_group_delay_ms, resolve_clash_chain, select_proxy_group, stream_clash_traffic,
+    TrafficTick,
 };
 use rf_vpn_core::coexistence::{
     build_ambi_marker, collect_literal_server_endpoints, remove_ambi_coexistence_marker_if_owner,
@@ -208,6 +209,7 @@ pub struct SharedApp {
     pub failover_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub auto_failover_bypass: AtomicBool,
     pub bypass_failover_reason: Mutex<Option<String>>,
+    pub demoted_until: Mutex<std::collections::HashMap<String, Instant>>,
     pub udp_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub udp_timeline: Mutex<VecDeque<String>>,
     pub app_icons_cache: Mutex<AppIconCache>,
@@ -915,6 +917,7 @@ pub fn stop_auto_failover_watcher(shared: &SharedApp) {
     }
     shared.auto_failover_bypass.store(false, Ordering::SeqCst);
     *lock_or_recover(&shared.bypass_failover_reason) = None;
+    lock_or_recover(&shared.demoted_until).clear();
 }
 
 pub fn stop_udp_telemetry_watcher(shared: &SharedApp) {
@@ -966,6 +969,7 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
             std::collections::HashMap::new();
         let mut udp_active = false;
         let mut udp_ticks_active: u32 = 0;
+        let mut consecutive_stun_fails: u32 = 0;
         let mut telemetry_client: Option<reqwest::Client> = None;
         let mut needs_warmup = true;
 
@@ -1058,6 +1062,7 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                             telemetry_client = None;
                             needs_warmup = true;
                             udp_ticks_active = 0;
+                            consecutive_stun_fails = 0;
                             push_udp_timeline(
                                 &sh,
                                 format!(
@@ -1092,6 +1097,51 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                     } else {
                         String::new()
                     };
+                    let run_stun_now = matches!(
+                        outcome,
+                        TelemetryProbeOutcome::Measured(_) | TelemetryProbeOutcome::Timeout
+                    ) && {
+                        udp_ticks_active = udp_ticks_active.saturating_add(1);
+                        udp_ticks_active == 1 || udp_ticks_active.is_multiple_of(6)
+                    };
+                    // Probe STUN directly via `socks-test` (`auth_user = leaf`) to bypass the
+                    // upstream sing-box 1.12.12 bug where `urltest` silently drops SOCKS5 UDP
+                    // domain (`ATYP=0x03`) datagrams. Never touches Clash delay API or urltest history.
+                    let (stun_suffix, stun_failed_real) = if run_stun_now
+                        && !is_clash_group_tag(&leaf)
+                        && ctrl_c.test_socks_port > 0
+                    {
+                        match probe_udp_stun_burst(
+                            &leaf,
+                            &ctrl_c.test_socks_password,
+                            ctrl_c.test_socks_port,
+                            5,
+                            30,
+                            &cancel,
+                        )
+                        .await
+                        {
+                            Some(u) if u.ok => {
+                                consecutive_stun_fails = 0;
+                                (
+                                    format!(
+                                        " · STUN {}ms/{}%/jit{}ms",
+                                        u.rtt_ms.unwrap_or(0),
+                                        u.loss_pct.unwrap_or(0),
+                                        u.jitter_ms.unwrap_or(0)
+                                    ),
+                                    false,
+                                )
+                            }
+                            Some(_) => {
+                                consecutive_stun_fails = consecutive_stun_fails.saturating_add(1);
+                                (" · STUN FAIL".to_string(), true)
+                            }
+                            None => (String::new(), false),
+                        }
+                    } else {
+                        (String::new(), false)
+                    };
                     match outcome {
                         TelemetryProbeOutcome::WarmupDone => {
                             // Seed byte deltas above without burning a 5-packet STUN burst that would be discarded.
@@ -1099,31 +1149,6 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                         }
                         TelemetryProbeOutcome::Measured(ms) => {
                             needs_warmup = false;
-                            udp_ticks_active = udp_ticks_active.saturating_add(1);
-                            let stun_suffix =
-                                if udp_ticks_active == 1 || udp_ticks_active.is_multiple_of(6) {
-                                    match probe_udp_stun_burst(
-                                        &ctrl_c.telemetry_socks_user,
-                                        &ctrl_c.telemetry_socks_password,
-                                        ctrl_c.telemetry_socks_port,
-                                        5,
-                                        30,
-                                        &cancel,
-                                    )
-                                    .await
-                                    {
-                                        Some(u) if u.ok => format!(
-                                            " · STUN {}ms/{}%/jit{}ms",
-                                            u.rtt_ms.unwrap_or(0),
-                                            u.loss_pct.unwrap_or(0),
-                                            u.jitter_ms.unwrap_or(0)
-                                        ),
-                                        Some(_) => " · STUN FAIL".to_string(),
-                                        None => String::new(),
-                                    }
-                                } else {
-                                    String::new()
-                                };
                             push_udp_timeline(
                                 &sh,
                                 format!(
@@ -1134,31 +1159,6 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                         TelemetryProbeOutcome::Timeout => {
                             telemetry_client = None;
                             needs_warmup = true;
-                            udp_ticks_active = udp_ticks_active.saturating_add(1);
-                            let stun_suffix =
-                                if udp_ticks_active == 1 || udp_ticks_active.is_multiple_of(6) {
-                                    match probe_udp_stun_burst(
-                                        &ctrl_c.telemetry_socks_user,
-                                        &ctrl_c.telemetry_socks_password,
-                                        ctrl_c.telemetry_socks_port,
-                                        5,
-                                        30,
-                                        &cancel,
-                                    )
-                                    .await
-                                    {
-                                        Some(u) if u.ok => format!(
-                                            " · STUN {}ms/{}%/jit{}ms",
-                                            u.rtt_ms.unwrap_or(0),
-                                            u.loss_pct.unwrap_or(0),
-                                            u.jitter_ms.unwrap_or(0)
-                                        ),
-                                        Some(_) => " · STUN FAIL".to_string(),
-                                        None => String::new(),
-                                    }
-                                } else {
-                                    String::new()
-                                };
                             push_udp_timeline(
                                 &sh,
                                 format!(
@@ -1167,11 +1167,94 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                             );
                         }
                     }
+                    // After 2 consecutive real STUN failures on an auto-managed UDP leaf, demote it
+                    // for 30 minutes and move both `proxy-udp` and `proxy-voice` to a verified node.
+                    if stun_failed_real
+                        && consecutive_stun_fails >= 2
+                        && !is_clash_group_tag(&leaf)
+                        && !sh.auto_failover_bypass.load(Ordering::Relaxed)
+                        && ctrl_c.test_socks_port > 0
+                    {
+                        let plan_opt = {
+                            let _g = sh.lock_state();
+                            let s = load_state(&sh.paths);
+                            compute_plan_for_state(&sh.paths, &s).ok().map(|(_, p)| p)
+                        };
+                        if let (Some(plan), Some(proxies)) = (plan_opt, proxies_opt.as_ref()) {
+                            let udp_auto_active = plan.auto_mode_active || udp_now == "auto-udp";
+                            if udp_auto_active {
+                                let now = Instant::now();
+                                let candidate = {
+                                    let mut demoted = lock_or_recover(&sh.demoted_until);
+                                    demoted.retain(|_, exp| *exp > now);
+                                    demoted.insert(leaf.clone(), now + Duration::from_secs(1800));
+                                    let udp_all = proxies
+                                        .get("proxy-udp")
+                                        .map(|e| e.all.as_slice())
+                                        .unwrap_or(&[]);
+                                    plan.auto_udp_tags
+                                        .iter()
+                                        .find(|t| {
+                                            *t != &leaf
+                                                && !is_clash_group_tag(t)
+                                                && !demoted.contains_key(*t)
+                                                && udp_all.iter().any(|a| a == *t)
+                                        })
+                                        .cloned()
+                                };
+                                if let Some(cand) = candidate {
+                                    let cand_ok = probe_udp_stun_burst(
+                                        &cand,
+                                        &ctrl_c.test_socks_password,
+                                        ctrl_c.test_socks_port,
+                                        5,
+                                        30,
+                                        &cancel,
+                                    )
+                                    .await
+                                    .is_some_and(|u| u.ok);
+                                    if cand_ok
+                                        && select_proxy_group(&ctrl_c, "proxy-udp", &cand)
+                                            .await
+                                            .is_ok()
+                                    {
+                                        if let Some(voice_entry) = proxies.get("proxy-voice") {
+                                            let v_now = voice_entry.now.as_deref().unwrap_or("");
+                                            if (v_now == "auto-udp" || v_now == leaf)
+                                                && voice_entry.all.iter().any(|a| a == &cand)
+                                            {
+                                                let _ = select_proxy_group(
+                                                    &ctrl_c,
+                                                    "proxy-voice",
+                                                    &cand,
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                        let _ = close_connections_by_chains(
+                                            &ctrl_c,
+                                            &[leaf.as_str()],
+                                        )
+                                        .await;
+                                        push_udp_timeline(
+                                            &sh,
+                                            format!(
+                                                "UDP_FAILOVER: {leaf} -> {cand} (STUN FAIL x{consecutive_stun_fails})"
+                                            ),
+                                        );
+                                        consecutive_stun_fails = 0;
+                                        refresh_clash_resolved_routes(&sh, &ctrl_c).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     udp_active = true;
                 } else if udp_active {
                     push_udp_timeline(&sh, "UDP завершён".to_string());
                     udp_active = false;
                     udp_ticks_active = 0;
+                    consecutive_stun_fails = 0;
                     telemetry_client = None;
                     needs_warmup = true;
                     last_bytes_by_id.clear();
@@ -1209,13 +1292,18 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
     let ctrl_c = ctrl.clone();
     let sh = Arc::clone(shared);
     tokio::spawn(async move {
-        let mut demoted_until: std::collections::HashMap<String, Instant> =
-            std::collections::HashMap::new();
         let mut conn_progress: std::collections::HashMap<String, (u64, Instant)> =
             std::collections::HashMap::new();
         let mut last_128kb_probe: Option<Instant> = None;
         let mut last_health_check: Option<Instant> = None;
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        // Wait for sing-box `urltest` groups to finish their initial probe before watchdog checks,
+        // preventing cold-start group tags from hitting `socks-test`.
+        for _ in 0..12 {
+            if cancel.load(Ordering::Relaxed) || sh.exit_requested.load(Ordering::Relaxed) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         while !cancel.load(Ordering::Relaxed) && !sh.exit_requested.load(Ordering::Relaxed) {
             let now_tick = Instant::now();
             let do_full_health = last_health_check
@@ -1434,7 +1522,7 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                             && ctrl_c.test_socks_port > 0
                         {
                             let now = Instant::now();
-                            demoted_until.retain(|_, exp| *exp > now);
+                            lock_or_recover(&sh.demoted_until).retain(|_, exp| *exp > now);
                             let conns_opt = get_connections(&ctrl_c).await.ok();
                             if let Some(ref conns) = conns_opt {
                                 let live_ids: std::collections::HashSet<&str> =
@@ -1486,13 +1574,12 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                     if sel_entry.now.as_deref() == Some("auto-bypass") {
                                         continue;
                                     }
-                                    // Resolve active leaf node
+                                    // Resolve active leaf node; skip unresolved group tags (e.g.
+                                    // `auto-eu` / `auto-udp` before first urltest completes) because
+                                    // `socks-test` only registers concrete node tags as auth users.
                                     let cur_leaf = resolve_clash_chain(&cur_proxies, sel_name)
                                         .unwrap_or_default();
-                                    if cur_leaf.is_empty()
-                                        || cur_leaf == "direct"
-                                        || cur_leaf == "auto-bypass"
-                                    {
+                                    if cur_leaf.is_empty() || is_clash_group_tag(&cur_leaf) {
                                         continue;
                                     }
                                     let leaf_ok = if let Some(&cached_ok) =
@@ -1590,24 +1677,49 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                     };
 
                                     if !leaf_ok {
-                                        demoted_until.insert(
-                                            cur_leaf.clone(),
-                                            Instant::now() + Duration::from_secs(1800),
-                                        );
-                                        let next_cand = pool
-                                            .iter()
-                                            .find(|t| {
-                                                *t != &cur_leaf
-                                                    && !demoted_until.contains_key(*t)
-                                                    && sel_entry.all.iter().any(|a| a == *t)
-                                            })
-                                            .cloned();
+                                        let next_cand = {
+                                            let mut demoted = lock_or_recover(&sh.demoted_until);
+                                            demoted.insert(
+                                                cur_leaf.clone(),
+                                                Instant::now() + Duration::from_secs(1800),
+                                            );
+                                            pool.iter()
+                                                .find(|t| {
+                                                    *t != &cur_leaf
+                                                        && !is_clash_group_tag(t)
+                                                        && !demoted.contains_key(*t)
+                                                        && sel_entry.all.iter().any(|a| a == *t)
+                                                })
+                                                .cloned()
+                                        };
                                         if let Some(cand) = next_cand {
                                             if probe_proxy_group_delay(&ctrl_c, &cand, 4000).await
                                                 && select_proxy_group(&ctrl_c, sel_name, &cand)
                                                     .await
                                                     .is_ok()
                                             {
+                                                if sel_name == "proxy-udp" {
+                                                    if let Some(voice_entry) =
+                                                        cur_proxies.get("proxy-voice")
+                                                    {
+                                                        let v_now =
+                                                            voice_entry.now.as_deref().unwrap_or("");
+                                                        if (v_now == "auto-udp"
+                                                            || v_now == cur_leaf)
+                                                            && voice_entry
+                                                                .all
+                                                                .iter()
+                                                                .any(|a| a == &cand)
+                                                        {
+                                                            let _ = select_proxy_group(
+                                                                &ctrl_c,
+                                                                "proxy-voice",
+                                                                &cand,
+                                                            )
+                                                            .await;
+                                                        }
+                                                    }
+                                                }
                                                 let _ = close_connections_by_chains(
                                                     &ctrl_c,
                                                     &[cur_leaf.as_str()],
@@ -1639,12 +1751,35 @@ pub fn start_auto_failover_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                             .get(auto_name)
                                             .and_then(|e| e.now.as_deref())
                                             .unwrap_or("");
+                                        let auto_leaf_demoted = lock_or_recover(&sh.demoted_until)
+                                            .contains_key(auto_leaf);
                                         if !has_active_udp
-                                            && !demoted_until.contains_key(auto_leaf)
+                                            && !auto_leaf.is_empty()
+                                            && !auto_leaf_demoted
                                             && select_proxy_group(&ctrl_c, sel_name, auto_name)
                                                 .await
                                                 .is_ok()
                                         {
+                                            if sel_name == "proxy-udp" {
+                                                if let Some(voice_entry) =
+                                                    cur_proxies.get("proxy-voice")
+                                                {
+                                                    if voice_entry.now.as_deref()
+                                                        != Some("auto-udp")
+                                                        && voice_entry
+                                                            .all
+                                                            .iter()
+                                                            .any(|a| a == "auto-udp")
+                                                    {
+                                                        let _ = select_proxy_group(
+                                                            &ctrl_c,
+                                                            "proxy-voice",
+                                                            "auto-udp",
+                                                        )
+                                                        .await;
+                                                    }
+                                                }
+                                            }
                                             refresh_clash_resolved_routes(&sh, &ctrl_c).await;
                                             if let Ok(fresh) = get_proxies_state(&ctrl_c).await {
                                                 cur_proxies = fresh;
@@ -1803,7 +1938,8 @@ pub async fn select_main_node_impl(
         s.selected_main_tag = None;
         s.selected_bypass_tag = None;
         shared.auto_failover_bypass.store(false, Ordering::SeqCst);
-    *lock_or_recover(&shared.bypass_failover_reason) = None;
+        *lock_or_recover(&shared.bypass_failover_reason) = None;
+        lock_or_recover(&shared.demoted_until).clear();
         return save_state(&shared.paths, &s);
     }
 
