@@ -3,6 +3,8 @@ pub mod app_rules;
 pub mod backup;
 pub mod clash_api;
 #[cfg(windows)]
+pub mod coexistence;
+#[cfg(windows)]
 pub mod conflicts;
 pub mod doh_probe;
 pub mod geo_update;

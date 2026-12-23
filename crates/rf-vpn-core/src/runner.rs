@@ -1670,6 +1670,7 @@ fn run_runner_inner(
     };
 
     let run_state = load_state(paths);
+    let local_proxy_only = mode == AppMode::Proxy && !apply_system_proxy && !scan_only;
     let ctrl_info = ControlInfo {
         pid: std::process::id(),
         port: ctrl_srv.port,
@@ -1686,6 +1687,7 @@ fn run_runner_inner(
         clash_port: meta.ports.clash_port,
         clash_secret: meta.clash_secret.clone(),
         mode,
+        local_proxy_only,
         route_policy: meta.route_policy,
         stack: Some(stack),
         tun_mtu: run_state.tun_mtu,
@@ -1740,6 +1742,23 @@ fn run_runner_inner(
         println!("Системный прокси включён: 127.0.0.1:{sysproxy_listen_port}");
     }
 
+    // For standalone CLI runs (`owner_pid == None`), publish coexistence.json directly.
+    // When launched by Ambi.exe (`owner_pid.is_some()`), Ambi.exe owns publishing/cleanup
+    // in the interactive user profile so ui_pid and FQDN updates stay authoritative.
+    let cli_owns_coexistence = !scan_only && owner_pid.is_none();
+    if cli_owns_coexistence {
+        let nodes = crate::store::resolve_nodes_from_state(paths, &run_state)
+            .map(|(n, _)| n)
+            .unwrap_or_default();
+        let tun_has_ipv6 = mode == AppMode::Tun
+            && detect_physical_nic().map(|n| n.has_ipv6).unwrap_or(false);
+        let (ips, eps) = crate::coexistence::resolve_server_endpoints_sync(&nodes);
+        let marker = crate::coexistence::build_ambi_marker(&ctrl_info, None, ips, eps, tun_has_ipv6);
+        if let Err(e) = crate::coexistence::write_ambi_coexistence_marker(&marker) {
+            append_runner_log(paths, &format!("[WARN] coexistence.json: {e}"));
+        }
+    }
+
     if open_ui && !is_elevated() {
         open_url_unelevated(&ui_url);
     }
@@ -1774,6 +1793,12 @@ fn run_runner_inner(
         }
     }
     shutdown_core_children(children);
+    if cli_owns_coexistence {
+        let _ = crate::coexistence::remove_ambi_coexistence_marker_if_owner(
+            Some(ctrl_info.pid),
+            None,
+        );
+    }
     let _ = fs::remove_file(&paths.control_file);
     let _ = fs::remove_file(&paths.singbox_cfg);
     let _ = fs::remove_file(&paths.xray_cfg);
@@ -1842,6 +1867,7 @@ pub fn spawn_tunnel_for_service(
         clash_port: meta.ports.clash_port,
         clash_secret: meta.clash_secret.clone(),
         mode: AppMode::Tun,
+        local_proxy_only: false,
         route_policy: meta.route_policy,
         stack: Some(state.stack),
         tun_mtu: state.tun_mtu,

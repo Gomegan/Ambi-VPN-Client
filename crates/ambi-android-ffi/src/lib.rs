@@ -760,6 +760,7 @@ impl AndroidCore {
                         clash_port: ports.clash_port,
                         clash_secret: clash_secret.clone(),
                         mode: effective_mode,
+                        local_proxy_only: false,
                         route_policy: state.route_policy,
                         stack: Some(state.stack),
                         tun_mtu: state.tun_mtu,

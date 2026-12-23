@@ -47,6 +47,7 @@ const TRAY_UID: u32 = 1;
 pub struct TrayVisualState {
     pub connected: bool,
     pub mode: Option<AppMode>,
+    pub local_proxy_only: bool,
     pub is_bypass: bool,
     pub is_busy: bool,
 }
@@ -58,10 +59,17 @@ fn visual_state_slot() -> &'static Mutex<TrayVisualState> {
     TRAY_VISUAL_STATE.get_or_init(|| Mutex::new(TrayVisualState::default()))
 }
 
-pub fn notify_tray_state(connected: bool, mode: Option<AppMode>, is_bypass: bool, is_busy: bool) {
+pub fn notify_tray_state(
+    connected: bool,
+    mode: Option<AppMode>,
+    local_proxy_only: bool,
+    is_bypass: bool,
+    is_busy: bool,
+) {
     let next = TrayVisualState {
         connected,
         mode,
+        local_proxy_only,
         is_bypass,
         is_busy,
     };
@@ -248,11 +256,13 @@ impl NativeTray {
             } else {
                 self.icon_normal
             };
-            match (vs.mode.unwrap_or(AppMode::Tun), vs.is_bypass) {
-                (AppMode::Tun, true) => (ic, "Ambi — Подключено (Автообход)".to_string()),
-                (AppMode::Tun, false) => (ic, "Ambi — Подключено".to_string()),
-                (AppMode::Proxy, true) => (ic, "Ambi — Proxy (Автообход)".to_string()),
-                (AppMode::Proxy, false) => (ic, "Ambi — Proxy".to_string()),
+            match (vs.mode.unwrap_or(AppMode::Tun), vs.local_proxy_only, vs.is_bypass) {
+                (AppMode::Tun, _, true) => (ic, "Ambi — Подключено (Автообход)".to_string()),
+                (AppMode::Tun, _, false) => (ic, "Ambi — Подключено".to_string()),
+                (AppMode::Proxy, true, true) => (ic, "Ambi — Лок. прокси (Автообход)".to_string()),
+                (AppMode::Proxy, true, false) => (ic, "Ambi — Локальный прокси".to_string()),
+                (AppMode::Proxy, false, true) => (ic, "Ambi — Proxy (Автообход)".to_string()),
+                (AppMode::Proxy, false, false) => (ic, "Ambi — Proxy".to_string()),
             }
         } else {
             (self.icon_off, "Ambi — Отключено".to_string())
@@ -286,11 +296,13 @@ impl NativeTray {
         let status_label = if is_busy {
             "Статус: Переключение…".to_string()
         } else if let Some(c) = &ctrl {
-            match (c.mode, is_bypass) {
-                (AppMode::Tun, true) => "Статус: TUN (Автообход)".to_string(),
-                (AppMode::Tun, false) => "Статус: TUN".to_string(),
-                (AppMode::Proxy, true) => "Статус: Proxy (Автообход)".to_string(),
-                (AppMode::Proxy, false) => "Статус: Proxy".to_string(),
+            match (c.mode, c.local_proxy_only, is_bypass) {
+                (AppMode::Tun, _, true) => "Статус: TUN (Автообход)".to_string(),
+                (AppMode::Tun, _, false) => "Статус: TUN".to_string(),
+                (AppMode::Proxy, true, true) => "Статус: Лок. прокси (Автообход)".to_string(),
+                (AppMode::Proxy, true, false) => "Статус: Локальный прокси".to_string(),
+                (AppMode::Proxy, false, true) => "Статус: Proxy (Автообход)".to_string(),
+                (AppMode::Proxy, false, false) => "Статус: Proxy".to_string(),
             }
         } else {
             "Статус: Отключено".to_string()
@@ -305,11 +317,20 @@ impl NativeTray {
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
             let tun_enabled = !is_busy && ctrl.as_ref().map(|c| c.mode != AppMode::Tun).unwrap_or(true);
-            let proxy_enabled = !is_busy && ctrl.as_ref().map(|c| c.mode != AppMode::Proxy).unwrap_or(true);
+            let proxy_enabled = !is_busy
+                && ctrl
+                    .as_ref()
+                    .map(|c| c.mode != AppMode::Proxy || c.local_proxy_only != st.local_proxy_only)
+                    .unwrap_or(true);
             let stop_enabled = !is_busy && ctrl.is_some();
+            let proxy_menu_label = if st.local_proxy_only {
+                "Подключить (Локальный прокси)"
+            } else {
+                "Подключить (System Proxy)"
+            };
 
             append_item(hmenu, ID_TUN, "Подключить (TUN)", tun_enabled, false);
-            append_item(hmenu, ID_PROXY, "Подключить (System Proxy)", proxy_enabled, false);
+            append_item(hmenu, ID_PROXY, proxy_menu_label, proxy_enabled, false);
             append_item(hmenu, ID_STOP, "Отключить VPN", stop_enabled, false);
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
@@ -574,6 +595,7 @@ where
                 *g = TrayVisualState {
                     connected: init_ctrl.is_some(),
                     mode: init_ctrl.as_ref().map(|c| c.mode),
+                    local_proxy_only: init_ctrl.as_ref().is_some_and(|c| c.local_proxy_only),
                     is_bypass: init_failover || init_scenario == TrafficScenario::Bypass,
                     is_busy: init_busy,
                 };

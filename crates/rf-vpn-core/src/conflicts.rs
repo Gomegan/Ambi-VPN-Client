@@ -279,6 +279,7 @@ pub struct SystemConflictSnapshot {
     pub system_proxy_server: String,
     pub ambi_own_proxy_server: Option<String>,
     pub ambi_bin_root: String,
+    pub kordon_coexistence_compatible: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -545,10 +546,16 @@ pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictRepor
             .iter()
             .find(|s| s.exes.contains(&exe_low.as_str()))
         {
+            if snapshot.kordon_coexistence_compatible && exe_low == "winws2.exe" {
+                continue;
+            }
             let acc = ensure_family(&mut families, spec.family, spec.kind, spec.title);
             push_unique_detail(&mut acc.details, format!("процесс {}", proc_info.exe_name));
             acc.processes.insert(exe_low);
             for svc in spec.services {
+                if snapshot.kordon_coexistence_compatible && is_driver_service(svc) {
+                    continue;
+                }
                 acc.services.insert((*svc).to_string());
             }
             acc.stop_foreign_vpn_cores |= spec.stop_foreign_cores;
@@ -585,8 +592,10 @@ pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictRepor
             );
             push_unique_detail(&mut acc.details, format!("служба {canon}"));
             acc.services.insert(canon.to_string());
-            acc.services.insert("WinDivert".to_string());
-            acc.services.insert("WinDivert14".to_string());
+            if !snapshot.kordon_coexistence_compatible {
+                acc.services.insert("WinDivert".to_string());
+                acc.services.insert("WinDivert14".to_string());
+            }
         } else if canon.eq_ignore_ascii_case("goodbyedpi") {
             let acc = ensure_family(
                 &mut families,
@@ -596,9 +605,14 @@ pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictRepor
             );
             push_unique_detail(&mut acc.details, format!("служба {canon}"));
             acc.services.insert(canon.to_string());
-            acc.services.insert("WinDivert".to_string());
-            acc.services.insert("WinDivert14".to_string());
+            if !snapshot.kordon_coexistence_compatible {
+                acc.services.insert("WinDivert".to_string());
+                acc.services.insert("WinDivert14".to_string());
+            }
         } else if is_driver_service(canon) {
+            if snapshot.kordon_coexistence_compatible {
+                continue;
+            }
             if let Some(acc) = families.get_mut(&FamilyKey::Zapret) {
                 push_unique_detail(&mut acc.details, format!("драйвер {canon}"));
                 acc.services.insert(canon.to_string());
@@ -796,6 +810,8 @@ pub fn detect_tun_conflicts(paths: &Paths) -> ConflictReport {
         .filter(|c| c.system_proxy_applied)
         .map(|c| format!("127.0.0.1:{}", c.sysproxy_port.unwrap_or(c.mixed_port)));
 
+    let kordon_coexistence_compatible = crate::coexistence::read_verified_kordon_coexistence().is_some();
+
     let snapshot = SystemConflictSnapshot {
         adapters,
         processes,
@@ -804,6 +820,7 @@ pub fn detect_tun_conflicts(paths: &Paths) -> ConflictReport {
         system_proxy_server,
         ambi_own_proxy_server,
         ambi_bin_root: paths.bin_root.to_string_lossy().into_owned(),
+        kordon_coexistence_compatible,
     };
     analyze_tun_conflicts(&snapshot)
 }
@@ -1145,6 +1162,7 @@ mod tests {
             system_proxy_server: "127.0.0.1:10809".to_string(),
             ambi_own_proxy_server: Some("127.0.0.1:17808".to_string()),
             ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
+            kordon_coexistence_compatible: false,
         };
 
         let report = analyze_tun_conflicts(&snap);
@@ -1193,6 +1211,7 @@ mod tests {
             system_proxy_server: String::new(),
             ambi_own_proxy_server: None,
             ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
+            kordon_coexistence_compatible: false,
         };
 
         let report = analyze_tun_conflicts(&snap);
@@ -1223,6 +1242,7 @@ mod tests {
             system_proxy_server: String::new(),
             ambi_own_proxy_server: None,
             ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
+            kordon_coexistence_compatible: false,
         };
 
         let report = analyze_tun_conflicts(&snap);
@@ -1242,6 +1262,7 @@ mod tests {
             system_proxy_server: String::new(),
             ambi_own_proxy_server: None,
             ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
+            kordon_coexistence_compatible: false,
         };
 
         let report = analyze_tun_conflicts(&snap);
@@ -1297,6 +1318,7 @@ mod tests {
             system_proxy_server: String::new(),
             ambi_own_proxy_server: None,
             ambi_bin_root: r"C:\Program Files\Ambi\".to_string(),
+            kordon_coexistence_compatible: false,
         };
 
         let report = analyze_tun_conflicts(&snap);
@@ -1308,5 +1330,90 @@ mod tests {
             plan.processes.contains(&"happd.exe".to_string()),
             "deferred happd.exe must attach even when enumerated before Happ.exe"
         );
+    }
+
+    #[test]
+    fn unverified_winws2_and_windivert_still_trigger_conflict() {
+        let snap = SystemConflictSnapshot {
+            adapters: vec![],
+            processes: vec![RunningProcessSnapshot {
+                pid: 401,
+                exe_name: "winws2.exe".to_string(),
+                exe_path: Some(r"C:\Kordon\winws2.exe".to_string()),
+            }],
+            running_services: vec!["WinDivert14".to_string()],
+            system_proxy_enabled: false,
+            system_proxy_server: String::new(),
+            ambi_own_proxy_server: None,
+            ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
+            kordon_coexistence_compatible: false,
+        };
+
+        let report = analyze_tun_conflicts(&snap);
+        assert_eq!(report.items.len(), 1);
+        let plan = report.to_resolve_plan();
+        assert!(plan.processes.contains(&"winws2.exe".to_string()));
+        assert!(plan.services.contains(&"WinDivert14".to_string()));
+    }
+
+    #[test]
+    fn verified_kordon_suppresses_winws2_and_windivert_but_keeps_goodbyedpi_and_legacy_zapret() {
+        // Compatible Kordon alone -> zero conflicts
+        let clean_snap = SystemConflictSnapshot {
+            adapters: vec![],
+            processes: vec![RunningProcessSnapshot {
+                pid: 501,
+                exe_name: "winws2.exe".to_string(),
+                exe_path: Some(r"C:\Kordon\winws2.exe".to_string()),
+            }],
+            running_services: vec!["WinDivert".to_string(), "WinDivert14".to_string()],
+            system_proxy_enabled: false,
+            system_proxy_server: String::new(),
+            ambi_own_proxy_server: None,
+            ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
+            kordon_coexistence_compatible: true,
+        };
+        assert!(analyze_tun_conflicts(&clean_snap).is_empty());
+
+        // Compatible Kordon + GoodbyeDPI + legacy winws.exe -> flags both, does NOT stop WinDivert
+        let mixed_snap = SystemConflictSnapshot {
+            adapters: vec![],
+            processes: vec![
+                RunningProcessSnapshot {
+                    pid: 501,
+                    exe_name: "winws2.exe".to_string(),
+                    exe_path: Some(r"C:\Kordon\winws2.exe".to_string()),
+                },
+                RunningProcessSnapshot {
+                    pid: 502,
+                    exe_name: "winws.exe".to_string(),
+                    exe_path: Some(r"C:\zapret\winws.exe".to_string()),
+                },
+                RunningProcessSnapshot {
+                    pid: 503,
+                    exe_name: "goodbyedpi.exe".to_string(),
+                    exe_path: Some(r"C:\gdpi\goodbyedpi.exe".to_string()),
+                },
+            ],
+            running_services: vec![
+                "WinDivert".to_string(),
+                "WinDivert14".to_string(),
+                "zapret".to_string(),
+            ],
+            system_proxy_enabled: false,
+            system_proxy_server: String::new(),
+            ambi_own_proxy_server: None,
+            ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
+            kordon_coexistence_compatible: true,
+        };
+        let report = analyze_tun_conflicts(&mixed_snap);
+        assert_eq!(report.items.len(), 2);
+        let plan = report.to_resolve_plan();
+        assert!(plan.processes.contains(&"winws.exe".to_string()));
+        assert!(plan.processes.contains(&"goodbyedpi.exe".to_string()));
+        assert!(!plan.processes.contains(&"winws2.exe".to_string()));
+        assert!(plan.services.contains(&"zapret".to_string()));
+        assert!(!plan.services.contains(&"WinDivert".to_string()));
+        assert!(!plan.services.contains(&"WinDivert14".to_string()));
     }
 }

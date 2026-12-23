@@ -13,7 +13,8 @@ use controller::{
     add_app_rule_exe_impl, add_app_rule_folder_impl, add_domain_rule_impl,
     add_subscription_impl, apply_app_preset_impl, apply_backup_impl,
     auto_refresh_due_subscriptions_impl, build_snapshot, check_desktop_update_async,
-    check_live_control, check_tun_conflicts_async, connect_vpn, delete_app_rule_impl,
+    check_live_control, check_tun_conflicts_async, connect_vpn, connect_vpn_profile,
+    delete_app_rule_impl,
     delete_subscription_impl, disconnect_vpn, download_and_launch_desktop_update,
     ensure_traffic_and_failover, export_backup_to_file_impl, list_running_processes_async,
     load_and_validate_backup_file, lock_or_recover, open_data_dir_impl,
@@ -24,8 +25,9 @@ use controller::{
     select_ai_node_impl, select_main_node_impl, set_allow_insecure_tls_impl,
     set_auto_connect_on_launch_impl, set_auto_update_subscriptions_impl, set_autostart_impl,
     set_device_hwid_impl, set_direct_dns_impl, set_force_tls_fragment_impl,
-    set_minimize_to_tray_impl, set_mode_impl, set_node_role_impl, set_route_policy_impl,
-    set_stack_impl, set_sub_update_interval_hours_impl, set_tun_mtu_impl, start_ping_scan_impl,
+    set_minimize_to_tray_impl, set_mode_profile_impl, set_node_role_impl, set_route_policy_impl,
+    set_stack_impl, set_sub_update_interval_hours_impl, set_tun_mtu_impl,
+    spawn_coexistence_marker_refresh, start_ping_scan_impl,
     start_primary_scan_impl, start_reserve_scan_impl, start_single_speed_test_impl,
     stop_all_watchers, stop_scan_impl, toggle_app_rule_impl, try_classify_clipboard_subscription,
     uninstall_ambi_impl, update_rf_geo_databases_impl, update_subscription_settings_impl,
@@ -38,9 +40,10 @@ use platform::{
     acquire_single_instance, apply_win32_chrome_to_tao_window, extract_deeplink_from_args,
     install_panic_hook, SingleInstanceGuard,
 };
+use rf_vpn_core::coexistence::remove_ambi_coexistence_marker_if_owner;
 use rf_vpn_core::conflicts::ConflictReport;
 use rf_vpn_core::models::{AppMode, RoleOverride, RoutePolicy, TrafficScenario, TunStack};
-use rf_vpn_core::runner::{cleanup_orphan_system_proxy, stop_active, Paths};
+use rf_vpn_core::runner::{cleanup_orphan_system_proxy, read_active_control, stop_active, Paths};
 use rf_vpn_core::scanner::ScannerManager;
 use rf_vpn_core::store::load_state;
 use rf_vpn_core::subscriptions::resolve_subscription_input;
@@ -111,6 +114,7 @@ async fn refresh_and_build_snapshot(shared: Arc<SharedApp>) -> AppSnapshot {
     notify_tray_state(
         snap.connected,
         snap.active_mode,
+        snap.active_local_proxy_only,
         snap.auto_failover_bypass || snap.active_scenario == TrafficScenario::Bypass,
         snap.busy,
     );
@@ -362,12 +366,17 @@ fn create_main_window(
     Ok(ActiveWindow { window, webview })
 }
 
-fn parse_mode_str(s: Option<&str>) -> Option<AppMode> {
+fn parse_mode_profile_str(s: Option<&str>) -> Option<(AppMode, Option<bool>)> {
     match s?.trim().to_ascii_lowercase().as_str() {
-        "tun" => Some(AppMode::Tun),
-        "proxy" => Some(AppMode::Proxy),
+        "tun" => Some((AppMode::Tun, None)),
+        "proxy" | "sysproxy" => Some((AppMode::Proxy, Some(false))),
+        "proxy_only" | "local_proxy" => Some((AppMode::Proxy, Some(true))),
         _ => None,
     }
+}
+
+fn parse_mode_str(s: Option<&str>) -> Option<AppMode> {
+    parse_mode_profile_str(s).map(|(m, _)| m)
 }
 
 fn parse_stack_str(s: Option<&str>) -> Option<TunStack> {
@@ -451,17 +460,19 @@ async fn dispatch_ipc(
         }
 
         "connect" => {
-            let mode = parse_mode_str(p.get("mode").and_then(|v| v.as_str())).unwrap_or_else(|| {
-                let _g = shared.lock_state();
-                load_state(&shared.paths).mode
-            });
+            let (mode, lp_opt) = parse_mode_profile_str(p.get("mode").and_then(|v| v.as_str()))
+                .unwrap_or_else(|| {
+                    let _g = shared.lock_state();
+                    let s = load_state(&shared.paths);
+                    (s.mode, Some(s.local_proxy_only))
+                });
             if mode == AppMode::Tun {
                 let report = check_tun_conflicts_async(Arc::clone(&shared)).await;
                 if !report.is_empty() {
                     return Ok(json!({ "conflicts": report, "mode": mode }));
                 }
             }
-            let r = connect_vpn(Arc::clone(&shared), Some(mode)).await;
+            let r = connect_vpn_profile(Arc::clone(&shared), Some(mode), lp_opt).await;
             push_snapshot_bg(shared, proxy.clone());
             r.map(|_| json!({ "connected": true }))
         }
@@ -492,19 +503,21 @@ async fn dispatch_ipc(
         }
 
         "reconnect" | "reconnect_tun" => {
-            let mode = parse_mode_str(p.get("mode").and_then(|v| v.as_str())).unwrap_or_else(|| {
-                let _g = shared.lock_state();
-                load_state(&shared.paths).mode
-            });
+            let (mode, lp_opt) = parse_mode_profile_str(p.get("mode").and_then(|v| v.as_str()))
+                .unwrap_or_else(|| {
+                    let _g = shared.lock_state();
+                    let s = load_state(&shared.paths);
+                    (s.mode, Some(s.local_proxy_only))
+                });
             if mode == AppMode::Tun {
                 let report = check_tun_conflicts_async(Arc::clone(&shared)).await;
                 if !report.is_empty() {
                     return Ok(json!({ "conflicts": report, "mode": mode }));
                 }
             }
-            // Perform atomic stop + restart inside `connect_vpn` under a single `busy` lock
+            // Perform atomic stop + restart inside `connect_vpn_profile` under a single `busy` lock
             // so disconnect errors or races cannot leave the user silently disconnected.
-            let r = connect_vpn(Arc::clone(&shared), Some(mode)).await;
+            let r = connect_vpn_profile(Arc::clone(&shared), Some(mode), lp_opt).await;
             push_snapshot_bg(shared, proxy.clone());
             r.map(|_| json!({ "connected": true }))
         }
@@ -795,10 +808,11 @@ async fn dispatch_ipc(
         }
 
         "set_mode" => {
-            let Some(m) = parse_mode_str(p.get("mode").and_then(|v| v.as_str())) else {
+            let Some((m, lp_opt)) = parse_mode_profile_str(p.get("mode").and_then(|v| v.as_str()))
+            else {
                 return Err("Некорректный режим".into());
             };
-            let r = set_mode_impl(&shared, m);
+            let r = set_mode_profile_impl(&shared, m, lp_opt);
             push_snapshot_bg(shared, proxy.clone());
             r.map(|_| Value::Null)
         }
@@ -1215,6 +1229,7 @@ fn main() {
             if last_connected {
                 if let Some(ctrl) = check_live_control(&sh_mon.paths) {
                     ensure_traffic_and_failover(&sh_mon, &ctrl);
+                    spawn_coexistence_marker_refresh(Arc::clone(&sh_mon), Some(ctrl.pid));
                 }
             }
             let mut ticks: u64 = 0;
@@ -1244,12 +1259,13 @@ fn main() {
                         let st_mode = {
                             let _g = sh_mon.lock_state();
                             let st = load_state(&sh_mon.paths);
-                            (st.mode, st.active_scenario)
+                            (st.mode, st.local_proxy_only, st.active_scenario)
                         };
                         notify_tray_state(
                             last_connected,
                             last_connected.then_some(st_mode.0),
-                            failover_now || st_mode.1 == TrafficScenario::Bypass,
+                            st_mode.1,
+                            failover_now || st_mode.2 == TrafficScenario::Bypass,
                             busy_now,
                         );
                     }
@@ -1371,7 +1387,12 @@ fn main() {
                 } else {
                     shared.exit_requested.store(true, Ordering::SeqCst);
                     stop_traffic_watcher(&shared);
+                    let prev_pid = read_active_control(&shared.paths).map(|c| c.pid);
                     let _ = stop_active(&shared.paths);
+                    let _ = remove_ambi_coexistence_marker_if_owner(
+                        prev_pid,
+                        Some(std::process::id()),
+                    );
                     WINDOW_VISIBLE_FLAG.store(false, Ordering::SeqCst);
                     WEBVIEW_READY.store(false, Ordering::SeqCst);
                     active_window = None;
@@ -1386,7 +1407,12 @@ fn main() {
             Event::UserEvent(UserEvent::ExitNow) => {
                 shared.exit_requested.store(true, Ordering::SeqCst);
                 stop_traffic_watcher(&shared);
+                let prev_pid = read_active_control(&shared.paths).map(|c| c.pid);
                 let _ = stop_active(&shared.paths);
+                let _ = remove_ambi_coexistence_marker_if_owner(
+                    prev_pid,
+                    Some(std::process::id()),
+                );
                 WINDOW_VISIBLE_FLAG.store(false, Ordering::SeqCst);
                 WEBVIEW_READY.store(false, Ordering::SeqCst);
                 active_window = None;
@@ -1479,7 +1505,12 @@ fn main() {
                 TrayCommand::ExitApp => {
                     shared.exit_requested.store(true, Ordering::SeqCst);
                     stop_traffic_watcher(&shared);
+                    let prev_pid = read_active_control(&shared.paths).map(|c| c.pid);
                     let _ = stop_active(&shared.paths);
+                    let _ = remove_ambi_coexistence_marker_if_owner(
+                        prev_pid,
+                        Some(std::process::id()),
+                    );
                     WINDOW_VISIBLE_FLAG.store(false, Ordering::SeqCst);
                     WEBVIEW_READY.store(false, Ordering::SeqCst);
                     active_window = None;

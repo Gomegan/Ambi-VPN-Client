@@ -283,6 +283,8 @@ pub struct ControlInfo {
     pub clash_port: u16,
     pub clash_secret: String,
     pub mode: AppMode,
+    #[serde(default)]
+    pub local_proxy_only: bool,
     pub route_policy: RoutePolicy,
     #[serde(default)]
     pub stack: Option<TunStack>,
@@ -344,6 +346,8 @@ fn default_sub_update_interval_hours() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppState {
     pub mode: AppMode,
+    #[serde(default)]
+    pub local_proxy_only: bool,
     pub stack: TunStack,
     pub route_policy: RoutePolicy,
     pub direct_dns: String,

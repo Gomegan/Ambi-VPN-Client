@@ -22,6 +22,8 @@ const MAX_BACKUP_SUBS: usize = 50;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupSettings {
     pub mode: AppMode,
+    #[serde(default)]
+    pub local_proxy_only: bool,
     pub stack: TunStack,
     pub route_policy: RoutePolicy,
     pub direct_dns: String,
@@ -134,6 +136,7 @@ pub fn build_backup(
         includes_subscriptions: include_subscriptions,
         settings: BackupSettings {
             mode: state.mode,
+            local_proxy_only: state.local_proxy_only,
             stack: state.stack,
             route_policy: state.route_policy,
             direct_dns: state.direct_dns.clone(),
@@ -522,6 +525,7 @@ pub fn apply_backup(
 
     let mut next_state = state.clone();
     next_state.mode = backup.settings.mode;
+    next_state.local_proxy_only = backup.settings.local_proxy_only;
     next_state.stack = backup.settings.stack;
     next_state.route_policy = backup.settings.route_policy;
     next_state.direct_dns = backup.settings.direct_dns.clone();
@@ -611,6 +615,7 @@ mod tests {
         assert_eq!(st_b.sub_update_interval_hours, 12);
         assert_eq!(st_b.tun_mtu, Some(1380));
         assert!(st_b.force_tls_fragment);
+        assert!(!st_b.local_proxy_only);
         assert_eq!(st_b.subscriptions.len(), 1);
         assert_eq!(st_b.subscriptions[0].id, "sub-keep");
         assert_eq!(st_b.role_overrides.get("node-key-1"), Some(&RoleOverride::AiUs));

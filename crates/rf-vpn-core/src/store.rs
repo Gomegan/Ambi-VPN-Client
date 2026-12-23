@@ -322,6 +322,7 @@ impl Default for AppState {
         let (local_proxy_user, local_proxy_password) = generate_local_proxy_credentials();
         Self {
             mode: AppMode::Tun,
+            local_proxy_only: false,
             stack: TunStack::Gvisor,
             #[cfg(target_os = "android")]
             route_policy: RoutePolicy::VariantB,

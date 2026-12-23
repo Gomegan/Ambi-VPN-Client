@@ -560,6 +560,16 @@
     }
   }
 
+  function effectiveModeKey(useActive = false) {
+    if (!snap) return "tun";
+    const m = useActive ? (snap.active_mode || snap.mode) : snap.mode;
+    if (m === "tun") return "tun";
+    const lp = useActive
+      ? (snap.active_mode ? !!snap.active_local_proxy_only : !!snap.local_proxy_only)
+      : !!snap.local_proxy_only;
+    return lp ? "proxy_only" : "proxy";
+  }
+
   function renderSidebarStatusOnly() {
     if (!snap) return;
     const mState = mascotStateName();
@@ -573,7 +583,8 @@
     else if (snap.connected) dot.classList.add(isBypassActive() ? "is-bypass" : "is-on");
 
     $("sidebar-status").textContent = snap.status_text;
-    const modeLabel = (snap.active_mode || snap.mode) === "tun" ? "TUN" : "Proxy";
+    const mKey = effectiveModeKey(true);
+    const modeLabel = mKey === "tun" ? "TUN" : mKey === "proxy_only" ? "Лок. прокси" : "Proxy";
     const modeEl = $("sidebar-mode");
     if (snap.connected) {
       modeEl.textContent = isBypassActive() ? `${modeLabel} · Автообход` : modeLabel;
@@ -716,7 +727,7 @@
   function renderConnect() {
     if (!snap) return;
     const el = $("tab-connect");
-    const mode = snap.active_mode || snap.mode;
+    const mode = effectiveModeKey(true);
     const rv = computeConnectRouteView();
 
     const mState = mascotStateName();
@@ -743,7 +754,20 @@
     let directColHtml = "";
     const rightColTitle = isVariantA ? "Напрямую" : "Напрямую (исключения)";
 
-    if (mode !== "tun") {
+    if (mode === "proxy_only") {
+      tunnelColHtml = `
+        <div class="traffic-col-text">
+          Программы с прокси
+          <span class="traffic-col-sub">socks5h:// или http:// на 127.0.0.1:${snap.mixed_port || 17808}</span>
+        </div>
+      `;
+      directColHtml = `
+        <div class="traffic-col-text">
+          Всё остальное
+          <span class="traffic-col-sub">напрямую · WinINET и TUN не трогаются</span>
+        </div>
+      `;
+    } else if (mode !== "tun") {
       tunnelColHtml = `
         <div class="traffic-col-text">
           Системный прокси
@@ -882,7 +906,7 @@
       const dirtyText = snap.app_rules_dirty && snap.tunnel_settings_dirty
         ? "Настройки туннеля и список программ изменены — переподключитесь для применения."
         : snap.tunnel_settings_dirty
-          ? "Параметры туннеля (стек / MTU / DNS / фрагментация) изменены — переподключитесь для применения."
+          ? "Параметры подключения (режим / стек / MTU / DNS / фрагментация) изменены — переподключитесь для применения."
           : "Список программ изменён — переподключитесь для применения.";
       html += `
         <div class="alert-banner">
@@ -927,9 +951,10 @@
     const cta = $("btn-connect-cta");
     if (cta) cta.disabled = true;
     try {
-      const res = await rpc("reconnect", { mode: snap.active_mode || snap.mode });
+      const targetMode = effectiveModeKey(false);
+      const res = await rpc("reconnect", { mode: targetMode });
       if (res && res.conflicts) {
-        openConflictModal(res.mode || snap.active_mode || snap.mode, res.report || res.conflicts);
+        openConflictModal(res.mode || targetMode, res.report || res.conflicts);
       }
     } catch (e) {
       showNotice(true, e.message);
@@ -952,9 +977,10 @@
       if (snap.connected) {
         await runAction("disconnect");
       } else {
-        const res = await rpc("connect", { mode: snap.mode });
+        const targetMode = effectiveModeKey(false);
+        const res = await rpc("connect", { mode: targetMode });
         if (res && res.conflicts) {
-          openConflictModal(res.mode || snap.mode, res.report || res.conflicts);
+          openConflictModal(res.mode || targetMode, res.report || res.conflicts);
         }
       }
     } catch (e) {
@@ -1516,10 +1542,15 @@
     const lpPass = snap.local_proxy_password || "";
     const addr = `127.0.0.1:${mixedPort}`;
     const authAddr = lpUser && lpPass ? `${lpUser}:${lpPass}@${addr}` : addr;
+    const socks5hUrl = `socks5h://${authAddr}`;
     const socksUrl = `socks5://${authAddr}`;
     const httpUrl = `http://${authAddr}`;
+    const cfgMode = effectiveModeKey(false);
+    const activeModeKey = effectiveModeKey(true);
     const proxySub = snap.connected && snap.mixed_port
-      ? "Активен сейчас · HTTP и SOCKS5 со случайными логином и паролем"
+      ? (activeModeKey === "proxy_only"
+        ? "Активен сейчас · только локальный HTTP / SOCKS5h (без TUN и WinINET)"
+        : "Активен сейчас · HTTP и SOCKS5 со случайными логином и паролем")
       : "Активируется при подключении · случайные логин и пароль сохраняются";
     const geoDate = snap.geo_rules_updated_at
       ? `Обновлены ${formatDateShort(snap.geo_rules_updated_at)}`
@@ -1550,7 +1581,7 @@
       <div class="page-header"><h1 class="page-title">Настройки</h1></div>
       ${snap.tunnel_settings_dirty ? `
         <div class="alert-banner">
-          <span>Параметры туннеля изменены — переподключитесь, чтобы применить их.</span>
+          <span>Параметры подключения изменены — переподключитесь, чтобы применить их.</span>
           <button id="btn-reconnect-settings" type="button" class="btn btn-sm">Переподключить</button>
         </div>
       ` : ""}
@@ -1627,11 +1658,15 @@
         ${advancedExpanded ? `
         <div class="disclosure-body">
           <div class="panel-list">
-            <div class="panel-row">
-              <div class="row-meta"><div class="row-title">Режим работы</div></div>
+            <div class="panel-row" style="flex-wrap:wrap">
+              <div class="row-meta">
+                <div class="row-title">Режим работы</div>
+                <div class="row-sub">Локальный прокси не создаёт TUN и не меняет системный прокси Windows — удобно рядом с Kordon / Zapret</div>
+              </div>
               <div class="segmented on-surface">
-                <button type="button" class="seg-btn ${snap.mode === "tun" ? "is-active" : ""}" aria-pressed="${snap.mode === "tun"}" data-mode="tun">TUN</button>
-                <button type="button" class="seg-btn ${snap.mode === "proxy" ? "is-active" : ""}" aria-pressed="${snap.mode === "proxy"}" data-mode="proxy">Системный прокси</button>
+                <button type="button" class="seg-btn ${cfgMode === "tun" ? "is-active" : ""}" aria-pressed="${cfgMode === "tun"}" data-mode="tun">TUN</button>
+                <button type="button" class="seg-btn ${cfgMode === "proxy" ? "is-active" : ""}" aria-pressed="${cfgMode === "proxy"}" data-mode="proxy">Системный прокси</button>
+                <button type="button" class="seg-btn ${cfgMode === "proxy_only" ? "is-active" : ""}" aria-pressed="${cfgMode === "proxy_only"}" data-mode="proxy_only">Локальный прокси</button>
               </div>
             </div>
             <div class="panel-row">
@@ -1738,6 +1773,13 @@
                 <div class="flex-row" style="flex-wrap:nowrap;min-width:0">
                   <span class="mono proxy-field-val selectable">${esc(lpPass || "—")}</span>
                   <button type="button" class="btn btn-sm" data-copy="${esc(lpPass)}" data-copy-lbl="Пароль скопирован" ${lpPass ? "" : "disabled"}>Копировать</button>
+                </div>
+              </div>
+              <div class="proxy-field-row">
+                <span style="color:var(--text-secondary);font-size:12px">SOCKS5h (DNS через прокси)</span>
+                <div class="flex-row" style="flex-wrap:nowrap;min-width:0;max-width:65%">
+                  <span class="mono proxy-field-val selectable" title="${esc(socks5hUrl)}">${esc(socks5hUrl)}</span>
+                  <button type="button" class="btn btn-sm" data-copy="${esc(socks5hUrl)}" data-copy-lbl="SOCKS5h-прокси скопирован">Копировать</button>
                 </div>
               </div>
               <div class="proxy-field-row">

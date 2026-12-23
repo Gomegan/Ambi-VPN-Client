@@ -19,6 +19,10 @@ use rf_vpn_core::clash_api::{
     lookup_proxy_delay_ms, probe_proxy_group_delay, probe_proxy_group_delay_ms,
     resolve_clash_chain, select_proxy_group, stream_clash_traffic, TrafficTick,
 };
+use rf_vpn_core::coexistence::{
+    build_ambi_marker, collect_literal_server_endpoints, remove_ambi_coexistence_marker_if_owner,
+    resolve_server_endpoints_async, write_ambi_coexistence_marker,
+};
 use rf_vpn_core::conflicts::{detect_tun_conflicts, resolve_conflicts_system, ConflictReport};
 use rf_vpn_core::geo_update::{read_geo_rules_updated_at, update_rf_geo_databases};
 use rf_vpn_core::ipc::send_control_request;
@@ -132,7 +136,9 @@ pub struct AppSnapshot {
     pub busy: bool,
     pub status_text: String,
     pub mode: AppMode,
+    pub local_proxy_only: bool,
     pub active_mode: Option<AppMode>,
+    pub active_local_proxy_only: bool,
     pub stack: TunStack,
     pub route_policy: RoutePolicy,
     pub active_scenario: TrafficScenario,
@@ -338,7 +344,9 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
         let tun_params_changed = c.mode == AppMode::Tun
             && c.stack.is_some()
             && (c.stack != Some(st.stack) || c.tun_mtu != st.tun_mtu);
-        dns_changed || frag_changed || tun_params_changed
+        let mode_changed = c.mode != st.mode;
+        let proxy_mode_changed = c.mode == AppMode::Proxy && c.local_proxy_only != st.local_proxy_only;
+        mode_changed || dns_changed || frag_changed || tun_params_changed || proxy_mode_changed
     });
     let domain_rules = DomainRulesView {
         direct: read_user_rule_domains(&shared.paths, "direct").unwrap_or_default(),
@@ -360,7 +368,9 @@ pub fn build_snapshot(shared: &SharedApp) -> AppSnapshot {
         busy,
         status_text,
         mode: st.mode,
+        local_proxy_only: st.local_proxy_only,
         active_mode: ctrl.as_ref().map(|c| c.mode),
+        active_local_proxy_only: ctrl.as_ref().is_some_and(|c| c.local_proxy_only),
         stack: st.stack,
         route_policy: st.route_policy,
         active_scenario: st.active_scenario,
@@ -485,8 +495,83 @@ fn validate_bypass_plan_available(
     }
 }
 
+pub fn spawn_coexistence_marker_refresh(
+    shared: Arc<SharedApp>,
+    target_runner_pid: Option<u32>,
+) {
+    tokio::spawn(async move {
+        if shared.exit_requested.load(Ordering::Relaxed) {
+            return;
+        }
+        let paths_c = shared.paths.clone();
+        let Some(ctrl) = tokio::task::spawn_blocking(move || check_live_control(&paths_c))
+            .await
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        if ctrl.scan_only {
+            return;
+        }
+        if let Some(expected) = target_runner_pid {
+            if ctrl.pid != expected {
+                return;
+            }
+        }
+        let st = {
+            let _g = shared.lock_state();
+            load_state(&shared.paths)
+        };
+        let paths_nodes = shared.paths.clone();
+        let nodes = tokio::task::spawn_blocking(move || {
+            resolve_nodes_from_state(&paths_nodes, &st)
+                .map(|(n, _)| n)
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+
+        let (ips, eps) = resolve_server_endpoints_async(&nodes).await;
+        if shared.exit_requested.load(Ordering::Relaxed) {
+            return;
+        }
+        let paths_recheck = shared.paths.clone();
+        let expected_pid = ctrl.pid;
+        let ui_pid = std::process::id();
+        let _ = tokio::task::spawn_blocking(move || {
+            // Re-verify runner is still alive with the same PID before writing so a fast
+            // disconnect during DNS resolution can never resurrect a stale coexistence.json.
+            let Some(live) = check_live_control(&paths_recheck) else {
+                return;
+            };
+            if live.scan_only || live.pid != expected_pid {
+                return;
+            }
+            let tun_has_ipv6 = live.mode == AppMode::Tun
+                && detect_physical_nic().map(|n| n.has_ipv6).unwrap_or(false);
+            let marker = build_ambi_marker(&live, Some(ui_pid), ips, eps, tun_has_ipv6);
+            if let Err(e) = write_ambi_coexistence_marker(&marker) {
+                rf_vpn_core::runner::append_runner_log(
+                    &paths_recheck,
+                    &format!("[WARN] coexistence.json: {e}"),
+                );
+            }
+        })
+        .await;
+    });
+}
+
 pub async fn connect_vpn(shared: Arc<SharedApp>, mode: Option<AppMode>) -> Result<(), String> {
-    connect_vpn_inner(shared, mode, None, false).await
+    connect_vpn_inner(shared, mode, None, None, false).await
+}
+
+pub async fn connect_vpn_profile(
+    shared: Arc<SharedApp>,
+    mode: Option<AppMode>,
+    local_proxy_only: Option<bool>,
+) -> Result<(), String> {
+    connect_vpn_inner(shared, mode, local_proxy_only, None, false).await
 }
 
 pub async fn connect_vpn_with_conflict_plan(
@@ -494,12 +579,13 @@ pub async fn connect_vpn_with_conflict_plan(
     mode: Option<AppMode>,
     resolve_plan_file: Option<std::path::PathBuf>,
 ) -> Result<(), String> {
-    connect_vpn_inner(shared, mode, resolve_plan_file, false).await
+    connect_vpn_inner(shared, mode, None, resolve_plan_file, false).await
 }
 
 async fn connect_vpn_inner(
     shared: Arc<SharedApp>,
     mode: Option<AppMode>,
+    local_proxy_only_override: Option<bool>,
     resolve_plan_file: Option<std::path::PathBuf>,
     preserve_timeline: bool,
 ) -> Result<(), String> {
@@ -515,20 +601,25 @@ async fn connect_vpn_inner(
     shared.invalidate_service_cache();
 
     let sh_block = Arc::clone(&shared);
-    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let res = tokio::task::spawn_blocking(move || -> Result<u32, String> {
         let _guard = BusyGuard(&sh_block.busy);
-        let (st, target_mode) = {
+        let (st, target_mode, nodes) = {
             let _g = sh_block.lock_state();
             let mut s = load_state(&sh_block.paths);
             let m = mode.unwrap_or(s.mode);
             s.mode = m;
+            if let Some(lp) = local_proxy_only_override {
+                if m == AppMode::Proxy {
+                    s.local_proxy_only = lp;
+                }
+            }
             if s.selected_bypass_tag.is_none() {
                 s.active_scenario = TrafficScenario::Normal;
             }
             let (nodes, plan) = compute_plan_for_state(&sh_block.paths, &s)?;
             validate_bypass_plan_available(&nodes, &s, &plan)?;
             save_state(&sh_block.paths, &s)?;
-            (s, m)
+            (s, m, nodes)
         };
         stop_all_watchers(&sh_block);
         *lock_or_recover(&sh_block.adapter_summary_cache) = None;
@@ -539,14 +630,33 @@ async fn connect_vpn_inner(
             stop_active(&sh_block.paths)?;
             std::thread::sleep(Duration::from_millis(200));
         }
-        let _ = start_background_from_state_with_conflict_plan(
+        let apply_system_proxy = !st.local_proxy_only;
+        let ctrl = start_background_from_state_with_conflict_plan(
             &sh_block.paths,
             &st,
             target_mode,
-            true,
+            apply_system_proxy,
             resolve_plan_file.as_deref(),
         )?;
-        Ok(())
+        // Immediately publish a literal-IP coexistence.json so Kordon sees the active mode/port/TUN
+        // even before async FQDN resolution finishes.
+        let tun_has_ipv6 = ctrl.mode == AppMode::Tun
+            && detect_physical_nic().map(|n| n.has_ipv6).unwrap_or(false);
+        let (lit_ips, lit_eps) = collect_literal_server_endpoints(&nodes);
+        let marker = build_ambi_marker(
+            &ctrl,
+            Some(std::process::id()),
+            lit_ips,
+            lit_eps,
+            tun_has_ipv6,
+        );
+        if let Err(e) = write_ambi_coexistence_marker(&marker) {
+            rf_vpn_core::runner::append_runner_log(
+                &sh_block.paths,
+                &format!("[WARN] coexistence.json: {e}"),
+            );
+        }
+        Ok(ctrl.pid)
     })
     .await
     .map_err(|e| format!("Ошибка потока подключения: {e}"))?;
@@ -554,7 +664,13 @@ async fn connect_vpn_inner(
     if let Some(ctrl) = check_live_control(&shared.paths) {
         refresh_clash_resolved_routes(&shared, &ctrl).await;
     }
-    res
+    match res {
+        Ok(runner_pid) => {
+            spawn_coexistence_marker_refresh(Arc::clone(&shared), Some(runner_pid));
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub async fn check_tun_conflicts_async(shared: Arc<SharedApp>) -> ConflictReport {
@@ -665,7 +781,9 @@ pub async fn disconnect_vpn(shared: Arc<SharedApp>) -> Result<(), String> {
     let sh_block = Arc::clone(&shared);
     let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
         let _guard = BusyGuard(&sh_block.busy);
+        let prev_pid = read_active_control(&sh_block.paths).map(|c| c.pid);
         let stop_res = stop_active(&sh_block.paths);
+        let _ = remove_ambi_coexistence_marker_if_owner(prev_pid, Some(std::process::id()));
         *lock_or_recover(&sh_block.resolved_routes) = ResolvedRoutesCache::default();
         stop_all_watchers(&sh_block);
         stop_res
@@ -877,9 +995,14 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                                     );
                                     let sh_reconn = Arc::clone(&sh);
                                     tokio::spawn(async move {
-                                        if let Err(e) =
-                                            connect_vpn_inner(Arc::clone(&sh_reconn), None, None, true)
-                                                .await
+                                        if let Err(e) = connect_vpn_inner(
+                                            Arc::clone(&sh_reconn),
+                                            None,
+                                            None,
+                                            None,
+                                            true,
+                                        )
+                                        .await
                                         {
                                             push_udp_timeline(
                                                 &sh_reconn,
@@ -1921,37 +2044,43 @@ pub async fn refresh_subscription_impl(
     let res =
         fetch_subscription_with_fallback(&resolved.fetch_url, active_proxy.as_ref(), opts).await;
 
-    let _g = shared.lock_state();
-    let mut s = load_state(&shared.paths);
-    let Some(sub) = s.subscriptions.iter_mut().find(|x| x.id == sub_id) else {
-        return Err("Подписка была удалена".to_string());
-    };
-    sub.url = Some(resolved.fetch_url);
-    sub.ua_profile = effective_ua;
-    match res {
-        Ok(fetched) => {
-            if sub.name.trim().is_empty() {
-                if let Some(title) = resolved.suggested_name.or(fetched.profile_title) {
-                    sub.name = title;
+    let save_res = {
+        let _g = shared.lock_state();
+        let mut s = load_state(&shared.paths);
+        let Some(sub) = s.subscriptions.iter_mut().find(|x| x.id == sub_id) else {
+            return Err("Подписка была удалена".to_string());
+        };
+        sub.url = Some(resolved.fetch_url);
+        sub.ua_profile = effective_ua;
+        match res {
+            Ok(fetched) => {
+                if sub.name.trim().is_empty() {
+                    if let Some(title) = resolved.suggested_name.or(fetched.profile_title) {
+                        sub.name = title;
+                    }
                 }
+                sub.raw_content = fetched.raw_content;
+                sub.node_count = fetched.node_count;
+                sub.updated_at = Some(fetched.updated_at);
+                sub.last_via = fetched.via;
+                sub.last_error = None;
+                if fetched.update_interval_hours.is_some() {
+                    sub.update_interval_hours = fetched.update_interval_hours;
+                }
+                apply_refreshed_userinfo(sub, fetched.userinfo);
+                save_state(&shared.paths, &s)
             }
-            sub.raw_content = fetched.raw_content;
-            sub.node_count = fetched.node_count;
-            sub.updated_at = Some(fetched.updated_at);
-            sub.last_via = fetched.via;
-            sub.last_error = None;
-            if fetched.update_interval_hours.is_some() {
-                sub.update_interval_hours = fetched.update_interval_hours;
+            Err(err) => {
+                sub.last_error = Some(err.clone());
+                let _ = save_state(&shared.paths, &s);
+                Err(err)
             }
-            apply_refreshed_userinfo(sub, fetched.userinfo);
-            save_state(&shared.paths, &s)
         }
-        Err(err) => {
-            sub.last_error = Some(err.clone());
-            let _ = save_state(&shared.paths, &s);
-            Err(err)
-        }
+    };
+    if save_res.is_ok() {
+        spawn_coexistence_marker_refresh(Arc::clone(&shared), None);
     }
+    save_res
 }
 
 pub async fn refresh_all_subscriptions_impl(shared: Arc<SharedApp>) -> Result<(), String> {
@@ -2285,10 +2414,19 @@ pub async fn list_running_processes_async() -> Result<Vec<RunningProcessInfo>, S
         .map_err(|e| format!("Ошибка чтения процессов: {e}"))?
 }
 
-pub fn set_mode_impl(shared: &SharedApp, mode: AppMode) -> Result<(), String> {
+pub fn set_mode_profile_impl(
+    shared: &SharedApp,
+    mode: AppMode,
+    local_proxy_only: Option<bool>,
+) -> Result<(), String> {
     let _g = shared.lock_state();
     let mut s = load_state(&shared.paths);
     s.mode = mode;
+    if let Some(lp) = local_proxy_only {
+        if mode == AppMode::Proxy {
+            s.local_proxy_only = lp;
+        }
+    }
     save_state(&shared.paths, &s)
 }
 
