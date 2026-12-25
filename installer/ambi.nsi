@@ -255,16 +255,35 @@ Section "Ambi и служба AmbiService" SecCore
   Pop $0
   System::Call 'kernel32::SetEnvironmentVariableW(w "AMBI_INSTDIR", p 0)'
 
+  ; If upgrading over an existing directory (including one with broken/empty file DACLs),
+  ; restore clean root ACLs + child inheritance BEFORE copying files so overwrites succeed.
+  ${If} ${FileExists} "$INSTDIR\*.*"
+    nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$INSTDIR" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(OI)(CI)RX"'
+    Pop $0
+    nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$INSTDIR\*" /reset /T /C'
+    Pop $0
+  ${EndIf}
+
   SetOutPath "$INSTDIR"
   File /r "${STAGING_DIR}\*.*"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  ; Lock down $INSTDIR ACLs recursively so non-admin users cannot hijack SYSTEM service binaries/DLLs
+  ; Lock down $INSTDIR ACLs cleanly so non-admin users cannot hijack SYSTEM service binaries/DLLs
+  ; while every file still inherits valid ACEs (NEVER combine /T with (OI)(CI) on files: Windows
+  ; icacls strips inheritance via /inheritance:r and silently drops (OI)(CI) grants on files,
+  ; leaving files with empty DACLs!).
   ; SIDs: S-1-5-18 (SYSTEM), S-1-5-32-544 (Administrators), S-1-5-32-545 (Users)
-  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$INSTDIR" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(OI)(CI)RX" /T /C'
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$INSTDIR" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(OI)(CI)RX"'
   Pop $0
   ${If} $0 != 0
     MessageBox MB_OK|MB_ICONSTOP "Не удалось применить защищённые права доступа на $INSTDIR (icacls код $0)." /SD IDOK
-    Abort "icacls failed: $0"
+    Abort "icacls root failed: $0"
+  ${EndIf}
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$INSTDIR\*" /reset /T /C'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_OK|MB_ICONSTOP "Не удалось применить наследование прав доступа в $INSTDIR (icacls /reset код $0)." /SD IDOK
+    Abort "icacls reset failed: $0"
   ${EndIf}
 
   ; Pre-create and lock %ProgramData%\Ambi service-runtime tree before starting AmbiService
@@ -336,8 +355,7 @@ Section "Ambi и служба AmbiService" SecCore
   RMDir /r "$SMPROGRAMS\Ambi"
   CreateShortcut "$SMPROGRAMS\Ambi.lnk" "$INSTDIR\Ambi.exe" "" "$INSTDIR\Ambi.exe" 0
 
-  ; Registry metadata and Uninstaller
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  ; Registry metadata (Uninstall.exe was written before ACL reset so it inherits identical ACLs)
   WriteRegStr HKLM "Software\Ambi" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "Software\Ambi" "Version" "${VERSION}"
 
@@ -456,6 +474,12 @@ Section "Uninstall"
   Delete "$DESKTOP\Ambi.lnk"
   Delete "$SMPROGRAMS\Ambi.lnk"
   RMDir /r "$SMPROGRAMS\Ambi"
+
+  ; Restore clean inheritance on $INSTDIR children first in case an earlier install left broken DACLs
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$INSTDIR" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "*S-1-5-32-545:(OI)(CI)RX"'
+  Pop $0
+  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$INSTDIR\*" /reset /T /C'
+  Pop $0
 
   ; Remove known installed files explicitly instead of blind RMDir /r "$INSTDIR"
   Delete "$INSTDIR\Ambi.exe"
