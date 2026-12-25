@@ -847,12 +847,15 @@ pub fn read_active_control(paths: &Paths) -> Option<ControlInfo> {
     if let Some(info) = read_control_file_if_live(&paths.control_file, false) {
         return Some(info);
     }
-    // Check read-only per-SID service state dir when running under `AmbiService`.
-    if let Some(svc_state_dir) = crate::win_util::current_user_service_state_dir() {
-        let svc_ctrl = svc_state_dir.join("control.json");
-        if svc_ctrl != paths.control_file {
-            if let Some(info) = read_control_file_if_live(&svc_ctrl, true) {
-                return Some(info);
+    // Check read-only per-SID service state dir ONLY for non-portable installs using `AmbiService`
+    // (portable builds and isolated test roots must never attach to the system service's control.json).
+    if !paths.is_portable() {
+        if let Some(svc_state_dir) = crate::win_util::current_user_service_state_dir() {
+            let svc_ctrl = svc_state_dir.join("control.json");
+            if svc_ctrl != paths.control_file {
+                if let Some(info) = read_control_file_if_live(&svc_ctrl, true) {
+                    return Some(info);
+                }
             }
         }
     }
@@ -1694,21 +1697,42 @@ fn run_runner_inner(
                 .as_ref()
                 .map(|n| n.dns_servers.clone())
                 .unwrap_or_default();
-            match LocalDirectDnsServer::start(
+            match LocalDirectDnsServer::start_for_mode(
                 direct_dns_ip,
                 phys_if,
                 &extra_dns,
+                mode == AppMode::Tun,
                 Arc::clone(&stop_flag),
             ) {
-                Ok(srv) => {
+                Ok(Some(srv)) => {
+                    if srv.probe_ready_blocking(Duration::from_millis(1800)) {
+                        append_runner_log(
+                            paths,
+                            &format!(
+                                "[INFO] Локальный резервный DNS-форвардер (dns-direct, {}): 127.0.0.1:{}",
+                                srv.mode_label, srv.port
+                            ),
+                        );
+                        local_dns_srv = Some(srv);
+                    } else {
+                        append_runner_log(
+                            paths,
+                            &format!(
+                                "[WARN] Локальный DNS-форвардер ({}) не ответил на стартовый тест — используется встроенный UDP DNS sing-box ({direct_dns_ip})",
+                                srv.mode_label
+                            ),
+                        );
+                        srv.request_stop();
+                        drop(srv);
+                    }
+                }
+                Ok(None) => {
                     append_runner_log(
                         paths,
                         &format!(
-                            "[INFO] Локальный резервный DNS-форвардер (dns-direct): 127.0.0.1:{}",
-                            srv.port
+                            "[INFO] Пользовательский прямой DNS ({direct_dns_ip}) в режиме TUN обслуживается напрямую через sing-box"
                         ),
                     );
-                    local_dns_srv = Some(srv);
                 }
                 Err(e) => {
                     append_runner_log(
@@ -1957,21 +1981,44 @@ pub fn spawn_tunnel_for_service(
     } else {
         state.direct_dns.trim()
     };
-    let local_dns_srv = match LocalDirectDnsServer::start(
+    let local_dns_srv = match LocalDirectDnsServer::start_for_mode(
         direct_dns_ip,
         phys_if,
         &extra_dns,
+        true,
         Arc::clone(&stop_flag),
     ) {
-        Ok(srv) => {
+        Ok(Some(srv)) => {
+            if srv.probe_ready_blocking(Duration::from_millis(1800)) {
+                append_runner_log(
+                    paths,
+                    &format!(
+                        "[INFO] Локальный резервный DNS-форвардер (dns-direct, {}): 127.0.0.1:{}",
+                        srv.mode_label, srv.port
+                    ),
+                );
+                Some(srv)
+            } else {
+                append_runner_log(
+                    paths,
+                    &format!(
+                        "[WARN] Локальный DNS-форвардер ({}) не ответил на стартовый тест — используется встроенный UDP DNS sing-box ({direct_dns_ip})",
+                        srv.mode_label
+                    ),
+                );
+                srv.request_stop();
+                drop(srv);
+                None
+            }
+        }
+        Ok(None) => {
             append_runner_log(
                 paths,
                 &format!(
-                    "[INFO] Локальный резервный DNS-форвардер (dns-direct): 127.0.0.1:{}",
-                    srv.port
+                    "[INFO] Пользовательский прямой DNS ({direct_dns_ip}) в режиме TUN обслуживается напрямую через sing-box"
                 ),
             );
-            Some(srv)
+            None
         }
         Err(e) => {
             append_runner_log(

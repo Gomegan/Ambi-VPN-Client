@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY, GENERIC_READ,
-    GENERIC_WRITE, WAIT_OBJECT_0,
+    GetLastError, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY,
+    GENERIC_READ, GENERIC_WRITE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
@@ -169,9 +169,85 @@ pub fn validate_service_data_dir(raw: &str) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
+#[derive(Debug)]
 pub enum PipeCallError {
     Unavailable,
     Failed(String),
+}
+
+fn read_pipe_response_overlapped(
+    handle: windows::Win32::Foundation::HANDLE,
+    io_event: windows::Win32::Foundation::HANDLE,
+    deadline: Instant,
+) -> Result<Vec<u8>, PipeCallError> {
+    let mut resp_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    loop {
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        if rem_ms == 0 {
+            return Err(PipeCallError::Failed(
+                "Таймаут ожидания ответа от AmbiService".to_string(),
+            ));
+        }
+        unsafe {
+            let _ = ResetEvent(io_event);
+        }
+        let mut ov = OVERLAPPED {
+            hEvent: io_event,
+            ..Default::default()
+        };
+        let mut read_bytes = 0u32;
+        let ok = unsafe { ReadFile(handle, Some(&mut chunk), Some(&mut read_bytes), Some(&mut ov)) };
+        match ok {
+            Ok(()) => {
+                if read_bytes == 0 {
+                    break;
+                }
+                resp_buf.extend_from_slice(&chunk[..read_bytes as usize]);
+                if resp_buf.contains(&b'\n') || resp_buf.len() >= MAX_IPC_LINE_BYTES {
+                    break;
+                }
+            }
+            Err(_) => {
+                let code = unsafe { GetLastError() };
+                if code == ERROR_MORE_DATA {
+                    if read_bytes > 0 {
+                        resp_buf.extend_from_slice(&chunk[..read_bytes as usize]);
+                        if resp_buf.contains(&b'\n') || resp_buf.len() >= MAX_IPC_LINE_BYTES {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if code != ERROR_IO_PENDING {
+                    break;
+                }
+                let wait = unsafe { WaitForSingleObject(io_event, rem_ms) };
+                if wait == WAIT_OBJECT_0 {
+                    let res = unsafe { GetOverlappedResult(handle, &ov, &mut read_bytes, false) };
+                    let more = res.is_err() && unsafe { GetLastError() } == ERROR_MORE_DATA;
+                    if (res.is_err() && !more) || read_bytes == 0 {
+                        break;
+                    }
+                    resp_buf.extend_from_slice(&chunk[..read_bytes as usize]);
+                    if resp_buf.contains(&b'\n') || resp_buf.len() >= MAX_IPC_LINE_BYTES {
+                        break;
+                    }
+                } else {
+                    unsafe {
+                        let _ = CancelIoEx(handle, Some(&ov));
+                        let _ = GetOverlappedResult(handle, &ov, &mut read_bytes, true);
+                    }
+                    return Err(PipeCallError::Failed(
+                        "Таймаут ожидания ответа от AmbiService".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(resp_buf)
 }
 
 pub enum ServiceStartOutcome {
@@ -312,65 +388,10 @@ fn send_service_request_inner(
         }
     }
 
-    let mut resp_buf: Vec<u8> = Vec::with_capacity(2048);
-    let mut chunk = [0u8; 1024];
-    loop {
-        let rem_ms = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis() as u32;
-        if rem_ms == 0 {
-            return Err(PipeCallError::Failed(
-                "Таймаут ожидания ответа от AmbiService".to_string(),
-            ));
-        }
-        unsafe {
-            let _ = ResetEvent(io_event.0);
-        }
-        let mut ov = OVERLAPPED {
-            hEvent: io_event.0,
-            ..Default::default()
-        };
-        let mut read_bytes = 0u32;
-        let ok = unsafe { ReadFile(handle.0, Some(&mut chunk), Some(&mut read_bytes), Some(&mut ov)) };
-        match ok {
-            Ok(()) => {
-                if read_bytes == 0 {
-                    break;
-                }
-                resp_buf.extend_from_slice(&chunk[..read_bytes as usize]);
-                if resp_buf.contains(&b'\n') || resp_buf.len() >= MAX_IPC_LINE_BYTES {
-                    break;
-                }
-            }
-            Err(_) => {
-                let code = unsafe { GetLastError() };
-                if code != ERROR_IO_PENDING {
-                    break;
-                }
-                let wait = unsafe { WaitForSingleObject(io_event.0, rem_ms) };
-                if wait == WAIT_OBJECT_0 {
-                    let done = unsafe {
-                        GetOverlappedResult(handle.0, &ov, &mut read_bytes, false).is_ok()
-                    };
-                    if !done || read_bytes == 0 {
-                        break;
-                    }
-                    resp_buf.extend_from_slice(&chunk[..read_bytes as usize]);
-                    if resp_buf.contains(&b'\n') || resp_buf.len() >= MAX_IPC_LINE_BYTES {
-                        break;
-                    }
-                } else {
-                    unsafe {
-                        let _ = CancelIoEx(handle.0, Some(&ov));
-                        let _ = GetOverlappedResult(handle.0, &ov, &mut read_bytes, true);
-                    }
-                    return Err(PipeCallError::Failed(
-                        "Таймаут ожидания ответа от AmbiService".to_string(),
-                    ));
-                }
-            }
-        }
-    }
+    let resp_buf = read_pipe_response_overlapped(handle.0, io_event.0, deadline)?;
+    // Close client handle immediately after reading full line so the server worker observing
+    // client EOF releases the pipe instance without waiting for its drain timeout.
+    drop(handle);
 
     let line = String::from_utf8_lossy(&resp_buf);
     let trimmed = line.trim();
@@ -653,5 +674,120 @@ mod tests {
         assert!(res_raw.contains(r#""cmd":"resolve_conflicts""#));
         let res_parsed: ServiceRequest = serde_json::from_str(&res_raw).unwrap();
         assert_eq!(res_parsed, res_req);
+    }
+
+    #[test]
+    fn overlapped_pipe_read_preserves_large_multi_kb_response_without_truncation() {
+        use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows::Win32::System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        };
+
+        let pipe_name = format!(
+            r"\\.\pipe\AmbiServiceTestPipe_{}_{}",
+            std::process::id(),
+            crate::singbox_gen::random_hex(4)
+        );
+        let pipe_w = to_wide_null(&pipe_name);
+        let large_tags: Vec<String> = (0..60)
+            .map(|i| format!("EU-Country-Long-Node-Tag-Example-{i:03}"))
+            .collect();
+        let expected_resp = ServiceResponse {
+            ok: true,
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            protocol_version: Some(AMBI_SERVICE_PROTOCOL_VERSION),
+            running: true,
+            control: Some(ControlInfo {
+                pid: 12345,
+                port: 50000,
+                token: "a".repeat(64),
+                mixed_port: 17808,
+                local_proxy_user: "user1234".into(),
+                local_proxy_password: "pass1234567890".into(),
+                sysproxy_port: None,
+                test_socks_port: 17899,
+                test_socks_password: "t".repeat(24),
+                telemetry_socks_port: 17900,
+                telemetry_socks_user: "tel12345".into(),
+                telemetry_socks_password: "p".repeat(24),
+                clash_port: 19097,
+                clash_secret: "s".repeat(32),
+                mode: AppMode::Tun,
+                local_proxy_only: false,
+                route_policy: crate::models::RoutePolicy::VariantA,
+                stack: Some(TunStack::System),
+                tun_mtu: Some(1400),
+                force_tls_fragment: Some(false),
+                allow_insecure_tls: Some(false),
+                role_overrides_hash: Some("deadbeefcafebabe".into()),
+                direct_dns: Some("77.88.8.8".into()),
+                elevated: true,
+                has_xray_bridge: true,
+                system_proxy_applied: false,
+                active_node_tags: large_tags,
+                app_rules_hash: Some("0123456789abcdef".into()),
+                managed_by_service: true,
+                scan_only: false,
+            }),
+            resolve_result: None,
+            error: None,
+        };
+        let mut wire = serde_json::to_vec(&expected_resp).unwrap();
+        assert!(wire.len() > 2500, "test payload must exceed 1024B");
+        wire.push(b'\n');
+
+        for _ in 0..20 {
+            let srv = OwnedHandle(unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(pipe_w.as_ptr()),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    4,
+                    16384,
+                    16384,
+                    2000,
+                    None,
+                )
+            });
+            assert!(!srv.0.is_invalid());
+            let wire_c = wire.clone();
+            let srv_raw = srv.0 .0 as isize;
+            std::mem::forget(srv);
+            let server_thread = std::thread::spawn(move || {
+                let h = OwnedHandle(windows::Win32::Foundation::HANDLE(
+                    srv_raw as *mut std::ffi::c_void,
+                ));
+                let _ = unsafe { ConnectNamedPipe(h.0, None) };
+                let mut written = 0u32;
+                let _ = unsafe { WriteFile(h.0, Some(&wire_c), Some(&mut written), None) };
+                // Drop handle cleanly (CloseHandle) WITHOUT DisconnectNamedPipe so unread bytes stay readable!
+                drop(h);
+            });
+
+            let client = OwnedHandle(unsafe {
+                CreateFileW(
+                    PCWSTR(pipe_w.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    None,
+                )
+                .expect("open test pipe")
+            });
+            let ev = OwnedHandle(unsafe { CreateEventW(None, true, false, None).unwrap() });
+            let got = read_pipe_response_overlapped(
+                client.0,
+                ev.0,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .expect("read large response");
+            drop(client);
+            server_thread.join().unwrap();
+            let parsed: ServiceResponse =
+                serde_json::from_slice(got.trim_ascii_end()).expect("full JSON must parse");
+            assert_eq!(parsed.control.unwrap().active_node_tags.len(), 60);
+        }
     }
 }

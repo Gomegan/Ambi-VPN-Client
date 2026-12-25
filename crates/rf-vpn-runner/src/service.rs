@@ -761,9 +761,9 @@ fn serve_pipe_client(rt: &ServiceRuntime, hpipe: HANDLE, io_event: HANDLE) {
             if let Ok(mut out) = serde_json::to_vec(&resp) {
                 out.push(b'\n');
                 let _ = overlapped_write_all(hpipe, io_event, rt.stop_event, &out, 1500);
-            }
-            unsafe {
-                let _ = DisconnectNamedPipe(hpipe);
+                // Wait briefly for client to drain & close without DisconnectNamedPipe purging bytes.
+                let mut drain_buf = [0u8; 1];
+                let _ = overlapped_read_chunk(hpipe, io_event, rt.stop_event, &mut drain_buf, 300);
             }
             return;
         }
@@ -817,9 +817,13 @@ fn serve_pipe_client(rt: &ServiceRuntime, hpipe: HANDLE, io_event: HANDLE) {
             &out,
             PIPE_CLIENT_IO_TIMEOUT_MS,
         );
-    }
-    unsafe {
-        let _ = DisconnectNamedPipe(hpipe);
+        // Never call DisconnectNamedPipe right after WriteFile: Win32 DisconnectNamedPipe
+        // immediately discards unread bytes from the kernel pipe buffer (causing clients reading
+        // multi-KB responses to see truncated EOF). Wait up to 400ms for the client to finish
+        // reading and close its handle, then let OwnedHandle drop via CloseHandle (which preserves
+        // any remaining buffered bytes for the client).
+        let mut drain_buf = [0u8; 1];
+        let _ = overlapped_read_chunk(hpipe, io_event, rt.stop_event, &mut drain_buf, 400);
     }
 }
 
