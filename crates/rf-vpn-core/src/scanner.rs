@@ -19,7 +19,7 @@ const PHASE2_BYTES_TARGET: usize = 8_388_608; // 8 MB speed ramp
 const PHASE2_WARMUP_MS: u64 = 800; // discard TCP slow-start window
 const PHASE2_WINDOW_MS: u64 = 3_500; // cap per-node speed window to 3.5s
 const PHASE1_CONCURRENCY: usize = 4;
-const PHASE1_NODE_HARD_TIMEOUT_SECS: u64 = 25;
+const PHASE1_NODE_HARD_TIMEOUT_SECS: u64 = 30;
 const PHASE2_NODE_HARD_TIMEOUT_SECS: u64 = 18;
 const PHASE2_TOP_N: usize = 5;
 
@@ -31,12 +31,15 @@ enum ScanJobKind {
     SingleSpeed { node_tag: String },
 }
 
+type DemotedChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ScannerManager {
     snapshot: Arc<Mutex<ScanSnapshot>>,
     revision: Arc<AtomicU64>,
     cancel_flag: Arc<AtomicBool>,
     cancel_tx: watch::Sender<bool>,
+    demoted_checker: Arc<Mutex<Option<DemotedChecker>>>,
 }
 
 struct RunningResetGuard<'a>(&'a ScannerManager);
@@ -77,6 +80,13 @@ impl ScannerManager {
             revision: Arc::new(AtomicU64::new(0)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_tx,
+            demoted_checker: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn set_demoted_checker(&self, checker: DemotedChecker) {
+        if let Ok(mut g) = self.demoted_checker.lock() {
+            *g = Some(checker);
         }
     }
 
@@ -225,7 +235,12 @@ impl ScannerManager {
             .await;
 
             if matches!(&res, Ok(false)) && (apply_eu || apply_ai) {
-                apply_auto_routes_after_scan(&paths, apply_eu, apply_ai).await;
+                let checker = mgr
+                    .demoted_checker
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                apply_auto_routes_after_scan(&paths, apply_eu, apply_ai, checker.as_ref()).await;
             }
 
             {
@@ -652,7 +667,12 @@ impl Default for ScannerManager {
     }
 }
 
-async fn apply_auto_routes_after_scan(paths: &Paths, apply_eu: bool, apply_ai: bool) {
+async fn apply_auto_routes_after_scan(
+    paths: &Paths,
+    apply_eu: bool,
+    apply_ai: bool,
+    demoted_checker: Option<&DemotedChecker>,
+) {
     let p_clone = paths.clone();
     let prep = tokio::task::spawn_blocking(move || {
         let ctrl = read_control_file_checked(&p_clone).filter(|c| !c.scan_only)?;
@@ -673,6 +693,22 @@ async fn apply_auto_routes_after_scan(paths: &Paths, apply_eu: bool, apply_ai: b
     let Ok(proxies) = clash_api::get_proxies_state(&ctrl).await else {
         return;
     };
+    let is_target_demoted = |tag: &str| -> bool {
+        let Some(chk) = demoted_checker else {
+            return false;
+        };
+        if chk(tag) {
+            return true;
+        }
+        // If `tag` is a urltest group (`auto-eu`, `auto-udp`, `auto-ai`), check its current leader too
+        // so scan completion does not pull a watchdog-demoted selector back onto a bad leader.
+        if let Some(now) = proxies.get(tag).and_then(|e| e.now.as_deref()) {
+            if chk(now) {
+                return true;
+            }
+        }
+        false
+    };
 
     let mut changed_groups: Vec<&str> = Vec::new();
     if apply_eu && plan.auto_mode_active {
@@ -680,7 +716,11 @@ async fn apply_auto_routes_after_scan(paths: &Paths, apply_eu: bool, apply_ai: b
             if proxy_eu.now.as_deref() != Some("auto-bypass") {
                 if let Some(target) = std::iter::once(&plan.eu_target)
                     .chain(plan.auto_eu_tags.iter())
-                    .find(|t| proxy_eu.all.is_empty() || proxy_eu.all.iter().any(|x| x == *t))
+                    .find(|t| {
+                        !is_target_demoted(t)
+                            && (proxy_eu.all.is_empty()
+                                || proxy_eu.all.iter().any(|x| x == *t))
+                    })
                     .cloned()
                 {
                     if proxy_eu.now.as_deref() != Some(target.as_str())
@@ -697,7 +737,11 @@ async fn apply_auto_routes_after_scan(paths: &Paths, apply_eu: bool, apply_ai: b
             if proxy_udp.now.as_deref() != Some("auto-bypass") {
                 if let Some(target) = std::iter::once(&plan.udp_target)
                     .chain(plan.auto_udp_tags.iter())
-                    .find(|t| proxy_udp.all.is_empty() || proxy_udp.all.iter().any(|x| x == *t))
+                    .find(|t| {
+                        !is_target_demoted(t)
+                            && (proxy_udp.all.is_empty()
+                                || proxy_udp.all.iter().any(|x| x == *t))
+                    })
                     .cloned()
                 {
                     if proxy_udp.now.as_deref() != Some(target.as_str())
@@ -712,6 +756,7 @@ async fn apply_auto_routes_after_scan(paths: &Paths, apply_eu: bool, apply_ai: b
         }
         if let Some(proxy_voice) = proxies.get("proxy-voice") {
             if proxy_voice.now.as_deref() != Some("auto-bypass")
+                && !is_target_demoted(&plan.voice_target)
                 && (proxy_voice.all.is_empty()
                     || proxy_voice.all.iter().any(|x| x == &plan.voice_target))
                 && proxy_voice.now.as_deref() != Some(plan.voice_target.as_str())
@@ -729,7 +774,11 @@ async fn apply_auto_routes_after_scan(paths: &Paths, apply_eu: bool, apply_ai: b
             if proxy_ai.now.as_deref() != Some("auto-bypass") {
                 if let Some(target) = std::iter::once(&plan.ai_target)
                     .chain(plan.auto_ai_tags.iter())
-                    .find(|t| proxy_ai.all.is_empty() || proxy_ai.all.iter().any(|x| x == *t))
+                    .find(|t| {
+                        !is_target_demoted(t)
+                            && (proxy_ai.all.is_empty()
+                                || proxy_ai.all.iter().any(|x| x == *t))
+                    })
                     .cloned()
                 {
                     if proxy_ai.now.as_deref() != Some(target.as_str())

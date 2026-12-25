@@ -1,6 +1,7 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
-    [switch]$IncludeX86_64
+    [switch]$IncludeX86_64,
+    [switch]$RequireUpdatePubkey
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,6 +21,20 @@ $JniLibsRoot = Join-Path $RepoRoot "android\app\src\main\jniLibs"
 $Abis = @("arm64-v8a")
 if ($IncludeX86_64) {
     $Abis += "x86_64"
+}
+
+$pubHex = if ($env:AMBI_UPDATE_PUBKEY_HEX) { $env:AMBI_UPDATE_PUBKEY_HEX.Trim() } else { "" }
+if ([string]::IsNullOrWhiteSpace($pubHex)) {
+    $pubMsg = "AMBI_UPDATE_PUBKEY_HEX is not set — in-app Ed25519 update verification will stay disabled in libambi_core.so."
+    if ($RequireUpdatePubkey) {
+        throw "$pubMsg Set AMBI_UPDATE_PUBKEY_HEX (64 hex chars) before building a release APK."
+    } else {
+        Write-Warning $pubMsg
+    }
+} elseif ($pubHex -notmatch '^[0-9a-fA-F]{64}$') {
+    throw "Invalid AMBI_UPDATE_PUBKEY_HEX: expected exactly 64 hex characters (32-byte Ed25519 public key)."
+} else {
+    Write-Host "Using pinned Ed25519 update public key from AMBI_UPDATE_PUBKEY_HEX."
 }
 
 Write-Host "[1/3] Building libambi_core.so (Rust FFI) via cargo-ndk..."

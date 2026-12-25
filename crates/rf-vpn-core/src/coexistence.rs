@@ -441,15 +441,19 @@ fn image_basename(path: &str) -> &str {
 
 /// Verifies a Windows process is alive, its image basename matches `expected_basename`
 /// (case-insensitive), and its creation timestamp is `<= updated_at_unix + MAX_PID_CREATE_SKEW_SECS`
-/// to prevent PID recycling spoofing. Uses only `PROCESS_QUERY_LIMITED_INFORMATION` so an
-/// unelevated UI can inspect an elevated Kordon process.
-fn verify_process_matches(pid: u32, expected_basename: &str, updated_at_unix: u64) -> bool {
+/// to prevent PID recycling spoofing. Returns the full image path on success.
+/// Uses only `PROCESS_QUERY_LIMITED_INFORMATION` so an unelevated UI can inspect an elevated Kordon process.
+fn verify_process_matches_with_path(
+    pid: u32,
+    expected_basename: &str,
+    updated_at_unix: u64,
+) -> Option<String> {
     if pid <= 4 {
-        return false;
+        return None;
     }
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
+            return None;
         };
         let guard = OwnedProcHandle(h);
 
@@ -457,14 +461,12 @@ fn verify_process_matches(pid: u32, expected_basename: &str, updated_at_unix: u6
         if GetExitCodeProcess(guard.0, &mut exit_code).is_err()
             || exit_code != STILL_ACTIVE_EXIT_CODE
         {
-            return false;
+            return None;
         }
 
-        let Some(img_path) = query_process_image_path_handle(guard.0) else {
-            return false;
-        };
+        let img_path = query_process_image_path_handle(guard.0)?;
         if !image_basename(&img_path).eq_ignore_ascii_case(expected_basename) {
-            return false;
+            return None;
         }
 
         let mut creation = FILETIME::default();
@@ -480,13 +482,20 @@ fn verify_process_matches(pid: u32, expected_basename: &str, updated_at_unix: u6
         )
         .is_err()
         {
-            return false;
+            return None;
         }
-        let Some(created_unix) = filetime_to_unix_secs(creation) else {
-            return false;
-        };
-        created_unix <= updated_at_unix.saturating_add(MAX_PID_CREATE_SKEW_SECS)
+        let created_unix = filetime_to_unix_secs(creation)?;
+        if created_unix <= updated_at_unix.saturating_add(MAX_PID_CREATE_SKEW_SECS) {
+            Some(img_path)
+        } else {
+            None
+        }
     }
+}
+
+#[cfg(test)]
+fn verify_process_matches(pid: u32, expected_basename: &str, updated_at_unix: u64) -> bool {
+    verify_process_matches_with_path(pid, expected_basename, updated_at_unix).is_some()
 }
 
 fn validate_kordon_marker_with<F>(
@@ -533,11 +542,27 @@ where
     validate_kordon_marker_with(marker, now_unix, verify_proc)
 }
 
-pub fn read_verified_kordon_coexistence() -> Option<KordonCoexistenceMarker> {
+/// Returns the verified Kordon coexistence marker along with Kordon's install directory
+/// (derived from the verified `kordon.exe` process image path) so conflict detection can
+/// scope `winws2.exe` suppression strictly to Kordon's own binaries.
+pub fn read_verified_kordon_coexistence_with_dir() -> Option<(KordonCoexistenceMarker, Option<String>)> {
     let path = kordon_coexistence_marker_path()?;
-    read_verified_kordon_coexistence_from_with(&path, unix_now_secs(), |pid, updated| {
-        verify_process_matches(pid, "kordon.exe", updated)
-    })
+    let mut kordon_dir: Option<String> = None;
+    let marker = read_verified_kordon_coexistence_from_with(&path, unix_now_secs(), |pid, updated| {
+        if let Some(img) = verify_process_matches_with_path(pid, "kordon.exe", updated) {
+            kordon_dir = Path::new(&img)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned());
+            true
+        } else {
+            false
+        }
+    })?;
+    Some((marker, kordon_dir))
+}
+
+pub fn read_verified_kordon_coexistence() -> Option<KordonCoexistenceMarker> {
+    read_verified_kordon_coexistence_with_dir().map(|(m, _)| m)
 }
 
 #[cfg(test)]

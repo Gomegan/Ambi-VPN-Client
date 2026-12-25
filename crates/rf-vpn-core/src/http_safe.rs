@@ -110,6 +110,33 @@ pub fn is_public_routable_ipv6(v6: Ipv6Addr) -> bool {
     if (segs[0] & 0xffc0) == 0xfe80 {
         return false;
     }
+    // Deprecated IPv4-compatible ::/96
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+        return false;
+    }
+    // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48 (embed arbitrary IPv4)
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && (segs[2] == 0x0001 || segs[2..6] == [0, 0, 0, 0])
+    {
+        return false;
+    }
+    // 6to4 2002::/16 (embeds arbitrary IPv4)
+    if segs[0] == 0x2002 {
+        return false;
+    }
+    // Teredo 2001:0000::/32
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return false;
+    }
+    // Benchmarking 2001:2::/48
+    if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
+        return false;
+    }
+    // Discard-only 100::/64
+    if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+        return false;
+    }
     // Documentation 2001:db8::/32
     if segs[0] == 0x2001 && segs[1] == 0x0db8 {
         return false;
@@ -269,6 +296,12 @@ mod tests {
         assert!(!is_public_routable_ip("fe80::1".parse().unwrap()));
         assert!(!is_public_routable_ip("fc00::1".parse().unwrap()));
         assert!(!is_public_routable_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_public_routable_ip("64:ff9b::127.0.0.1".parse().unwrap()));
+        assert!(!is_public_routable_ip("64:ff9b:1::10.0.0.1".parse().unwrap()));
+        assert!(!is_public_routable_ip("2002:7f00:0001::1".parse().unwrap()));
+        assert!(!is_public_routable_ip("2001:0000:4136:e378::1".parse().unwrap()));
+        assert!(!is_public_routable_ip("100::1".parse().unwrap()));
+        assert!(!is_public_routable_ip("::127.0.0.1".parse().unwrap()));
         assert!(is_public_routable_ip("1.1.1.1".parse().unwrap()));
         assert!(is_public_routable_ip("2606:4700:4700::1111".parse().unwrap()));
     }

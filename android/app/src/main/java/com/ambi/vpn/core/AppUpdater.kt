@@ -206,8 +206,12 @@ object AppUpdater {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val path = prefs.getString(KEY_PENDING_APK, null) ?: return null
         prefs.edit().remove(KEY_PENDING_APK).apply()
-        val f = File(path)
-        return if (f.isFile) f else null
+        val updatesDir = File(context.cacheDir, "updates").canonicalFile
+        val candidate = runCatching { File(path).canonicalFile }.getOrNull() ?: return null
+        if (candidate.parentFile != updatesDir || !candidate.isFile) {
+            return null
+        }
+        return candidate
     }
 
     suspend fun launchApkInstaller(context: Context, apkFile: File) {

@@ -3285,6 +3285,10 @@ pub fn reset_all_settings_impl(
     }
 
     let _ = fs::remove_file(shared.paths.runtime_dir.join("scan-cache.json"));
+    let _ = rf_vpn_core::coexistence::remove_ambi_coexistence_marker_if_owner(
+        None,
+        Some(std::process::id()),
+    );
     shared.scanner.load_cached_results(&shared.paths, &load_state(&shared.paths));
     *lock_or_recover(&shared.resolved_routes) = ResolvedRoutesCache::default();
     *lock_or_recover(&shared.last_error) = None;
@@ -3299,6 +3303,10 @@ pub fn uninstall_ambi_impl(shared: &SharedApp) -> Result<bool, String> {
         let _ = stop_active(&shared.paths);
     }
     let _ = set_autostart_enabled(false);
+    let _ = rf_vpn_core::coexistence::remove_ambi_coexistence_marker_if_owner(
+        None,
+        Some(std::process::id()),
+    );
     stop_all_watchers(shared);
 
     let uninst = shared.paths.bin_root.join("Uninstall.exe");
@@ -3369,8 +3377,11 @@ pub fn validate_direct_dns(raw: &str) -> Result<String, String> {
     let ip: std::net::Ipv4Addr = trimmed
         .parse()
         .map_err(|_| "Введите корректный IPv4-адрес DNS (например, 77.88.8.8)".to_string())?;
-    if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
-        return Err("Укажите рабочий адрес DNS-сервера (например, 77.88.8.8 или 1.1.1.1)".to_string());
+    if !rf_vpn_core::http_safe::is_public_routable_ip(std::net::IpAddr::V4(ip)) {
+        return Err(
+            "Укажите публичный IPv4-адрес DNS-сервера (например, 77.88.8.8 или 1.1.1.1)"
+                .to_string(),
+        );
     }
     Ok(ip.to_string())
 }
@@ -3725,7 +3736,12 @@ mod tests {
     #[test]
     fn validates_direct_dns_and_hwid() {
         assert_eq!(validate_direct_dns(" 77.88.8.8 ").unwrap(), "77.88.8.8");
+        assert_eq!(validate_direct_dns("1.1.1.1").unwrap(), "1.1.1.1");
         assert!(validate_direct_dns("0.0.0.0").is_err());
+        assert!(validate_direct_dns("127.0.0.1").is_err());
+        assert!(validate_direct_dns("192.168.1.1").is_err());
+        assert!(validate_direct_dns("10.0.0.1").is_err());
+        assert!(validate_direct_dns("100.64.0.1").is_err());
         assert!(validate_direct_dns("abc.def").is_err());
 
         assert_eq!(validate_device_hwid(" PC-WIN11-01 ").unwrap(), "PC-WIN11-01");

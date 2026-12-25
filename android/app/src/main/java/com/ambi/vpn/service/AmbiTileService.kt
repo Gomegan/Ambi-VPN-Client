@@ -10,7 +10,9 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.ambi.vpn.MainActivity
 import com.ambi.vpn.core.AmbiRepository
+import com.ambi.vpn.core.TrafficScenarios
 import com.ambi.vpn.core.TunnelPhase
+import com.ambi.vpn.core.TunnelRuntimeState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,8 +28,7 @@ class AmbiTileService : TileService() {
         tileScope.launch {
             val repo = AmbiRepository.getInstance(applicationContext)
             runCatching { repo.ensureInitialized() }
-            val phase = repo.tunnelState.value.phase
-            updateTileAppearance(phase)
+            updateTileAppearance(repo.tunnelState.value)
         }
     }
 
@@ -37,11 +38,11 @@ class AmbiTileService : TileService() {
             tileScope.launch {
                 val repo = AmbiRepository.getInstance(applicationContext)
                 val snap = runCatching { repo.ensureInitialized() }.getOrNull()
-                val phase = repo.tunnelState.value.phase
-                when (phase) {
+                val curState = repo.tunnelState.value
+                when (curState.phase) {
                     TunnelPhase.CONNECTED, TunnelPhase.CONNECTING, TunnelPhase.SCAN_ONLY -> {
                         runCatching { repo.disconnectVpn() }
-                        updateTileAppearance(TunnelPhase.STOPPING)
+                        updateTileAppearance(curState.copy(phase = TunnelPhase.STOPPING, bypassReason = null))
                     }
 
                     else -> {
@@ -50,9 +51,9 @@ class AmbiTileService : TileService() {
                         if (!needsPermission && hasNodes) {
                             val res = runCatching { repo.connectVpn() }
                             if (res.isSuccess) {
-                                updateTileAppearance(TunnelPhase.CONNECTING)
+                                updateTileAppearance(curState.copy(phase = TunnelPhase.CONNECTING, bypassReason = null))
                             } else {
-                                updateTileAppearance(TunnelPhase.ERROR)
+                                updateTileAppearance(curState.copy(phase = TunnelPhase.ERROR, bypassReason = null))
                                 openMainActivity(autoConnect = false)
                             }
                         } else {
@@ -95,21 +96,25 @@ class AmbiTileService : TileService() {
         }
     }
 
-    private fun updateTileAppearance(phase: TunnelPhase) {
+    private fun updateTileAppearance(state: TunnelRuntimeState) {
         val tile = qsTile ?: return
         tile.label = "Ambi"
-        when (phase) {
+        when (state.phase) {
             TunnelPhase.CONNECTED -> {
                 tile.state = Tile.STATE_ACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = "Подключено"
+                    tile.subtitle = when {
+                        !state.bypassReason.isNullOrBlank() -> "Автообход"
+                        state.activeScenario == TrafficScenarios.BYPASS -> "Обход"
+                        else -> "Подключено"
+                    }
                 }
             }
 
             TunnelPhase.CONNECTING, TunnelPhase.SCAN_ONLY -> {
                 tile.state = Tile.STATE_ACTIVE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    tile.subtitle = if (phase == TunnelPhase.SCAN_ONLY) "Тест…" else "Подключение…"
+                    tile.subtitle = if (state.phase == TunnelPhase.SCAN_ONLY) "Тест…" else "Подключение…"
                 }
             }
 

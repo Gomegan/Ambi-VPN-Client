@@ -13,6 +13,7 @@ import com.ambi.vpn.service.AmbiTileService
 import com.ambi.vpn.service.AmbiVpnService
 import com.ambi.vpn.service.ServiceIpcContract
 import com.ambi.vpn.service.XrayBridgeService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -602,12 +603,40 @@ class AmbiRepository private constructor(private val appContext: Context) {
     private suspend fun <T> withEphemeralProxyFallback(block: suspend () -> T): T =
         withEphemeralProxyPortFallback { _ -> block() }
 
+    private fun isNonRetryableWithoutProxy(t: Throwable): Boolean {
+        if (t is CancellationException) return true
+        val msg = t.message?.trim().orEmpty()
+        if (msg.isEmpty()) return false
+        if (msg.startsWith("HTTP_CONFIRM_REQUIRED:")) return true
+        val low = msg.lowercase()
+        val nonNetworkMarkers = listOf(
+            "некорректный url",
+            "недопустимый url",
+            "разрешены только",
+            "учётные данные",
+            "локальн",
+            "приватн",
+            "clash yaml",
+            "happ://crypt",
+            "пустой список",
+            "не найдено ни одного",
+            "не удалось распознать",
+            "слишком большой",
+            "заглушк",
+            "неизвестная команда",
+            "invalid url",
+            "unsupported scheme",
+        )
+        return nonNetworkMarkers.any { low.contains(it) }
+    }
+
     private suspend fun <T> withEphemeralProxyPortFallback(block: suspend (Int?) -> T): T {
         val firstErr = try {
             return block(null)
         } catch (t: Throwable) {
-            // Do not spin up ephemeral proxy when user confirmation for http:// is required.
-            if (t.message?.startsWith("HTTP_CONFIRM_REQUIRED:") == true) {
+            // Do not spin up ephemeral proxy for cancellation, user http:// confirmation,
+            // or deterministic local validation/parsing/SSRF errors.
+            if (isNonRetryableWithoutProxy(t)) {
                 throw t
             }
             t

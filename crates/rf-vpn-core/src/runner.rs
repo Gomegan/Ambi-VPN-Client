@@ -651,6 +651,7 @@ fn generate_for_nodes_inner(
         &paths.root,
         &paths.ui_dir,
         Some(&paths.rules_dir),
+        Some(&paths.runtime_dir),
         nodes,
         &xray_routes,
         state,

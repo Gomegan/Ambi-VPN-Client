@@ -280,6 +280,19 @@ pub struct SystemConflictSnapshot {
     pub ambi_own_proxy_server: Option<String>,
     pub ambi_bin_root: String,
     pub kordon_coexistence_compatible: bool,
+    pub kordon_install_dir: Option<String>,
+}
+
+fn is_kordon_owned_winws2(proc_info: &RunningProcessSnapshot, kordon_install_dir: Option<&str>) -> bool {
+    let Some(kdir_raw) = kordon_install_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(exe_raw) = proc_info.exe_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let kdir = normalize_win_path(Path::new(kdir_raw));
+    let exe = exe_raw.replace('/', "\\").to_ascii_lowercase();
+    !kdir.is_empty() && exe.starts_with(&format!("{kdir}\\"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -546,7 +559,10 @@ pub fn analyze_tun_conflicts(snapshot: &SystemConflictSnapshot) -> ConflictRepor
             .iter()
             .find(|s| s.exes.contains(&exe_low.as_str()))
         {
-            if snapshot.kordon_coexistence_compatible && exe_low == "winws2.exe" {
+            if snapshot.kordon_coexistence_compatible
+                && exe_low == "winws2.exe"
+                && is_kordon_owned_winws2(proc_info, snapshot.kordon_install_dir.as_deref())
+            {
                 continue;
             }
             let acc = ensure_family(&mut families, spec.family, spec.kind, spec.title);
@@ -810,7 +826,9 @@ pub fn detect_tun_conflicts(paths: &Paths) -> ConflictReport {
         .filter(|c| c.system_proxy_applied)
         .map(|c| format!("127.0.0.1:{}", c.sysproxy_port.unwrap_or(c.mixed_port)));
 
-    let kordon_coexistence_compatible = crate::coexistence::read_verified_kordon_coexistence().is_some();
+    let verified_kordon = crate::coexistence::read_verified_kordon_coexistence_with_dir();
+    let kordon_coexistence_compatible = verified_kordon.is_some();
+    let kordon_install_dir = verified_kordon.and_then(|(_, dir)| dir);
 
     let snapshot = SystemConflictSnapshot {
         adapters,
@@ -821,6 +839,7 @@ pub fn detect_tun_conflicts(paths: &Paths) -> ConflictReport {
         ambi_own_proxy_server,
         ambi_bin_root: paths.bin_root.to_string_lossy().into_owned(),
         kordon_coexistence_compatible,
+        kordon_install_dir,
     };
     analyze_tun_conflicts(&snapshot)
 }
@@ -1163,6 +1182,7 @@ mod tests {
             ambi_own_proxy_server: Some("127.0.0.1:17808".to_string()),
             ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
             kordon_coexistence_compatible: false,
+            kordon_install_dir: None,
         };
 
         let report = analyze_tun_conflicts(&snap);
@@ -1212,6 +1232,7 @@ mod tests {
             ambi_own_proxy_server: None,
             ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
             kordon_coexistence_compatible: false,
+            kordon_install_dir: None,
         };
 
         let report = analyze_tun_conflicts(&snap);
@@ -1243,6 +1264,7 @@ mod tests {
             ambi_own_proxy_server: None,
             ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
             kordon_coexistence_compatible: false,
+            kordon_install_dir: None,
         };
 
         let report = analyze_tun_conflicts(&snap);
@@ -1263,6 +1285,7 @@ mod tests {
             ambi_own_proxy_server: None,
             ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
             kordon_coexistence_compatible: false,
+            kordon_install_dir: None,
         };
 
         let report = analyze_tun_conflicts(&snap);
@@ -1319,6 +1342,7 @@ mod tests {
             ambi_own_proxy_server: None,
             ambi_bin_root: r"C:\Program Files\Ambi\".to_string(),
             kordon_coexistence_compatible: false,
+            kordon_install_dir: None,
         };
 
         let report = analyze_tun_conflicts(&snap);
@@ -1347,6 +1371,7 @@ mod tests {
             ambi_own_proxy_server: None,
             ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
             kordon_coexistence_compatible: false,
+            kordon_install_dir: None,
         };
 
         let report = analyze_tun_conflicts(&snap);
@@ -1358,13 +1383,13 @@ mod tests {
 
     #[test]
     fn verified_kordon_suppresses_winws2_and_windivert_but_keeps_goodbyedpi_and_legacy_zapret() {
-        // Compatible Kordon alone -> zero conflicts
+        // Compatible Kordon alone -> zero conflicts (winws2 inside Kordon's install directory)
         let clean_snap = SystemConflictSnapshot {
             adapters: vec![],
             processes: vec![RunningProcessSnapshot {
                 pid: 501,
                 exe_name: "winws2.exe".to_string(),
-                exe_path: Some(r"C:\Kordon\winws2.exe".to_string()),
+                exe_path: Some(r"C:\Kordon\bin\winws2.exe".to_string()),
             }],
             running_services: vec!["WinDivert".to_string(), "WinDivert14".to_string()],
             system_proxy_enabled: false,
@@ -1372,8 +1397,31 @@ mod tests {
             ambi_own_proxy_server: None,
             ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
             kordon_coexistence_compatible: true,
+            kordon_install_dir: Some(r"C:\Kordon".to_string()),
         };
         assert!(analyze_tun_conflicts(&clean_snap).is_empty());
+
+        // Foreign winws2.exe outside Kordon's directory MUST still trigger a Zapret conflict
+        // (and WinDivert service stays untouched while compatible Kordon is active).
+        let foreign_winws2_snap = SystemConflictSnapshot {
+            adapters: vec![],
+            processes: vec![RunningProcessSnapshot {
+                pid: 510,
+                exe_name: "winws2.exe".to_string(),
+                exe_path: Some(r"C:\zapret2\winws2.exe".to_string()),
+            }],
+            running_services: vec!["WinDivert".to_string(), "WinDivert14".to_string()],
+            system_proxy_enabled: false,
+            system_proxy_server: String::new(),
+            ambi_own_proxy_server: None,
+            ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
+            kordon_coexistence_compatible: true,
+            kordon_install_dir: Some(r"C:\Kordon".to_string()),
+        };
+        let foreign_report = analyze_tun_conflicts(&foreign_winws2_snap);
+        assert_eq!(foreign_report.items.len(), 1);
+        assert!(foreign_report.to_resolve_plan().processes.contains(&"winws2.exe".to_string()));
+        assert!(!foreign_report.to_resolve_plan().services.contains(&"WinDivert".to_string()));
 
         // Compatible Kordon + GoodbyeDPI + legacy winws.exe -> flags both, does NOT stop WinDivert
         let mixed_snap = SystemConflictSnapshot {
@@ -1405,6 +1453,7 @@ mod tests {
             ambi_own_proxy_server: None,
             ambi_bin_root: r"C:\Program Files\Ambi".to_string(),
             kordon_coexistence_compatible: true,
+            kordon_install_dir: Some(r"C:\Kordon".to_string()),
         };
         let report = analyze_tun_conflicts(&mixed_snap);
         assert_eq!(report.items.len(), 2);

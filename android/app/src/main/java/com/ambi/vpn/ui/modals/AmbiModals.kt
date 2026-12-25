@@ -89,6 +89,8 @@ import com.ambi.vpn.ui.theme.BadgeTone
 import com.ambi.vpn.ui.theme.CountryCodeFlag
 import com.ambi.vpn.ui.theme.OnestFontFamily
 import com.ambi.vpn.ui.theme.ambiMono
+import com.ambi.vpn.ui.theme.geminiBadgeLabel
+import com.ambi.vpn.ui.theme.isGeminiGeoblocked
 import com.ambi.vpn.ui.theme.isGeminiOk
 import com.ambi.vpn.ui.theme.nodeScanMetrics
 import com.ambi.vpn.ui.theme.roleLabelRu
@@ -319,10 +321,13 @@ fun ServerPickerDialog(
             items(filtered, key = { it.tag }) { node ->
                 val selected = currentSelection == node.tag
                 val metrics = nodeScanMetrics(snapshot, node)
+                val isAiGeoblocked = isAi && isGeminiGeoblocked(metrics)
                 val roleHint = when {
                     node.isReserve -> "Резерв"
                     node.role == NodeRoles.BYPASS -> "Обход"
-                    node.role == NodeRoles.AI_US || isGeminiOk(metrics) -> "ИИ"
+                    isAiGeoblocked -> "Геоблок ИИ"
+                    node.role == NodeRoles.AI_US -> "ИИ"
+                    isGeminiOk(metrics) -> geminiBadgeLabel(metrics) ?: "ИИ"
                     else -> roleLabelRu(node.role)
                 }
                 val metricsText = buildList {
@@ -385,7 +390,7 @@ fun ServerPickerDialog(
                             Text(
                                 text = roleHint,
                                 fontSize = 12.sp,
-                                color = AmbiColors.TextMuted,
+                                color = if (isAiGeoblocked) AmbiColors.AmberText else AmbiColors.TextMuted,
                                 maxLines = 1,
                             )
                         }

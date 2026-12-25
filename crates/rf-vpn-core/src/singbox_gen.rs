@@ -555,6 +555,29 @@ pub fn build_selector_plan_with_cache(
     let has_auto_eu = !eu_urltest_tags.is_empty();
     let has_auto_bypass = !bypass_urltest_tags.is_empty();
 
+    // When all non-bypass nodes are marked `is_reserve` (e.g., user only has limited/reserve
+    // subscriptions), fall back to non-bypass reserve nodes for `auto-ai` just like `auto-eu`
+    // does, while still strictly preserving Gemini-geoblock filtering.
+    let ai_regular_pool: Vec<String> = if !primary_regular_non_specialty_tags.is_empty() {
+        primary_regular_non_specialty_tags.clone()
+    } else {
+        let non_spec: Vec<String> = non_bypass_active_tags
+            .iter()
+            .filter(|t| !is_tag_specialty(t))
+            .cloned()
+            .collect();
+        if !non_spec.is_empty() {
+            non_spec
+        } else {
+            non_bypass_active_tags.clone()
+        }
+    };
+    let effective_ai_explicit_tags: Vec<String> = if !primary_ai_tags.is_empty() {
+        primary_ai_tags.clone()
+    } else {
+        all_ai_tags.clone()
+    };
+
     let ai_urltest_tags: Vec<String> = if let Some(cache) = scan_cache {
         let node_metric = |tag: &str| {
             node_by_tag.get(tag).copied().and_then(|n| {
@@ -562,7 +585,7 @@ pub fn build_selector_plan_with_cache(
                     .filter(|m| m.measured_via_bridge == Some(n.needs_xray_bridge))
             })
         };
-        let gemini_ok: Vec<String> = primary_regular_non_specialty_tags
+        let gemini_ok: Vec<String> = ai_regular_pool
             .iter()
             .filter(|tag| {
                 node_metric(tag).is_some_and(|m| {
@@ -576,7 +599,7 @@ pub fn build_selector_plan_with_cache(
         } else {
             // Never silently populate `auto-ai` with nodes confirmed Gemini-geoblocked (e.g. EU nodes
             // returning `Геоблок (RUS)` even when `api.openai.com` returns 401 OK).
-            let explicit_ai_openai_ok: Vec<String> = primary_ai_tags
+            let explicit_ai_openai_ok: Vec<String> = effective_ai_explicit_tags
                 .iter()
                 .filter(|tag| {
                     node_metric(tag).is_some_and(|m| {
@@ -590,7 +613,7 @@ pub fn build_selector_plan_with_cache(
             if !explicit_ai_openai_ok.is_empty() {
                 explicit_ai_openai_ok
             } else {
-                let non_geoblocked_openai_ok: Vec<String> = primary_regular_non_specialty_tags
+                let non_geoblocked_openai_ok: Vec<String> = ai_regular_pool
                     .iter()
                     .filter(|tag| {
                         node_metric(tag).is_some_and(|m| {
@@ -604,7 +627,7 @@ pub fn build_selector_plan_with_cache(
                 if !non_geoblocked_openai_ok.is_empty() {
                     non_geoblocked_openai_ok
                 } else {
-                    let alive_explicit_ai: Vec<String> = primary_ai_tags
+                    let alive_explicit_ai: Vec<String> = effective_ai_explicit_tags
                         .iter()
                         .filter(|tag| {
                             node_metric(tag).is_none_or(|m| {
@@ -617,13 +640,13 @@ pub fn build_selector_plan_with_cache(
                     if !alive_explicit_ai.is_empty() {
                         alive_explicit_ai
                     } else {
-                        primary_ai_tags.clone()
+                        effective_ai_explicit_tags.clone()
                     }
                 }
             }
         }
     } else {
-        primary_ai_tags.clone()
+        effective_ai_explicit_tags.clone()
     };
     let has_auto_ai = !ai_urltest_tags.is_empty();
 
@@ -715,6 +738,7 @@ pub fn build_selector_plan_with_cache(
                 .is_some_and(|m| m.anti_tspu_ok == Some(true))
         })
     });
+    let mut udp_untested_fallbacks: Vec<(u8, u8, usize, String)> = Vec::new();
     let mut udp_ranked: Vec<(bool, u8, u8, u64, u8, usize, String)> = udp_base_pool
         .iter()
         .enumerate()
@@ -724,10 +748,25 @@ pub fn build_selector_plan_with_cache(
                 lookup_node_metric(c, node)
                     .filter(|m| m.measured_via_bridge == Some(node.needs_xray_bridge))
             });
+            let transport_rank = if !node.needs_xray_bridge {
+                0u8
+            } else if !is_xhttp_node(node) {
+                1u8
+            } else {
+                2u8
+            };
+            let proto_bonus = udp_protocol_bonus_ms(node);
+            let proto_tie_rank = 255u8.saturating_sub(proto_bonus.min(255) as u8);
             let alive_rank = match metric.and_then(|m| m.anti_tspu_ok) {
                 Some(true) => 0u8,
                 None => {
                     if has_alive_udp {
+                        udp_untested_fallbacks.push((
+                            transport_rank,
+                            proto_tie_rank,
+                            idx,
+                            tag.clone(),
+                        ));
                         return None;
                     }
                     1u8
@@ -748,15 +787,6 @@ pub fn build_selector_plan_with_cache(
                 Some(true) => 3u8, // working UDP but >=3% packet loss
                 Some(false) => 4u8,
             };
-            // Transport stability tier for real-time UDP/WebRTC:
-            // 0 = native sing-box, 1 = non-XHTTP Xray bridge, 2 = XHTTP/SplitHTTP Xray bridge.
-            let transport_rank = if !node.needs_xray_bridge {
-                0u8
-            } else if !is_xhttp_node(node) {
-                1u8
-            } else {
-                2u8
-            };
             let ttfb = metric.and_then(|m| m.ttfb_ms).unwrap_or(u64::MAX);
             let raw_score_ms = if metric.and_then(|m| m.udp_ok) == Some(true) {
                 let rtt = metric.and_then(|m| m.udp_rtt_ms).unwrap_or(ttfb);
@@ -766,7 +796,6 @@ pub fn build_selector_plan_with_cache(
             } else {
                 ttfb
             };
-            let proto_bonus = udp_protocol_bonus_ms(node);
             // Soft bonus for native UDP / native sing-box ONLY when there is zero measured packet loss
             // so a laggy or lossy Hysteria2 never outranks a clean, lower-latency VLESS/TUIC node.
             let effective_score_ms = if !udp_broken_or_lossy && loss_pct == 0 && raw_score_ms < u64::MAX {
@@ -774,8 +803,6 @@ pub fn build_selector_plan_with_cache(
             } else {
                 raw_score_ms
             };
-            // Cold-start / exact-tie tiebreaker prefers native UDP > native sing-box > Xray bridge.
-            let proto_tie_rank = 255u8.saturating_sub(proto_bonus.min(255) as u8);
             Some((
                 udp_broken_or_lossy,
                 udp_health_rank,
@@ -809,7 +836,7 @@ pub fn build_selector_plan_with_cache(
         .iter()
         .filter(|item| !item.0 && item.1 == 0)
         .count();
-    let auto_udp_tags: Vec<String> = udp_ranked
+    let mut auto_udp_tags: Vec<String> = udp_ranked
         .into_iter()
         .filter(|item| {
             if healthy_native_count >= 2 {
@@ -825,6 +852,24 @@ pub fn build_selector_plan_with_cache(
         .take(TOP5_SPEED_POOL_SIZE + 1)
         .map(|(_, _, _, _, _, _, tag)| tag)
         .collect();
+    // If partial scanning left fewer than 2 verified UDP nodes, top up with untested nodes
+    // (preferring native sing-box > non-XHTTP > XHTTP) so `auto-udp` always has live redundancy.
+    if auto_udp_tags.len() < 2 && !udp_untested_fallbacks.is_empty() {
+        udp_untested_fallbacks.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let cap = TOP5_SPEED_POOL_SIZE + 1;
+        for (_, _, _, tag) in udp_untested_fallbacks {
+            if auto_udp_tags.len() >= cap {
+                break;
+            }
+            if !auto_udp_tags.contains(&tag) {
+                auto_udp_tags.push(tag);
+            }
+        }
+    }
     let has_auto_udp = !auto_udp_tags.is_empty();
     if has_auto_udp {
         // Place `auto-udp` at the front of `voice_outbounds` (after `auto-bypass`) so Discord voice
@@ -1086,6 +1131,7 @@ enum ConfigTarget<'a> {
     Desktop {
         ui_dir: &'a Path,
         rules_dir: Option<&'a Path>,
+        runtime_dir: Option<&'a Path>,
         bind_interface: Option<&'a str>,
         bootstrap_doh_ip: Option<&'a str>,
         has_ipv6: bool,
@@ -1235,6 +1281,7 @@ pub fn generate_singbox_config_desktop_ex(
         project_root,
         ui_dir,
         rules_dir_override,
+        None,
         nodes,
         xray_routes,
         state,
@@ -1253,6 +1300,7 @@ pub fn generate_singbox_config_desktop_with_local_dns(
     project_root: &Path,
     ui_dir: &Path,
     rules_dir_override: Option<&Path>,
+    runtime_dir_override: Option<&Path>,
     nodes: &[Node],
     xray_routes: &[XrayBridgeRoute],
     state: &AppState,
@@ -1269,6 +1317,7 @@ pub fn generate_singbox_config_desktop_with_local_dns(
         ConfigTarget::Desktop {
             ui_dir,
             rules_dir: rules_dir_override,
+            runtime_dir: runtime_dir_override,
             bind_interface,
             bootstrap_doh_ip,
             has_ipv6,
@@ -1372,7 +1421,14 @@ fn generate_singbox_config_inner(
         .map(|r| (r.node_id.as_str(), r))
         .collect();
 
-    let scan_cache = load_scan_cache_at(&project_root.join("runtime"));
+    let scan_cache_dir = match target {
+        ConfigTarget::Desktop {
+            runtime_dir: Some(dir),
+            ..
+        } => dir.to_path_buf(),
+        _ => project_root.join("runtime"),
+    };
+    let scan_cache = load_scan_cache_at(&scan_cache_dir);
 
     let mut outbounds: Vec<Value> = Vec::new();
     let mut all_tags: Vec<String> = Vec::new();
@@ -2080,7 +2136,7 @@ fn generate_singbox_config_inner(
                 "rules": [
                     {"network": ["udp"]},
                     {"port": [443]},
-                    {"process_path_regex": [r"(?i).*\\discord\\.*\.exe$"]}
+                    {"process_path_regex": [r"(?i).*\\(discord|discordptb|discordcanary|vesktop)\\.*\.exe$"]}
                 ],
                 "action": "reject"
             }));
@@ -2089,7 +2145,7 @@ fn generate_singbox_config_inner(
                 "mode": "and",
                 "rules": [
                     {"network": ["udp"]},
-                    {"process_path_regex": [r"(?i).*\\discord\\.*\.exe$"]}
+                    {"process_path_regex": [r"(?i).*\\(discord|discordptb|discordcanary|vesktop)\\.*\.exe$"]}
                 ],
                 "outbound": "proxy-voice"
             }));
@@ -4317,6 +4373,7 @@ mod tests {
             &tmp,
             &repo_root.join("ui"),
             Some(&tmp.join("rules")),
+            Some(&tmp.join("runtime")),
             &parsed,
             &[],
             &AppState::default(),
@@ -4354,5 +4411,56 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_ai_falls_back_when_all_nodes_are_reserve_and_udp_tops_up_untested() {
+        let reserve_nodes = vec![
+            mk_node("r1", "US-reserve-ai", NodeRole::AiUs, true),
+            mk_node("r2", "DE-reserve-eu", NodeRole::Eu, true),
+        ];
+        let plan_all_reserve =
+            build_selector_plan_with_cache(&reserve_nodes, &AppState::default(), None).unwrap();
+        assert!(plan_all_reserve.has_auto_ai);
+        assert_eq!(plan_all_reserve.auto_ai_tags, vec!["US-reserve-ai"]);
+
+        // Single tested healthy UDP node + 2 untested native nodes: untested nodes top up auto-udp
+        // right behind the tested leader so auto-udp never has a single point of failure.
+        let partial_nodes = vec![
+            mk_node("p1", "DE-tested", NodeRole::Eu, false),
+            mk_node("p2", "NL-untested", NodeRole::Eu, false),
+            mk_node("p3", "SE-untested", NodeRole::Eu, false),
+        ];
+        let mut partial_cache = HashMap::new();
+        partial_cache.insert(
+            "DE-tested".to_string(),
+            NodeScanMetrics {
+                tag: "DE-tested".into(),
+                key: "DE-tested".into(),
+                name: "DE-tested".into(),
+                status_text: "OK".into(),
+                ttfb_ms: Some(120),
+                probe_bytes: 131_072,
+                anti_tspu_ok: Some(true),
+                exit_ip: None,
+                country: None,
+                gemini_status: None,
+                openai_status: None,
+                phase2_mbps: Some(90.0),
+                measured_via_bridge: Some(false),
+                udp_ok: Some(true),
+                udp_rtt_ms: Some(40),
+                udp_jitter_ms: Some(3),
+                udp_loss_pct: Some(0),
+                needs_fragment: None,
+            },
+        );
+        let partial_plan =
+            build_selector_plan_with_cache(&partial_nodes, &AppState::default(), Some(&partial_cache))
+                .unwrap();
+        assert_eq!(
+            partial_plan.auto_udp_tags,
+            vec!["DE-tested", "NL-untested", "SE-untested"]
+        );
     }
 }

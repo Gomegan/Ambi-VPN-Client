@@ -1152,6 +1152,20 @@ fn main() {
         pending_tun_conflicts: Mutex::new(None),
     });
 
+    {
+        let weak_sh = Arc::downgrade(&shared);
+        shared.scanner.set_demoted_checker(Arc::new(move |tag: &str| {
+            let Some(sh) = weak_sh.upgrade() else {
+                return false;
+            };
+            let now = std::time::Instant::now();
+            let is_demoted = lock_or_recover(&sh.demoted_until)
+                .get(tag)
+                .is_some_and(|&until| until > now);
+            is_demoted
+        }));
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

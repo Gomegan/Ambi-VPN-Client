@@ -51,9 +51,29 @@ function Resolve-MakeNsis {
     throw "makensis.exe (NSIS) не найден. Установите NSIS или передайте -NsisPath."
 }
 
-if (Test-Path -LiteralPath $ControlJson) {
-    throw "Обнаружен активный runtime\control.json! Остановите Ambi перед сборкой и заменой бинарников."
+function Assert-NoActiveAmbiControl {
+    param([string]$Stage)
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $candidates.Add((Join-Path $Root "runtime\control.json"))
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $candidates.Add((Join-Path $env:LOCALAPPDATA "Ambi\runtime\control.json"))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
+        $svcStateDir = Join-Path $env:ProgramData "Ambi\service-runtime\state"
+        if (Test-Path -LiteralPath $svcStateDir) {
+            Get-ChildItem -LiteralPath $svcStateDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $candidates.Add((Join-Path $_.FullName "control.json"))
+            }
+        }
+    }
+    foreach ($ctrlPath in $candidates) {
+        if (Test-Path -LiteralPath $ctrlPath) {
+            throw "Обнаружен активный $ctrlPath ($Stage)! Остановите Ambi / AmbiService перед сборкой и заменой бинарников."
+        }
+    }
 }
+
+Assert-NoActiveAmbiControl -Stage "старт сборки"
 
 if (-not $SkipCargoBuild) {
     Write-Host "[1/5] Сборка release-бинарников (ambi-ui, rf-vpn-runner)..." -ForegroundColor Cyan
@@ -74,9 +94,7 @@ if (-not (Test-Path -LiteralPath $TargetAmbi) -or -not (Test-Path -LiteralPath $
     throw "Не найдены собранные release-бинарники в target\release\."
 }
 
-if (Test-Path -LiteralPath $ControlJson) {
-    throw "Обнаружен runtime\control.json перед копированием бинарников в корень проекта."
-}
+Assert-NoActiveAmbiControl -Stage "перед копированием бинарников в корень проекта"
 
 $RootAmbi = Join-Path $Root "Ambi.exe"
 if (-not (Test-Path -LiteralPath $RootAmbi) -or ((Get-FileHash -LiteralPath $TargetAmbi).Hash -ne (Get-FileHash -LiteralPath $RootAmbi).Hash)) {

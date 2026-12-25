@@ -355,6 +355,7 @@ impl Default for AppState {
             variant_b_excluded_apps: default_variant_b_excluded_apps(),
             android_selected_packages: Vec::new(),
             android_excluded_packages: Vec::new(),
+            transient_load_error: false,
         }
     }
 }
@@ -472,14 +473,24 @@ pub fn load_state(paths: &Paths) -> AppState {
             st
         }
         Err(_) => {
-            // Transient sharing / I/O error: return in-memory defaults without clobbering state.json!
+            // Transient sharing / I/O error: return in-memory defaults marked with
+            // `transient_load_error = true` so subsequent `save_state` calls cannot clobber state.json!
             ensure_user_rule_files_exist(paths);
-            AppState::default()
+            AppState {
+                transient_load_error: true,
+                ..AppState::default()
+            }
         }
     }
 }
 
 pub fn save_state(paths: &Paths, state: &AppState) -> Result<(), String> {
+    if state.transient_load_error {
+        return Err(
+            "Не удалось прочитать state.json (файл временно заблокирован); сохранение отменено для защиты настроек"
+                .to_string(),
+        );
+    }
     fs::create_dir_all(&paths.data_dir)
         .map_err(|e| format!("Не удалось создать папку data: {e}"))?;
     let json = serde_json::to_string_pretty(state)
@@ -1005,7 +1016,22 @@ pub fn sanitize_log_line(line: &str) -> String {
                 let quote_ch = after.as_bytes()[0] as char;
                 out.push(quote_ch);
                 let inner = &after[val_start..];
-                let val_end = inner.find(quote_ch).unwrap_or(inner.len());
+                let mut val_end = inner.len();
+                let mut escaped = false;
+                for (idx, ch) in inner.char_indices() {
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if ch == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if ch == quote_ch {
+                        val_end = idx;
+                        break;
+                    }
+                }
                 out.push_str("[REDACTED]");
                 if val_end < inner.len() {
                     out.push(quote_ch);
@@ -1441,5 +1467,33 @@ mod tests {
             sb_b_out.contains("username=[REDACTED], password=[REDACTED]"),
             "bracketed credentials must not leave stray ']': {sb_b_out}"
         );
+
+        let escaped_json = r#"{"password":"ab\"leaked_mid\\ef\"tail","token":"ok\\","safe":"visible"}"#;
+        let escaped_out = sanitize_log_line(escaped_json);
+        assert!(!escaped_out.contains("leaked_mid"), "escaped quote leaked secret: {escaped_out}");
+        assert!(!escaped_out.contains("tail"), "escaped quote tail leaked secret: {escaped_out}");
+        assert!(escaped_out.contains(r#""safe":"visible""#), "following JSON field corrupted: {escaped_out}");
+    }
+
+    #[test]
+    fn save_state_refuses_to_clobber_after_transient_load_error() {
+        let tmp = std::env::temp_dir().join(format!("rf-vpn-transient-guard-{}", random_hex(4)));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = Paths::resolve_with_data_dir(Some(&tmp)).expect("paths");
+        let initial = AppState {
+            direct_dns: "1.1.1.1".to_string(),
+            ..AppState::default()
+        };
+        save_state(&paths, &initial).unwrap();
+
+        let guard_state = AppState {
+            transient_load_error: true,
+            ..AppState::default()
+        };
+        assert!(save_state(&paths, &guard_state).is_err());
+
+        let preserved = load_state(&paths);
+        assert_eq!(preserved.direct_dns, "1.1.1.1");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

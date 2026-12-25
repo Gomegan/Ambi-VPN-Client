@@ -419,6 +419,10 @@ pub struct AppState {
     pub android_selected_packages: Vec<String>,
     #[serde(default)]
     pub android_excluded_packages: Vec<String>,
+    /// Internal runtime guard set when `load_state` encountered a non-NotFound I/O error.
+    /// Prevents subsequent `save_state` calls from silently clobbering `state.json` with defaults.
+    #[serde(skip)]
+    pub transient_load_error: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

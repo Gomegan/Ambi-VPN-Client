@@ -74,6 +74,7 @@ import com.ambi.vpn.ui.theme.ambiMono
 import com.ambi.vpn.ui.theme.formatBytes
 import com.ambi.vpn.ui.theme.formatDateShort
 import com.ambi.vpn.ui.theme.geminiBadgeLabel
+import com.ambi.vpn.ui.theme.isGeminiGeoblocked
 import com.ambi.vpn.ui.theme.isGeminiOk
 import com.ambi.vpn.ui.theme.nodeScanMetrics
 import com.ambi.vpn.ui.theme.pluralNodesRu
@@ -627,10 +628,13 @@ private fun ServerTableRow(
     var menuExpanded by remember { mutableStateOf(false) }
 
     val hasProblem = metrics != null && metrics.ttfbMs == null && metrics.statusText.isNotBlank() && metrics.statusText != "OK"
+    val isAiGeoblocked = !hasProblem && aiFilterActive && isGeminiGeoblocked(metrics)
     val roleOrIssue = when {
         hasProblem -> if (metrics!!.statusText.length > 20) "Таймаут проверки" else metrics.statusText
         node.isReserve -> "Резерв"
-        node.role == NodeRoles.BYPASS || node.role == NodeRoles.AI_US || node.role == NodeRoles.VOICE -> roleLabelRu(node.role)
+        node.role == NodeRoles.BYPASS -> roleLabelRu(node.role)
+        isAiGeoblocked -> "Геоблок ИИ"
+        node.role == NodeRoles.AI_US || node.role == NodeRoles.VOICE -> roleLabelRu(node.role)
         isGeminiOk(metrics) -> geminiBadgeLabel(metrics) ?: "ИИ"
         else -> "Основной"
     }
@@ -714,7 +718,7 @@ private fun ServerTableRow(
             Text(
                 text = roleOrIssue,
                 fontSize = 11.5.sp,
-                color = if (hasProblem) AmbiColors.AmberText else AmbiColors.TextMuted,
+                color = if (hasProblem || isAiGeoblocked) AmbiColors.AmberText else AmbiColors.TextMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

@@ -1031,7 +1031,9 @@ fn split_json_objects_and_text(input: &str) -> (Vec<String>, String) {
             }
         }
 
-        let ch = input[pos..].chars().next().unwrap();
+        let Some(ch) = input[pos..].chars().next() else {
+            break;
+        };
         let next_pos = pos + ch.len_utf8();
         if obj_start.is_none() {
             if ch == '{' {

@@ -209,20 +209,42 @@ async fn download_srs_once(
 async fn download_srs_with_mirrors(
     urls: &[&str],
     active_proxy: Option<&crate::models::LocalProxyAuth>,
+    prefer_proxy: &mut bool,
 ) -> Result<(Vec<u8>, &'static str), String> {
+    let valid_proxy = active_proxy.filter(|p| p.port > 0);
     let mut last_err = String::new();
     for &url in urls {
-        match download_srs_once(url, None).await {
-            Ok(bytes) => return Ok((bytes, "direct")),
-            Err(e) => {
-                last_err = e;
+        if *prefer_proxy {
+            if let Some(auth) = valid_proxy {
+                if let Ok(bytes) = download_srs_once(url, Some(auth)).await {
+                    return Ok((bytes, "proxy-fallback"));
+                }
             }
-        }
-        if let Some(auth) = active_proxy.filter(|p| p.port > 0) {
-            match download_srs_once(url, Some(auth)).await {
-                Ok(bytes) => return Ok((bytes, "proxy-fallback")),
+            match download_srs_once(url, None).await {
+                Ok(bytes) => {
+                    *prefer_proxy = false;
+                    return Ok((bytes, "direct"));
+                }
                 Err(e) => {
                     last_err = e;
+                }
+            }
+        } else {
+            match download_srs_once(url, None).await {
+                Ok(bytes) => return Ok((bytes, "direct")),
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+            if let Some(auth) = valid_proxy {
+                // Once direct fails on the first mirror, prefer active proxy for remaining mirrors
+                // and files instead of burning sequential direct timeouts against blocked CDNs.
+                *prefer_proxy = true;
+                match download_srs_once(url, Some(auth)).await {
+                    Ok(bytes) => return Ok((bytes, "proxy-fallback")),
+                    Err(e) => {
+                        last_err = e;
+                    }
                 }
             }
         }
@@ -240,9 +262,11 @@ pub async fn update_rf_geo_databases(
     paths: &Paths,
     active_proxy: Option<&crate::models::LocalProxyAuth>,
 ) -> Result<GeoUpdateSummary, String> {
-    let (geoip_bytes, via_ip) = download_srs_with_mirrors(GEOIP_RU_URLS, active_proxy).await?;
+    let mut prefer_proxy = false;
+    let (geoip_bytes, via_ip) =
+        download_srs_with_mirrors(GEOIP_RU_URLS, active_proxy, &mut prefer_proxy).await?;
     let (geosite_bytes, via_site) =
-        download_srs_with_mirrors(GEOSITE_RU_URLS, active_proxy).await?;
+        download_srs_with_mirrors(GEOSITE_RU_URLS, active_proxy, &mut prefer_proxy).await?;
 
     let rules_dir = paths.root.join("rules");
     write_validated_srs_atomic(&rules_dir.join("geoip-ru.srs"), &geoip_bytes)?;
@@ -250,7 +274,9 @@ pub async fn update_rf_geo_databases(
 
     let mut total_geosite_bytes = geosite_bytes.len();
     for (file_name, urls) in EXTRA_RU_GEOSITE_FILES {
-        if let Ok((extra_bytes, _)) = download_srs_with_mirrors(urls, active_proxy).await {
+        if let Ok((extra_bytes, _)) =
+            download_srs_with_mirrors(urls, active_proxy, &mut prefer_proxy).await
+        {
             if write_validated_srs_atomic(&rules_dir.join(file_name), &extra_bytes).is_ok() {
                 total_geosite_bytes += extra_bytes.len();
             }

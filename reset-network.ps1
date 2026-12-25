@@ -175,8 +175,19 @@ function Stop-AmbiServiceTunnelViaPipe {
         $reader = New-Object System.IO.StreamReader($pipe, $utf8NoBom)
         $writer.WriteLine('{"cmd":"stop","data_dir":""}')
         $readTask = $reader.ReadLineAsync()
-        $null = $readTask.Wait(1500)
-        return $true
+        if (-not $readTask.Wait(1500)) {
+            return $false
+        }
+        $respLine = $readTask.Result
+        if ([string]::IsNullOrWhiteSpace($respLine)) {
+            return $false
+        }
+        try {
+            $respObj = $respLine | ConvertFrom-Json
+            return ($null -ne $respObj -and $respObj.ok -eq $true)
+        } catch {
+            return ($respLine -match '"ok"\s*:\s*true')
+        }
     } catch {
         return $false
     } finally {

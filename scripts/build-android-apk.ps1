@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
     [switch]$RebuildCores,
+    [switch]$AllowStaleCores,
+    [switch]$RequireUpdatePubkey,
     [string]$SigningKeyPath = ""
 )
 
@@ -21,9 +23,29 @@ $MissingSo = $RequiredSos | Where-Object { -not (Test-Path (Join-Path $JniDir $_
 
 if ($RebuildCores -or $MissingSo.Count -gt 0) {
     Write-Host "[1/4] Building native JNI cores..."
-    & (Join-Path $PSScriptRoot "build-android-cores.ps1")
+    $coreArgs = @{}
+    if ($RequireUpdatePubkey) { $coreArgs.RequireUpdatePubkey = $true }
+    & (Join-Path $PSScriptRoot "build-android-cores.ps1") @coreArgs
     if ($LASTEXITCODE -ne 0) { throw "build-android-cores.ps1 failed with exit code $LASTEXITCODE" }
 } else {
+    $oldestSoTime = ($RequiredSos | ForEach-Object { (Get-Item -LiteralPath (Join-Path $JniDir $_)).LastWriteTimeUtc } | Sort-Object | Select-Object -First 1)
+    $srcDirs = @(
+        (Join-Path $RepoRoot "crates\rf-vpn-core\src"),
+        (Join-Path $RepoRoot "crates\ambi-android-ffi\src"),
+        (Join-Path $RepoRoot "android\go-singbox"),
+        (Join-Path $RepoRoot "android\go-xray")
+    ) | Where-Object { Test-Path -LiteralPath $_ }
+    $newestSrc = $srcDirs | ForEach-Object {
+        Get-ChildItem -LiteralPath $_ -Recurse -File | Where-Object { $_.Extension -in ".rs", ".go", ".toml", ".mod", ".sum" }
+    } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+    if ($newestSrc -and $newestSrc.LastWriteTimeUtc -gt $oldestSoTime) {
+        $msg = "Native JNI libraries in $JniDir are older than source file '$($newestSrc.FullName)' ($($oldestSoTime.ToString('u')) < $($newestSrc.LastWriteTimeUtc.ToString('u'))). Pass -RebuildCores (or -AllowStaleCores to override)."
+        if ($AllowStaleCores) {
+            Write-Warning $msg
+        } else {
+            throw $msg
+        }
+    }
     Write-Host "[1/4] Native JNI cores present in $JniDir (pass -RebuildCores to force rebuild)."
 }
 
@@ -113,7 +135,24 @@ New-Item -ItemType Directory -Force -Path $DistAndroidDir | Out-Null
 $ReleaseApkDst = Join-Path $DistAndroidDir "Ambi-$AndroidVersion-android-arm64-v8a.apk"
 Copy-Item $ReleaseApkSrc $ReleaseApkDst -Force
 
-$BuildToolsDir = Join-Path $env:ANDROID_HOME "build-tools\35.0.1"
+$BuildToolsRoot = Join-Path $env:ANDROID_HOME "build-tools"
+if (-not (Test-Path -LiteralPath $BuildToolsRoot)) {
+    throw "Android SDK build-tools directory not found: $BuildToolsRoot"
+}
+$BuildToolsCandidates = Get-ChildItem -LiteralPath $BuildToolsRoot -Directory | Where-Object {
+    (Test-Path -LiteralPath (Join-Path $_.FullName "zipalign.exe")) -and
+    (Test-Path -LiteralPath (Join-Path $_.FullName "apksigner.bat")) -and
+    (Test-Path -LiteralPath (Join-Path $_.FullName "aapt2.exe"))
+} | Sort-Object -Descending -Property {
+    $v = $null
+    if ([version]::TryParse(($_.Name -replace '-.*$', ''), [ref]$v)) { $v } else { [version]"0.0.0" }
+}
+$SelectedBuildTools = $BuildToolsCandidates | Select-Object -First 1
+if (-not $SelectedBuildTools) {
+    throw "No valid Android build-tools (with zipalign.exe, apksigner.bat, aapt2.exe) found under $BuildToolsRoot"
+}
+$BuildToolsDir = $SelectedBuildTools.FullName
+Write-Host "  - Using Android build-tools: $($SelectedBuildTools.Name)"
 $ZipAlign = Join-Path $BuildToolsDir "zipalign.exe"
 $ApkSigner = Join-Path $BuildToolsDir "apksigner.bat"
 $Aapt2 = Join-Path $BuildToolsDir "aapt2.exe"

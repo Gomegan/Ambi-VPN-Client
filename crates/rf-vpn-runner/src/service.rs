@@ -184,8 +184,8 @@ fn validate_dns_ipv4(raw: &str) -> Result<String, String> {
     let ip: Ipv4Addr = trimmed
         .parse()
         .map_err(|_| "Некорректный IPv4-адрес прямого DNS".to_string())?;
-    if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
-        return Err("Недопустимый IPv4-адрес прямого DNS".to_string());
+    if !rf_vpn_core::http_safe::is_public_routable_ip(std::net::IpAddr::V4(ip)) {
+        return Err("Укажите публичный IPv4-адрес прямого DNS (например, 77.88.8.8 или 1.1.1.1)".to_string());
     }
     Ok(ip.to_string())
 }

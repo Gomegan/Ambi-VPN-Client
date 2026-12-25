@@ -216,14 +216,16 @@ Section "Ambi и служба AmbiService" SecCore
     Abort "$0"
   ${EndIf}
 
-  ; Stop running AmbiService, Ambi.exe, and any standalone runners/cores inside $INSTDIR
+  ; Stop running AmbiService, and any Ambi.exe / standalone runners/cores strictly inside $INSTDIR
   IfFileExists "$INSTDIR\rf-vpn-runner.exe" 0 +3
     nsExec::ExecToLog '"$INSTDIR\rf-vpn-runner.exe" stop'
     Pop $0
   nsExec::ExecToLog '"$SYSDIR\sc.exe" stop AmbiService'
   Pop $0
-  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM Ambi.exe /F'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AMBI_INSTDIR", w "$INSTDIR")'
+  nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$d=[IO.Path]::GetFullPath($$env:AMBI_INSTDIR).TrimEnd([char]92)+[char]92; Get-CimInstance Win32_Process | Where-Object { $$_.Name -ieq 'Ambi.exe' -and $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$d,[StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
   Pop $0
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AMBI_INSTDIR", p 0)'
   ; Wait up to 10s for AmbiService to reach STOPPED state instead of blind Sleep
   StrCpy $R0 0
   wait_stop_install:
@@ -417,13 +419,17 @@ Section "Uninstall"
   nsExec::ExecToLog '"$SYSDIR\sc.exe" delete AmbiService'
   Pop $0
 
-  ; Stop Ambi.exe and any stray cores from $INSTDIR
-  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /IM Ambi.exe /F'
+  ; Stop Ambi.exe and any stray cores strictly launched from $INSTDIR (never kills portable copies)
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AMBI_INSTDIR", w "$INSTDIR")'
+  nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$$d=[IO.Path]::GetFullPath($$env:AMBI_INSTDIR).TrimEnd([char]92)+[char]92; Get-CimInstance Win32_Process | Where-Object { ($$_.Name -in 'Ambi.exe','rf-vpn-runner.exe','sing-box.exe','xray.exe') -and $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$d,[StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
   Pop $0
+  System::Call 'kernel32::SetEnvironmentVariableW(w "AMBI_INSTDIR", p 0)'
   Sleep 400
 
   ; Restore/clear ONLY Ambi's system proxy using reset-network.ps1 (leaves third-party proxies intact)
+  ; and remove stale coexistence.json in user profile
   SetShellVarContext current
+  Delete "$LOCALAPPDATA\Ambi\coexistence.json"
   IfFileExists "$INSTDIR\reset-network.ps1" 0 +3
     nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\reset-network.ps1" -UserRuntimeDir "$LOCALAPPDATA\Ambi\runtime"'
     Pop $0

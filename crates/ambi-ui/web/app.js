@@ -1161,6 +1161,7 @@
         const selected = serverFilter === "ai" ? selAi : selMain;
 
         const hasProblem = !!(m && m.ttfb_ms == null && m.status_text && m.status_text !== "OK");
+        const isAiGeoblocked = !hasProblem && serverFilter === "ai" && isGeminiGeoblocked(m);
         const problemText = hasProblem
           ? (m.status_text.length > 18 ? "Таймаут проверки" : m.status_text)
           : "";
@@ -1169,7 +1170,11 @@
           roleText = problemText;
         } else if (n.isReserve) {
           roleText = "Резерв";
-        } else if (n.role === "bypass" || n.role === "aius" || n.role === "voice") {
+        } else if (n.role === "bypass") {
+          roleText = roleLabelRu(n.role);
+        } else if (isAiGeoblocked) {
+          roleText = "Геоблок ИИ";
+        } else if (n.role === "aius" || n.role === "voice") {
           roleText = roleLabelRu(n.role);
         } else if (isGeminiOk(m)) {
           roleText = geminiBadgeLabel(m) || "ИИ";
@@ -1190,7 +1195,7 @@
               </div>
               <div class="srv-sub-line">${esc(n.subscriptionName)} <span class="mono" style="font-size:11px">${esc(n.protocol.toUpperCase())}</span> ${formatUdpBadgesHtml(m)}</div>
             </div>
-            <span class="srv-role-col${hasProblem ? " is-warn" : ""}" title="${esc(hasProblem && m?.status_text ? m.status_text : roleText)}">${esc(roleText)}</span>
+            <span class="srv-role-col${hasProblem || isAiGeoblocked ? " is-warn" : ""}" title="${esc(hasProblem && m?.status_text ? m.status_text : roleText)}">${esc(roleText)}</span>
             <span class="srv-speed-col mono">${speedText}</span>
             <span class="srv-ping-col mono">${pingText}</span>
             <button type="button" class="btn-square btn-row-menu" data-srv-menu="${esc(n.tag)}" aria-label="Действия с сервером" aria-haspopup="menu" aria-expanded="false">⋯</button>

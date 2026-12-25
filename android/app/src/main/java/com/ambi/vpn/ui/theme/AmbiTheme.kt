@@ -263,6 +263,12 @@ fun isGeminiOk(metrics: NodeScanMetrics?): Boolean {
     return status.startsWith("ОК") || status.startsWith("OK")
 }
 
+fun isGeminiGeoblocked(metrics: NodeScanMetrics?): Boolean {
+    val status = metrics?.geminiStatus ?: return false
+    return status.startsWith("Геоблок", ignoreCase = true) ||
+        status.startsWith("Нет доступа", ignoreCase = true)
+}
+
 fun geminiBadgeLabel(metrics: NodeScanMetrics?): String? {
     val status = metrics?.geminiStatus ?: return null
     if (!(status.startsWith("ОК") || status.startsWith("OK"))) return null
