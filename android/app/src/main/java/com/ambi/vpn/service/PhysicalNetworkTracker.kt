@@ -34,16 +34,19 @@ class PhysicalNetworkTracker(
 
     @Volatile
     private var lastActiveNonVpnHandle: Long? = null
-    @Volatile
+    private val emitLock = Any()
     private var lastEmittedSignature: String? = null
 
+    @Volatile
     private var callback: ConnectivityManager.NetworkCallback? = null
 
     fun start(): PhysicalNetworkSnapshot {
         stop()
         seedCurrentNetworks()
         val snap = computeSnapshot()
-        lastEmittedSignature = snapshotSignature(snap)
+        synchronized(emitLock) {
+            lastEmittedSignature = snapshotSignature(snap)
+        }
         onChanged(snap)
 
         val cmRef = cm ?: return snap
@@ -121,8 +124,15 @@ class PhysicalNetworkTracker(
     private fun emitIfChanged() {
         val snap = computeSnapshot()
         val sig = snapshotSignature(snap)
-        if (sig != lastEmittedSignature) {
-            lastEmittedSignature = sig
+        val shouldEmit = synchronized(emitLock) {
+            if (sig != lastEmittedSignature) {
+                lastEmittedSignature = sig
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldEmit) {
             onChanged(snap)
         }
     }
@@ -146,7 +156,9 @@ class PhysicalNetworkTracker(
             capabilityScoreKeys.clear()
             ifaceIndexCache.clear()
         }
-        lastEmittedSignature = null
+        synchronized(emitLock) {
+            lastEmittedSignature = null
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -181,21 +193,22 @@ class PhysicalNetworkTracker(
     private fun computeSnapshot(): PhysicalNetworkSnapshot {
         val cmRef = cm
         val activeHint = lastActiveNonVpnHandle
-        val chosen = synchronized(nonVpnNetworks) {
-            nonVpnNetworks.values.maxByOrNull { (net, caps) ->
-                var score = 0
-                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 100
-                val lp = cmRef?.getLinkProperties(net)
-                val hasDefaultRoute = runCatching { lp?.routes?.any { it.isDefaultRoute } == true }
-                    .getOrDefault(false)
-                if (hasDefaultRoute) score += 50
-                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)) score += 25
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) score += 40
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) score += 30
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) score += 10
-                if (activeHint != null && net.networkHandle == activeHint) score += 12
-                score
-            }
+        val snapshotEntries = synchronized(nonVpnNetworks) {
+            nonVpnNetworks.values.toList()
+        }
+        val chosen = snapshotEntries.maxByOrNull { (net, caps) ->
+            var score = 0
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 100
+            val lp = cmRef?.getLinkProperties(net)
+            val hasDefaultRoute = runCatching { lp?.routes?.any { it.isDefaultRoute } == true }
+                .getOrDefault(false)
+            if (hasDefaultRoute) score += 50
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)) score += 25
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) score += 40
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) score += 30
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) score += 10
+            if (activeHint != null && net.networkHandle == activeHint) score += 12
+            score
         }
 
         if (chosen == null || cmRef == null) {

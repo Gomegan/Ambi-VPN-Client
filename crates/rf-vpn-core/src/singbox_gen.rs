@@ -243,6 +243,7 @@ pub struct SelectorPlan {
     pub has_auto_udp: bool,
     pub has_auto_bypass: bool,
     pub auto_eu_tags: Vec<String>,
+    pub normal_eu_tags: Vec<String>,
     pub auto_ai_tags: Vec<String>,
     pub auto_udp_tags: Vec<String>,
     pub auto_bypass_tags: Vec<String>,
@@ -804,13 +805,19 @@ pub fn build_selector_plan_with_cache(
         .iter()
         .filter(|item| !item.0 && item.1 == 0 && item.2 <= 1)
         .count();
+    let healthy_any_count = udp_ranked
+        .iter()
+        .filter(|item| !item.0 && item.1 == 0)
+        .count();
     let auto_udp_tags: Vec<String> = udp_ranked
         .into_iter()
         .filter(|item| {
             if healthy_native_count >= 2 {
                 !item.0 && item.1 == 0 && item.2 == 0
-            } else if healthy_non_xhttp_count >= 1 {
-                item.2 <= 1
+            } else if healthy_non_xhttp_count >= 2 {
+                !item.0 && item.1 == 0 && item.2 <= 1
+            } else if healthy_any_count >= 1 {
+                !item.0 && item.1 == 0
             } else {
                 true
             }
@@ -1027,6 +1034,7 @@ pub fn build_selector_plan_with_cache(
     };
 
     let sorted_bypass_tags = sort_tags_by_latency(nodes, &bypass_urltest_tags, scan_cache);
+    let sorted_normal_eu_tags = sort_tags_by_latency(nodes, &eu_urltest_tags, scan_cache);
     Ok(SelectorPlan {
         auto_mode_active,
         ai_auto_mode_active,
@@ -1037,6 +1045,7 @@ pub fn build_selector_plan_with_cache(
         has_auto_udp,
         has_auto_bypass,
         auto_eu_tags: effective_auto_eu_tags,
+        normal_eu_tags: sorted_normal_eu_tags,
         auto_ai_tags: effective_auto_ai_tags,
         auto_udp_tags,
         auto_bypass_tags: sorted_bypass_tags,
@@ -1334,6 +1343,10 @@ fn generate_singbox_config_inner(
 
         let sb_tag = node.tag.clone();
         let node_needs_frag = lookup_node_metric(&scan_cache, node)
+            .filter(|m| {
+                m.measured_via_bridge.is_none()
+                    || m.measured_via_bridge == Some(node.needs_xray_bridge)
+            })
             .and_then(|m| m.needs_fragment)
             == Some(true);
         let apply_frag = state.force_tls_fragment || node_needs_frag;
@@ -3021,6 +3034,25 @@ mod tests {
         let plan = build_selector_plan_with_cache(&nodes, &AppState::default(), Some(&cache)).unwrap();
         assert_eq!(plan.auto_udp_tags, vec!["SE-shvetsiya", "NL-Netherland"]);
         assert!(!plan.auto_udp_tags.contains(&"EU-Lithuania".to_string()));
+
+        // When only 1 healthy non-XHTTP node exists alongside a broken/lossy non-XHTTP node
+        // and a healthy XHTTP node, broken non-XHTTP must be excluded while healthy XHTTP stays as fallback.
+        let broken_de = mk_node("n4", "DE-broken", NodeRole::Eu, false);
+        let mut cache_single_native = HashMap::new();
+        cache_single_native.insert("SE-shvetsiya".into(), mk_u("SE-shvetsiya", 240, 45, 8, false));
+        cache_single_native.insert("EU-Lithuania".into(), mk_u("EU-Lithuania", 170, 96, 8, true));
+        let mut broken_m = mk_u("DE-broken", 200, 50, 5, false);
+        broken_m.udp_ok = Some(false);
+        broken_m.udp_loss_pct = Some(100);
+        cache_single_native.insert("DE-broken".into(), broken_m);
+        let single_plan = build_selector_plan_with_cache(
+            &[broken_de, lt.clone(), mk_node("n1", "SE-shvetsiya", NodeRole::Eu, false)],
+            &AppState::default(),
+            Some(&cache_single_native),
+        )
+        .unwrap();
+        assert_eq!(single_plan.auto_udp_tags, vec!["SE-shvetsiya", "EU-Lithuania"]);
+        assert!(!single_plan.auto_udp_tags.contains(&"DE-broken".to_string()));
 
         let ports = RuntimePorts {
             mixed_port: 17808,

@@ -226,6 +226,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"regexp"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -652,58 +653,131 @@ func protectActiveSocketControlFd(fd int32) error {
 	return nil
 }
 
+var (
+	reSingboxAnsiEsc    = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	reSingboxProxyUri   = regexp.MustCompile(`(?i)\b(?:vless|vmess|trojan|ss|shadowsocks|hysteria2|hy2|tuic|anytls|socks5|socks)://[^\s"'<>]+`)
+	reSingboxAuthHeader = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[^\s"',;\}]+`)
+	reSingboxSecretKv   = regexp.MustCompile(`(?i)\b(password|pass|passwd|username|user|secret|token|auth|uuid|pbk|sid|key)(["']?\s*[:=]\s*)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|\[[^\]]*\]|[^\s,;}\])&]+)`)
+	reSingboxUuidVal    = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+)
+
+func sanitizeLogLine(line string) string {
+	s := reSingboxAnsiEsc.ReplaceAllString(line, "")
+	s = reSingboxProxyUri.ReplaceAllString(s, "[REDACTED_PROXY_URI]")
+	s = reSingboxAuthHeader.ReplaceAllString(s, "$1 [REDACTED]")
+	s = reSingboxSecretKv.ReplaceAllString(s, "$1$2[REDACTED]")
+	s = reSingboxUuidVal.ReplaceAllString(s, "[REDACTED_UUID]")
+	return s
+}
+
 func exchangeProtectedDoH(
 	ctx context.Context,
 	message []byte,
 	protectFn func(fd int32) error,
 ) ([]byte, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	svcMu.Lock()
 	netHandle := cachedIface.netHandle
 	svcMu.Unlock()
 	client := getPooledDohClient(netHandle, protectFn)
 
-	// Prefer foreign DoH first for anti-censorship integrity, then Yandex DoH for domestic/BS reachability.
-	endpoints := []string{
-		"https://1.1.1.1/dns-query",
-		"https://8.8.8.8/dns-query",
-		"https://77.88.8.8/dns-query",
-	}
-	var lastErr error
-	for _, ep := range endpoints {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		reqCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	dohCtx, cancelDoh := context.WithTimeout(ctx, 2200*time.Millisecond)
+	defer cancelDoh()
+
+	queryEndpoint := func(ep string) ([]byte, error) {
+		reqCtx, cancel := context.WithTimeout(dohCtx, 1800*time.Millisecond)
+		defer cancel()
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ep, bytes.NewReader(message))
 		if err != nil {
-			cancel()
-			lastErr = err
-			continue
+			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/dns-message")
 		req.Header.Set("Accept", "application/dns-message")
 		resp, err := client.Do(req)
 		if err != nil {
-			cancel()
-			lastErr = err
-			continue
+			return nil, err
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		cancel()
 		if readErr != nil || resp.StatusCode != http.StatusOK || len(body) < 12 {
-			lastErr = fmt.Errorf("doh %s status=%d", ep, resp.StatusCode)
-			continue
+			return nil, fmt.Errorf("doh %s status=%d", ep, resp.StatusCode)
 		}
 		if body[0] != message[0] || body[1] != message[1] {
 			body[0] = message[0]
 			body[1] = message[1]
 		}
 		if isSinkholeDnsReply(message, body) {
-			lastErr = fmt.Errorf("doh %s returned sinkhole", ep)
-			continue
+			return nil, fmt.Errorf("doh %s returned sinkhole", ep)
 		}
 		return body, nil
+	}
+
+	type dohResult struct {
+		body []byte
+		err  error
+	}
+
+	// Prefer foreign DoH concurrently first for anti-censorship integrity, hedging Yandex DoH
+	// after 500ms (or immediately if both foreign endpoints fail) so total DoH stays bounded.
+	foreignEps := []string{
+		"https://1.1.1.1/dns-query",
+		"https://8.8.8.8/dns-query",
+	}
+	yandexEp := "https://77.88.8.8/dns-query"
+
+	resCh := make(chan dohResult, len(foreignEps)+1)
+	foreignDone := make(chan struct{})
+	var foreignWg sync.WaitGroup
+	for _, ep := range foreignEps {
+		foreignWg.Add(1)
+		go func(target string) {
+			defer foreignWg.Done()
+			body, err := queryEndpoint(target)
+			resCh <- dohResult{body: body, err: err}
+		}(ep)
+	}
+	go func() {
+		foreignWg.Wait()
+		close(foreignDone)
+	}()
+
+	go func() {
+		timer := time.NewTimer(500 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-dohCtx.Done():
+			resCh <- dohResult{err: dohCtx.Err()}
+			return
+		case <-foreignDone:
+			if dohCtx.Err() != nil {
+				resCh <- dohResult{err: dohCtx.Err()}
+				return
+			}
+		case <-timer.C:
+		}
+		body, err := queryEndpoint(yandexEp)
+		resCh <- dohResult{body: body, err: err}
+	}()
+
+	total := len(foreignEps) + 1
+	var lastErr error
+	for i := 0; i < total; i++ {
+		select {
+		case r := <-resCh:
+			if r.err == nil && len(r.body) >= 12 {
+				return r.body, nil
+			}
+			if r.err != nil {
+				lastErr = r.err
+			}
+		case <-dohCtx.Done():
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, dohCtx.Err()
+		}
 	}
 	if lastErr != nil {
 		return nil, lastErr
@@ -717,8 +791,12 @@ func exchangeRawDNS(
 	message []byte,
 	protectFn func(fd int32) error,
 ) ([]byte, error) {
-	ctx, cancelAll := context.WithTimeout(parentCtx, 4500*time.Millisecond)
+	ctx, cancelAll := context.WithTimeout(parentCtx, 5000*time.Millisecond)
 	defer cancelAll()
+	// Reserve at least ~2.8s out of 5s for protected DoH fallback so slow/blackholed UDP servers
+	// never starve DoH.
+	plainCtx, cancelPlain := context.WithTimeout(ctx, 2200*time.Millisecond)
+	defer cancelPlain()
 	retryEmptyOrNx := isAddressQueryType(message)
 	makeDialer := func(timeout time.Duration) *net.Dialer {
 		d := &net.Dialer{Timeout: timeout}
@@ -736,15 +814,23 @@ func exchangeRawDNS(
 		return d
 	}
 
+	cappedDeadline := func(subCtx context.Context, maxDur time.Duration) time.Time {
+		dl := time.Now().Add(maxDur)
+		if ctxDl, ok := subCtx.Deadline(); ok && ctxDl.Before(dl) {
+			return ctxDl
+		}
+		return dl
+	}
+
 	exchangeUDP := func(server string) ([]byte, bool, error) {
-		dialCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		dialCtx, cancel := context.WithTimeout(plainCtx, 900*time.Millisecond)
 		defer cancel()
-		conn, err := makeDialer(1500*time.Millisecond).DialContext(dialCtx, "udp", net.JoinHostPort(server, "53"))
+		conn, err := makeDialer(900*time.Millisecond).DialContext(dialCtx, "udp", net.JoinHostPort(server, "53"))
 		if err != nil {
 			return nil, false, err
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+		_ = conn.SetDeadline(cappedDeadline(dialCtx, 900*time.Millisecond))
 		if _, err := conn.Write(message); err != nil {
 			return nil, false, err
 		}
@@ -761,14 +847,14 @@ func exchangeRawDNS(
 	}
 
 	exchangeTCP := func(server string) ([]byte, error) {
-		dialCtx, cancel := context.WithTimeout(ctx, 2000*time.Millisecond)
+		dialCtx, cancel := context.WithTimeout(plainCtx, 1200*time.Millisecond)
 		defer cancel()
-		conn, err := makeDialer(2000*time.Millisecond).DialContext(dialCtx, "tcp", net.JoinHostPort(server, "53"))
+		conn, err := makeDialer(1200*time.Millisecond).DialContext(dialCtx, "tcp", net.JoinHostPort(server, "53"))
 		if err != nil {
 			return nil, err
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(2000 * time.Millisecond))
+		_ = conn.SetDeadline(cappedDeadline(dialCtx, 1200*time.Millisecond))
 		pkt := make([]byte, 2+len(message))
 		binary.BigEndian.PutUint16(pkt[:2], uint16(len(message)))
 		copy(pkt[2:], message)
@@ -796,18 +882,33 @@ func exchangeRawDNS(
 	var lastErr error
 	var lastValidResp []byte
 	for _, server := range servers {
+		if plainCtx.Err() != nil {
+			break
+		}
 		resp, truncated, err := exchangeUDP(server)
 		if err != nil || truncated {
-			tcpResp, tcpErr := exchangeTCP(server)
-			if tcpErr != nil {
-				if err != nil {
-					lastErr = err
-				} else {
-					lastErr = tcpErr
+			// Only retry over TCP:53 when the UDP answer was truncated (TC=1) or failed with a
+			// non-timeout error; avoid burning TCP timeouts against UDP-blackholed carrier resolvers.
+			isUdpTimeout := false
+			if err != nil {
+				var netErr net.Error
+				isUdpTimeout = errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) || (errors.As(err, &netErr) && netErr.Timeout())
+			}
+			if truncated || (!isUdpTimeout && plainCtx.Err() == nil) {
+				tcpResp, tcpErr := exchangeTCP(server)
+				if tcpErr != nil {
+					if err != nil {
+						lastErr = err
+					} else {
+						lastErr = tcpErr
+					}
+					continue
 				}
+				resp = tcpResp
+			} else {
+				lastErr = err
 				continue
 			}
-			resp = tcpResp
 		}
 		rcode := resp[3] & 0x0f
 		ancount := binary.BigEndian.Uint16(resp[6:8])
@@ -889,7 +990,7 @@ func (p *ambiPlatform) OpenTun(_ libbox.TunOptions) (int32, error) {
 }
 
 func (p *ambiPlatform) WriteLog(message string) {
-	line := strings.TrimRight(message, "\r\n")
+	line := sanitizeLogLine(strings.TrimRight(message, "\r\n"))
 	if line == "" {
 		return
 	}

@@ -232,6 +232,7 @@ data class PreparedTunnelPlan(
     val tunMtu: Int = 1280,
     val androidSelectedPackages: List<String> = emptyList(),
     val androidExcludedPackages: List<String> = emptyList(),
+    val normalEuTags: List<String> = emptyList(),
 )
 
 @Serializable

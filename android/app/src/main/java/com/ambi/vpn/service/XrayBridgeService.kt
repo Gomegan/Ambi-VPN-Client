@@ -33,10 +33,13 @@ class XrayBridgeService : Service() {
     private val lifecycleMutex = Mutex()
     private val myInstanceGen = instanceGen.incrementAndGet()
     private var networkTracker: PhysicalNetworkTracker? = null
+    @Volatile
+    private var activeBridgePort: Int = 0
 
     private val incomingHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
             val replyTo = msg.replyTo
+            val seq = msg.arg1
             when (msg.what) {
                 ServiceIpcContract.MSG_START_XRAY -> {
                     val data = msg.data
@@ -57,14 +60,19 @@ class XrayBridgeService : Service() {
                             ok = (err == null),
                             error = err,
                             dohSummary = doh,
+                            seq = seq,
                         )
                     }
                 }
 
                 ServiceIpcContract.MSG_PING_XRAY -> {
-                    val seq = msg.arg1
+                    val requestedPort = msg.arg2
                     serviceScope.launch {
-                        val alive = runCatching { NativeXray.nativeIsRunning() }.getOrDefault(false)
+                        val coreRunning = runCatching { NativeXray.nativeIsRunning() }.getOrDefault(false)
+                        val portToProbe = if (requestedPort > 0) requestedPort else activeBridgePort
+                        val alive = coreRunning && (
+                            portToProbe <= 0 || isBridgePortOpenNow(portToProbe, timeoutMs = 500)
+                        )
                         val doh = runCatching { NativeXray.nativeGetDohSummary() }.getOrDefault("")
                         sendPong(replyTo, alive = alive, seq = seq, dohSummary = doh)
                     }
@@ -73,12 +81,18 @@ class XrayBridgeService : Service() {
                 ServiceIpcContract.MSG_STOP_XRAY -> {
                     serviceScope.launch {
                         val err = lifecycleMutex.withLock {
+                            activeBridgePort = 0
                             stopNetworkTracker()
                             synchronized(nativeLifecycleLock) {
                                 runCatching { NativeXray.nativeStop() }.getOrElse { it.message }
                             }
                         }
-                        sendReply(replyTo, ok = err.isNullOrEmpty(), error = err?.ifEmpty { null })
+                        sendReply(
+                            replyTo,
+                            ok = err.isNullOrEmpty(),
+                            error = err?.ifEmpty { null },
+                            seq = seq,
+                        )
                     }
                 }
 
@@ -157,22 +171,27 @@ class XrayBridgeService : Service() {
             synchronized(nativeLifecycleLock) {
                 runCatching { NativeXray.nativeStop() }
             }
+            activeBridgePort = 0
             stopNetworkTracker()
             return "Xray не открыл локальный SOCKS5-мост 127.0.0.1:$bridgePort"
         }
+        activeBridgePort = bridgePort
         return null
+    }
+
+    private fun isBridgePortOpenNow(port: Int, timeoutMs: Int = 500): Boolean {
+        return runCatching {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress("127.0.0.1", port), timeoutMs)
+                true
+            }
+        }.getOrDefault(false)
     }
 
     private suspend fun waitForBridgePort(port: Int, timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            val open = runCatching {
-                Socket().use { sock ->
-                    sock.connect(InetSocketAddress("127.0.0.1", port), 150)
-                    true
-                }
-            }.getOrDefault(false)
-            if (open) return true
+            if (isBridgePortOpenNow(port, timeoutMs = 150)) return true
             delay(100L)
         }
         return false
@@ -183,9 +202,10 @@ class XrayBridgeService : Service() {
         ok: Boolean,
         error: String?,
         dohSummary: String = "",
+        seq: Int = 0,
     ) {
         if (replyTo == null) return
-        val msg = Message.obtain(null, ServiceIpcContract.MSG_XRAY_RESULT).apply {
+        val msg = Message.obtain(null, ServiceIpcContract.MSG_XRAY_RESULT, seq, 0).apply {
             data = Bundle().apply {
                 putBoolean(ServiceIpcContract.BUNDLE_OK, ok)
                 if (!error.isNullOrBlank()) {

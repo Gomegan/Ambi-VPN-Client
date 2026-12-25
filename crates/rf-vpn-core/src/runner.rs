@@ -536,6 +536,10 @@ fn generate_for_nodes_inner(
             scan_cache
                 .get(&n.key)
                 .or_else(|| scan_cache.get(&n.tag))
+                .filter(|m| {
+                    m.measured_via_bridge.is_none()
+                        || m.measured_via_bridge == Some(n.needs_xray_bridge)
+                })
                 .and_then(|m| m.needs_fragment)
                 == Some(true)
         })

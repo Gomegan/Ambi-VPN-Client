@@ -11,8 +11,8 @@ use rf_vpn_core::clash_api::{
 };
 use rf_vpn_core::geo_update::{read_geo_rules_updated_at, update_rf_geo_databases};
 use rf_vpn_core::models::{
-    AppMode, AppState, ControlInfo, NodeRole, RoleOverride, RoutePolicy, SubscriptionEntry,
-    SubscriptionPriority, SubscriptionQuota, TrafficScenario, TunStack,
+    AppMode, AppState, ControlInfo, LocalProxyAuth, NodeRole, RoleOverride, RoutePolicy,
+    SubscriptionEntry, SubscriptionPriority, SubscriptionQuota, TrafficScenario, TunStack,
 };
 use rf_vpn_core::parser::parse_subscription_text;
 use rf_vpn_core::paths::{read_control_file_checked, Paths};
@@ -109,6 +109,7 @@ struct PreparedTunnelPlan {
     tun_mtu: u16,
     android_selected_packages: Vec<String>,
     android_excluded_packages: Vec<String>,
+    normal_eu_tags: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -616,6 +617,16 @@ impl AndroidCore {
         }))
     }
 
+    fn active_local_proxy_auth(&self) -> Option<LocalProxyAuth> {
+        let ctrl = read_control_file_checked(&self.paths)?;
+        let auth = ctrl.local_proxy_auth()?;
+        if is_local_port_open(auth.port) {
+            Some(auth)
+        } else {
+            None
+        }
+    }
+
     fn apply_plan_if_live(&self, plan: &SelectorPlan) -> Result<(), String> {
         if let Some(ctrl) = read_control_file_checked(&self.paths) {
             if is_local_port_open(ctrl.clash_port) {
@@ -686,12 +697,22 @@ impl AndroidCore {
                         state.direct_dns.trim()
                     };
 
-                    let per_node_fragment_ids: HashSet<String> =
-                        load_scan_cache(&self.paths)
-                            .into_iter()
-                            .filter(|(_, m)| m.needs_fragment == Some(true))
-                            .map(|(k, _)| k)
-                            .collect();
+                    let scan_cache = load_scan_cache(&self.paths);
+                    let per_node_fragment_ids: HashSet<String> = nodes
+                        .iter()
+                        .filter(|n| {
+                            scan_cache
+                                .get(&n.key)
+                                .or_else(|| scan_cache.get(&n.tag))
+                                .filter(|m| {
+                                    m.measured_via_bridge.is_none()
+                                        || m.measured_via_bridge == Some(n.needs_xray_bridge)
+                                })
+                                .and_then(|m| m.needs_fragment)
+                                == Some(true)
+                        })
+                        .map(|n| n.id.clone())
+                        .collect();
                     let xray_opts = XrayGenOptions {
                         allow_insecure_tls: state.allow_insecure_tls,
                         force_tls_fragment: state.force_tls_fragment,
@@ -822,6 +843,7 @@ impl AndroidCore {
                     tun_mtu: resolve_effective_tun_mtu(&state, true),
                     android_selected_packages: state.android_selected_packages,
                     android_excluded_packages: state.android_excluded_packages,
+                    normal_eu_tags: plan.normal_eu_tags,
                 };
                 serde_json::to_value(out).map_err(|e| format!("{e}"))
             }
@@ -1232,7 +1254,7 @@ impl AndroidCore {
                 use_active_proxy,
             } => {
                 let proxy = if use_active_proxy {
-                    read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth())
+                    self.active_local_proxy_auth()
                 } else {
                     None
                 };
@@ -1249,7 +1271,7 @@ impl AndroidCore {
                 use_active_proxy,
             } => {
                 let proxy = if use_active_proxy {
-                    read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth())
+                    self.active_local_proxy_auth()
                 } else {
                     None
                 };
@@ -1267,7 +1289,7 @@ impl AndroidCore {
                 use_active_proxy,
             } => {
                 let proxy = if use_active_proxy {
-                    read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth())
+                    self.active_local_proxy_auth()
                 } else {
                     None
                 };
@@ -1287,7 +1309,7 @@ impl AndroidCore {
             } => {
                 let safe_dest = self.validate_update_dest_path(&dest_path)?;
                 let proxy = if use_active_proxy {
-                    read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth())
+                    self.active_local_proxy_auth()
                 } else {
                     None
                 };
@@ -1300,8 +1322,7 @@ impl AndroidCore {
                 Ok(json!({ "sha256": sha256 }))
             }
             ApiCommand::UpdateGeoRules => {
-                let proxy =
-                    read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth());
+                let proxy = self.active_local_proxy_auth();
                 let summary = self
                     .runtime
                     .block_on(update_rf_geo_databases(&self.paths, proxy.as_ref()))?;
@@ -1708,7 +1729,7 @@ impl AndroidCore {
         let (hwid, active_proxy) = {
             let _g = lock_or_recover(&self.state_lock);
             let s = load_state(&self.paths);
-            let mp = read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth());
+            let mp = self.active_local_proxy_auth();
             (s.device_hwid, mp)
         };
 
@@ -1837,7 +1858,7 @@ impl AndroidCore {
                 .map(|u| u.trim().to_string())
                 .filter(|u| !u.is_empty())
                 .ok_or_else(|| "У этой подписки нет URL для обновления".to_string())?;
-            let mp = read_control_file_checked(&self.paths).and_then(|c| c.local_proxy_auth());
+            let mp = self.active_local_proxy_auth();
             (
                 url,
                 sub.ua_profile.clone(),
@@ -2258,6 +2279,106 @@ mod tests {
             ),
         );
         assert_eq!(upd["allowInsecureTls"], true);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn android_prepare_tunnel_maps_per_node_fragment_cache_keys_to_node_ids() {
+        let tmp = std::env::temp_dir().join(format!("ambi_android_k1_{}", random_hex(4)));
+        let _ = fs::remove_dir_all(&tmp);
+        let core = AndroidCore::new(&tmp).expect("AndroidCore init");
+
+        let raw_nodes = concat!(
+            "vless://11111111-1111-4111-8111-111111111111@de.example.invalid:443?security=tls&type=xhttp&path=%2Fsplit#DE-Frag\n",
+            "vless://22222222-2222-4222-8222-222222222222@nl.example.invalid:443?security=tls&type=xhttp&path=%2Fsplit#NL-Plain"
+        );
+        let snap = unwrap_ok(
+            &core.handle_command_json(
+                &json!({
+                    "cmd": "add_subscription",
+                    "name": "FragSub",
+                    "source_type": "raw",
+                    "url_or_raw": raw_nodes
+                })
+                .to_string(),
+            ),
+        );
+        let nodes = snap["nodes"].as_array().unwrap();
+        let frag_node = nodes.iter().find(|n| n["rawName"] == "DE-Frag").unwrap();
+        let plain_node = nodes.iter().find(|n| n["rawName"] == "NL-Plain").unwrap();
+        let frag_key = frag_node["key"].as_str().unwrap();
+        let frag_tag = frag_node["tag"].as_str().unwrap();
+        let plain_key = plain_node["key"].as_str().unwrap();
+        let plain_tag = plain_node["tag"].as_str().unwrap();
+        assert_ne!(frag_key, frag_node["id"].as_str().unwrap());
+
+        // Write scan-cache.json keyed by node.key (real scanner format):
+        // - DE-Frag has matching measured_via_bridge=true & needs_fragment=true -> must get fragment finalmask
+        // - NL-Plain has mismatched measured_via_bridge=false & needs_fragment=true -> must NOT get fragment finalmask
+        let cache = json!({
+            frag_key: {
+                "tag": frag_tag,
+                "key": frag_key,
+                "name": "DE-Frag",
+                "status_text": "OK",
+                "ttfb_ms": 120,
+                "probe_bytes": 131072,
+                "anti_tspu_ok": true,
+                "measured_via_bridge": true,
+                "needs_fragment": true
+            },
+            plain_key: {
+                "tag": plain_tag,
+                "key": plain_key,
+                "name": "NL-Plain",
+                "status_text": "OK",
+                "ttfb_ms": 130,
+                "probe_bytes": 131072,
+                "anti_tspu_ok": true,
+                "measured_via_bridge": false,
+                "needs_fragment": true
+            }
+        });
+        fs::write(
+            core.paths.runtime_dir.join("scan-cache.json"),
+            serde_json::to_string_pretty(&cache).unwrap(),
+        )
+        .unwrap();
+
+        unwrap_ok(&core.handle_command_json(r#"{"cmd":"set_route_policy","policy":"variant_b"}"#));
+        let prep = unwrap_ok(
+            &core.handle_command_json(r#"{"cmd":"prepare_tunnel","mode":"tun","scan_only":false}"#),
+        );
+        let xray_text = fs::read_to_string(prep["xrayConfigPath"].as_str().unwrap()).unwrap();
+        let xray_json: Value = serde_json::from_str(&xray_text).unwrap();
+        let outbounds = xray_json["outbounds"].as_array().unwrap();
+
+        let frag_ob = outbounds
+            .iter()
+            .find(|o| o["tag"] == format!("xray-{frag_tag}"))
+            .expect("DE-Frag xray outbound");
+        let plain_ob = outbounds
+            .iter()
+            .find(|o| o["tag"] == format!("xray-{plain_tag}"))
+            .expect("NL-Plain xray outbound");
+
+        let has_frag_mask = |ob: &Value| {
+            ob["streamSettings"]["finalmask"]["tcp"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|m| m["type"] == "fragment"))
+        };
+        assert!(
+            has_frag_mask(frag_ob),
+            "expected fragment finalmask on DE-Frag outbound: {frag_ob}"
+        );
+        assert!(
+            !has_frag_mask(plain_ob),
+            "mismatched measured_via_bridge must not apply fragment finalmask on NL-Plain: {plain_ob}"
+        );
+
+        // Stale control.json with non-listening mixed_port must not be returned by active_local_proxy_auth.
+        assert!(core.active_local_proxy_auth().is_none());
 
         let _ = fs::remove_dir_all(&tmp);
     }

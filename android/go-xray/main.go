@@ -68,6 +68,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"regexp"
 	"runtime/debug"
 	"sort"
 	"strings"
@@ -121,6 +122,29 @@ var defaultDohEndpoints = []dohEndpoint{
 	{Label: "quad9", URL: "https+local://9.9.9.9/dns-query", IsRussian: false},
 	{Label: "yandex", URL: "https+local://77.88.8.8/dns-query", IsRussian: true},
 	{Label: "yandex2", URL: "https+local://77.88.8.1/dns-query", IsRussian: true},
+}
+
+var (
+	reAnsiEsc      = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	reProxyUri     = regexp.MustCompile(`(?i)\b(?:vless|vmess|trojan|ss|shadowsocks|hysteria2|hy2|tuic|anytls|socks5|socks)://[^\s"'<>]+`)
+	reAuthHeader   = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[^\s"',;\}]+`)
+	reSecretKv     = regexp.MustCompile(`(?i)\b(password|pass|passwd|username|user|secret|token|auth|uuid|pbk|sid|key)(["']?\s*[:=]\s*)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|\[[^\]]*\]|[^\s,;}\])&]+)`)
+	reUuidVal      = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+)
+
+func sanitizeLogLine(line string) string {
+	s := reAnsiEsc.ReplaceAllString(line, "")
+	s = reProxyUri.ReplaceAllString(s, "[REDACTED_PROXY_URI]")
+	s = reAuthHeader.ReplaceAllString(s, "$1 [REDACTED]")
+	s = reSecretKv.ReplaceAllString(s, "$1$2[REDACTED]")
+	s = reUuidVal.ReplaceAllString(s, "[REDACTED_UUID]")
+	return s
+}
+
+func logAndroid(prio int, msg string) {
+	c := C.CString(sanitizeLogLine(msg))
+	C.log_android(C.int(prio), c)
+	C.free(unsafe.Pointer(c))
 }
 
 func getActiveNetHandle() uint64 {
@@ -478,10 +502,7 @@ func probeDoH(netHandle uint64) ([]dohProbeItem, string) {
 	lastDohSummary = summary
 	dnsMu.Unlock()
 
-	logMsg := "[DoH probe] " + summary
-	c := C.CString(logMsg)
-	C.log_android(4, c)
-	C.free(unsafe.Pointer(c))
+	logAndroid(4, "[DoH probe] "+summary)
 	return ordered, summary
 }
 
@@ -496,7 +517,7 @@ func buildXrayDnsServers(dnsList []string, orderedDoh []dohProbeItem) []map[stri
 		seen[ep.URL] = struct{}{}
 		servers = append(servers, map[string]any{
 			"address":       ep.URL,
-			"timeoutMs":     1500,
+			"timeoutMs":     1200,
 			"unexpectedIPs": unexpectedSinkholeCidrs,
 		})
 	}
@@ -524,18 +545,30 @@ func buildXrayDnsServers(dnsList []string, orderedDoh []dohProbeItem) []map[stri
 		servers = append(servers, map[string]any{
 			"address":       ipStr,
 			"port":          53,
-			"timeoutMs":     1500,
+			"timeoutMs":     1200,
 			"unexpectedIPs": unexpectedSinkholeCidrs,
 		})
 	}
 
-	for _, raw := range dnsList {
+	// Prefer carrier/domestic UDP:53 before 8.8.8.8/1.1.1.1 unless explicitly configured first,
+	// while keeping 8.8.8.8/1.1.1.1 (guarded by unexpectedIPs) instead of dropping them unconditionally.
+	var foreignUdpFallback []string
+	for idx, raw := range dnsList {
 		ip, err := netip.ParseAddr(strings.TrimSpace(raw))
-		if err == nil && ip.Is4() && ip.String() != "8.8.8.8" && ip.String() != "1.1.1.1" {
-			addUdpFallback(ip.String())
+		if err != nil || !ip.Is4() {
+			continue
 		}
+		s := ip.String()
+		if (s == "8.8.8.8" || s == "1.1.1.1") && idx > 0 {
+			foreignUdpFallback = append(foreignUdpFallback, s)
+			continue
+		}
+		addUdpFallback(s)
 	}
 	addUdpFallback("77.88.8.8")
+	for _, s := range foreignUdpFallback {
+		addUdpFallback(s)
+	}
 
 	// Keep failed DoH entries at the very tail after UDP fallbacks in case DoH recovers mid-session.
 	for _, it := range orderedDoh {
@@ -642,9 +675,7 @@ func stopActiveXrayLocked() string {
 			}
 			return ""
 		case <-time.After(5000 * time.Millisecond):
-			c := C.CString("inst.Close timed out after 5s")
-			C.log_android(5, c)
-			C.free(unsafe.Pointer(c))
+			logAndroid(5, "inst.Close timed out after 5s")
 			debug.FreeOSMemory()
 			return "xray close timeout"
 		}
@@ -673,32 +704,29 @@ func Java_com_ambi_vpn_engine_NativeXray_nativeStartBytes(
 		netHandle = uint64(jNetHandle)
 	}
 
-	stopActiveXrayLocked()
+	if stopErr := stopActiveXrayLocked(); stopErr == "xray close timeout" {
+		logAndroid(6, "nativeStart aborted: previous Xray instance timed out closing")
+		return jBytesString(env, stopErr)
+	}
 	dnsList := applyAndroidResolver(fallbackDns, netHandle)
 	orderedDoh, _ := probeDoH(netHandle)
 	patchedCfg := injectRuntimeOverrides(cfgJson, logPath, dnsList, orderedDoh, true)
 
 	cfg, err := coreserial.LoadJSONConfig(strings.NewReader(patchedCfg))
 	if err != nil {
-		c := C.CString("LoadJSONConfig failed: " + err.Error())
-		C.log_android(6, c)
-		C.free(unsafe.Pointer(c))
+		logAndroid(6, "LoadJSONConfig failed: "+err.Error())
 		return jBytesString(env, err.Error())
 	}
 
 	inst, err := core.New(cfg)
 	if err != nil {
-		c := C.CString("core.New failed: " + err.Error())
-		C.log_android(6, c)
-		C.free(unsafe.Pointer(c))
+		logAndroid(6, "core.New failed: "+err.Error())
 		return jBytesString(env, err.Error())
 	}
 
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
-		c := C.CString("inst.Start failed: " + err.Error())
-		C.log_android(6, c)
-		C.free(unsafe.Pointer(c))
+		logAndroid(6, "inst.Start failed: "+err.Error())
 		return jBytesString(env, err.Error())
 	}
 
@@ -754,16 +782,12 @@ func reloadXrayForNetworkHandoff(gen uint64, netHandle uint64) {
 	patchedCfg := injectRuntimeOverrides(rawCfg, logPath, dnsList, orderedDoh, false)
 	cfg, err := coreserial.LoadJSONConfig(strings.NewReader(patchedCfg))
 	if err != nil {
-		c := C.CString("[Network handoff] LoadJSONConfig failed: " + err.Error())
-		C.log_android(5, c)
-		C.free(unsafe.Pointer(c))
+		logAndroid(5, "[Network handoff] LoadJSONConfig failed: "+err.Error())
 		return
 	}
 	newInst, err := core.New(cfg)
 	if err != nil {
-		c := C.CString("[Network handoff] core.New failed: " + err.Error())
-		C.log_android(5, c)
-		C.free(unsafe.Pointer(c))
+		logAndroid(5, "[Network handoff] core.New failed: "+err.Error())
 		return
 	}
 
@@ -777,12 +801,15 @@ func reloadXrayForNetworkHandoff(gen uint64, netHandle uint64) {
 	}
 
 	// Stop old instance first so the local SOCKS5 bridge port is released cleanly.
-	stopActiveXrayLocked()
+	// Abort reload on close timeout instead of starting a conflicting second instance on the same port.
+	if stopErr := stopActiveXrayLocked(); stopErr == "xray close timeout" {
+		_ = newInst.Close()
+		logAndroid(6, "[Network handoff] aborted reload: previous Xray close timed out")
+		return
+	}
 	if err := newInst.Start(); err != nil {
 		_ = newInst.Close()
-		c := C.CString("[Network handoff] newInst.Start failed, rolling back: " + err.Error())
-		C.log_android(6, c)
-		C.free(unsafe.Pointer(c))
+		logAndroid(6, "[Network handoff] newInst.Start failed, rolling back: "+err.Error())
 		if prevPatchedCfg != "" {
 			if rbCfg, rbErr := coreserial.LoadJSONConfig(strings.NewReader(prevPatchedCfg)); rbErr == nil {
 				if rbInst, rbNewErr := core.New(rbCfg); rbNewErr == nil {
@@ -790,9 +817,7 @@ func reloadXrayForNetworkHandoff(gen uint64, netHandle uint64) {
 						xrayMu.Lock()
 						xrayInstance = rbInst
 						xrayMu.Unlock()
-						rbMsg := C.CString("[Network handoff] rollback instance restored")
-						C.log_android(4, rbMsg)
-						C.free(unsafe.Pointer(rbMsg))
+						logAndroid(4, "[Network handoff] rollback instance restored")
 					} else {
 						_ = rbInst.Close()
 					}
@@ -810,10 +835,7 @@ func reloadXrayForNetworkHandoff(gen uint64, netHandle uint64) {
 	lastPatchedCfgJson = patchedCfg
 	dnsMu.Unlock()
 
-	msg := fmt.Sprintf("[Network handoff] Xray reloaded on netHandle=%d (%s)", netHandle, summary)
-	c := C.CString(msg)
-	C.log_android(4, c)
-	C.free(unsafe.Pointer(c))
+	logAndroid(4, fmt.Sprintf("[Network handoff] Xray reloaded on netHandle=%d (%s)", netHandle, summary))
 }
 
 //export Java_com_ambi_vpn_engine_NativeXray_nativeUpdateNetworkBytes
