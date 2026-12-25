@@ -959,6 +959,406 @@ fn classify_bypass_failover_reason(rep: &rf_vpn_core::doh_probe::DohProbeReport)
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UdpStunSample {
+    rtt_ms: u64,
+    jitter_ms: u64,
+    loss_pct: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpFailoverOutcome {
+    Switched,
+    KeptCooldown,
+    Skipped,
+}
+
+fn udp_quality_score_ms(s: UdpStunSample) -> u64 {
+    s.rtt_ms
+        .saturating_add(s.jitter_ms.saturating_mul(3))
+        .saturating_add((s.loss_pct.min(100) as u64).saturating_mul(50))
+}
+
+fn is_udp_stun_degraded(s: UdpStunSample) -> bool {
+    s.loss_pct >= 20 || s.rtt_ms >= 450 || s.jitter_ms >= 70
+}
+
+fn is_udp_improvement_sufficient(cur: UdpStunSample, cand: UdpStunSample) -> bool {
+    if is_udp_stun_degraded(cand) {
+        return false;
+    }
+    let cur_score = udp_quality_score_ms(cur);
+    let cand_score = udp_quality_score_ms(cand);
+    let score_margin = cand_score.saturating_add(120) <= cur_score
+        && cand_score.saturating_mul(100) <= cur_score.saturating_mul(75);
+    let loss_recovery =
+        cur.loss_pct >= 20 && cand.loss_pct == 0 && cand.rtt_ms <= cur.rtt_ms.saturating_add(50);
+    score_margin || loss_recovery
+}
+
+fn is_auto_udp_leader_history_stale(
+    proxies: &std::collections::HashMap<String, ClashProxyEntry>,
+    udp_now: &str,
+    leaf: &str,
+) -> bool {
+    if udp_now != "auto-udp" || is_clash_group_tag(leaf) {
+        return false;
+    }
+    if lookup_proxy_delay_ms(proxies, leaf).is_some() {
+        return false;
+    }
+    proxies
+        .get("auto-udp")
+        .map(|entry| {
+            entry.all.iter().any(|m| {
+                m != leaf && !is_clash_group_tag(m) && lookup_proxy_delay_ms(proxies, m).is_some()
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn order_udp_failover_candidates(
+    auto_udp_tags: &[String],
+    normal_eu_tags: &[String],
+    proxies: &std::collections::HashMap<String, ClashProxyEntry>,
+    demoted: &std::collections::HashMap<String, Instant>,
+    leaf: &str,
+) -> Vec<String> {
+    let udp_all = proxies
+        .get("proxy-udp")
+        .map(|e| e.all.as_slice())
+        .unwrap_or(&[]);
+    let bypass_set: std::collections::HashSet<&str> = proxies
+        .get("auto-bypass")
+        .map(|e| e.all.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    let eligible = |t: &str, allow_bypass: bool| -> bool {
+        t != leaf
+            && !is_clash_group_tag(t)
+            && !demoted.contains_key(t)
+            && udp_all.iter().any(|a| a == t)
+            && (allow_bypass || !bypass_set.contains(t))
+    };
+
+    let mut auto_udp_live: Vec<(String, u64)> = Vec::new();
+    let mut auto_udp_unknown: Vec<String> = Vec::new();
+    for t in auto_udp_tags {
+        if !eligible(t, true) {
+            continue;
+        }
+        if let Some(d) = lookup_proxy_delay_ms(proxies, t) {
+            auto_udp_live.push((t.clone(), d));
+        } else {
+            auto_udp_unknown.push(t.clone());
+        }
+    }
+    auto_udp_live.sort_by_key(|(_, d)| *d);
+
+    let mut eu_live: Vec<(String, u64)> = Vec::new();
+    let mut eu_unknown: Vec<String> = Vec::new();
+    for t in normal_eu_tags {
+        if !eligible(t, false) {
+            continue;
+        }
+        if let Some(d) = lookup_proxy_delay_ms(proxies, t) {
+            eu_live.push((t.clone(), d));
+        } else {
+            eu_unknown.push(t.clone());
+        }
+    }
+    eu_live.sort_by_key(|(_, d)| *d);
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for t in auto_udp_live
+        .into_iter()
+        .map(|(t, _)| t)
+        .chain(eu_live.into_iter().map(|(t, _)| t))
+        .chain(auto_udp_unknown)
+        .chain(eu_unknown)
+    {
+        if seen.insert(t.clone()) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+struct UdpCandidateSelection {
+    winner: Option<(String, UdpStunSample)>,
+    best_observed: Option<(String, UdpStunSample)>,
+}
+
+fn select_best_udp_candidate(
+    results: &[(String, Option<UdpStunSample>)],
+    is_hard_fail: bool,
+    current_sample: Option<UdpStunSample>,
+) -> UdpCandidateSelection {
+    let mut best_winner: Option<(String, UdpStunSample)> = None;
+    let mut best_observed: Option<(String, UdpStunSample)> = None;
+    for (cand, sample_opt) in results {
+        let Some(sample) = *sample_opt else {
+            continue;
+        };
+        if sample.loss_pct < 60 {
+            let obs_key = (udp_quality_score_ms(sample), sample.loss_pct, sample.rtt_ms);
+            let replace_obs = best_observed.as_ref().is_none_or(|(_, cur)| {
+                obs_key < (udp_quality_score_ms(*cur), cur.loss_pct, cur.rtt_ms)
+            });
+            if replace_obs {
+                best_observed = Some((cand.clone(), sample));
+            }
+        }
+        let passes = if is_hard_fail {
+            sample.loss_pct < 40
+        } else {
+            current_sample.is_some_and(|cur| is_udp_improvement_sufficient(cur, sample))
+        };
+        if !passes {
+            continue;
+        }
+        let key = (udp_quality_score_ms(sample), sample.loss_pct, sample.rtt_ms);
+        let replace = best_winner
+            .as_ref()
+            .is_none_or(|(_, cur)| key < (udp_quality_score_ms(*cur), cur.loss_pct, cur.rtt_ms));
+        if replace {
+            best_winner = Some((cand.clone(), sample));
+        }
+    }
+    UdpCandidateSelection {
+        winner: best_winner,
+        best_observed,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn perform_udp_stun_failover(
+    sh: &Arc<SharedApp>,
+    ctrl: &ControlInfo,
+    proxies: &std::collections::HashMap<String, ClashProxyEntry>,
+    leaf: &str,
+    udp_now: &str,
+    is_hard_fail: bool,
+    trigger_label: &str,
+    current_sample: Option<UdpStunSample>,
+    cancel: &Arc<AtomicBool>,
+) -> UdpFailoverOutcome {
+    if is_clash_group_tag(leaf)
+        || sh.auto_failover_bypass.load(Ordering::Relaxed)
+        || ctrl.test_socks_port == 0
+    {
+        return UdpFailoverOutcome::Skipped;
+    }
+    let plan_opt = {
+        let _g = sh.lock_state();
+        let s = load_state(&sh.paths);
+        compute_plan_for_state(&sh.paths, &s).ok().map(|(_, p)| p)
+    };
+    let Some(plan) = plan_opt else {
+        return UdpFailoverOutcome::Skipped;
+    };
+    let udp_auto_active = plan.auto_mode_active || udp_now == "auto-udp";
+    if !udp_auto_active {
+        return UdpFailoverOutcome::Skipped;
+    }
+
+    // 1. Dual-backend selector (`-native -> -bridge`): selector uses `interrupt_exist_connections: false`,
+    // so verify `-bridge` via `socks-test` BEFORE closing live `-native` game sockets.
+    if let Some(node_sel) = proxies.get(leaf) {
+        let nat_tag = format!("{leaf}-native");
+        let br_tag = format!("{leaf}-bridge");
+        if is_dual_backend_selector(node_sel, leaf)
+            && node_sel.now.as_deref() == Some(nat_tag.as_str())
+            && select_proxy_group(ctrl, leaf, &br_tag).await.is_ok()
+        {
+            let br_sample = probe_udp_stun_burst(
+                leaf,
+                &ctrl.test_socks_password,
+                ctrl.test_socks_port,
+                5,
+                30,
+                cancel,
+            )
+            .await
+            .and_then(|u| {
+                if u.ok {
+                    Some(UdpStunSample {
+                        rtt_ms: u.rtt_ms?,
+                        jitter_ms: u.jitter_ms.unwrap_or(0),
+                        loss_pct: u.loss_pct.unwrap_or(100),
+                    })
+                } else {
+                    None
+                }
+            });
+            let accepted = if is_hard_fail {
+                br_sample.is_some_and(|s| s.loss_pct < 40)
+            } else {
+                br_sample.is_some_and(|s| {
+                    current_sample.is_some_and(|cur| is_udp_improvement_sufficient(cur, s))
+                })
+            };
+            if let (true, Some(bs)) = (accepted, br_sample) {
+                let _ = close_connections_by_chains(ctrl, &[nat_tag.as_str()]).await;
+                lock_or_recover(&sh.dual_bridge_switched_at)
+                    .insert(leaf.to_string(), Instant::now());
+                let prefix = if is_hard_fail {
+                    "UDP_FAILOVER_BRIDGE"
+                } else {
+                    "UDP_FAILOVER_DEGRADED_BRIDGE"
+                };
+                push_udp_timeline(
+                    sh,
+                    format!(
+                        "{prefix}: {leaf} ({nat_tag} -> {br_tag}, STUN {}ms/{}%/jit{}ms)",
+                        bs.rtt_ms, bs.loss_pct, bs.jitter_ms
+                    ),
+                );
+                refresh_clash_resolved_routes(sh, ctrl).await;
+                return UdpFailoverOutcome::Switched;
+            }
+            let _ = select_proxy_group(ctrl, leaf, &nat_tag).await;
+            let _ = close_connections_by_chains(ctrl, &[br_tag.as_str()]).await;
+        }
+    }
+
+    // 2. Probe top 5 ordered candidates in parallel via `socks-test` and choose lowest composite score.
+    let now = Instant::now();
+    let candidates: Vec<String> = {
+        let mut demoted = lock_or_recover(&sh.demoted_until);
+        demoted.retain(|_, exp| *exp > now);
+        order_udp_failover_candidates(
+            &plan.auto_udp_tags,
+            &plan.normal_eu_tags,
+            proxies,
+            &demoted,
+            leaf,
+        )
+        .into_iter()
+        .take(5)
+        .collect()
+    };
+    if candidates.is_empty() {
+        if let (false, Some(cur)) = (is_hard_fail, current_sample) {
+            push_udp_timeline(
+                sh,
+                format!(
+                    "UDP_DEGRADED_KEEP: {leaf} (STUN {}ms/{}%/jit{}ms, score={}; no peers)",
+                    cur.rtt_ms,
+                    cur.loss_pct,
+                    cur.jitter_ms,
+                    udp_quality_score_ms(cur)
+                ),
+            );
+            return UdpFailoverOutcome::KeptCooldown;
+        }
+        return UdpFailoverOutcome::Skipped;
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for cand in candidates {
+        let pw = ctrl.test_socks_password.clone();
+        let port = ctrl.test_socks_port;
+        let cancel_c = Arc::clone(cancel);
+        set.spawn(async move {
+            let sample = probe_udp_stun_burst(&cand, &pw, port, 5, 30, &cancel_c)
+                .await
+                .and_then(|u| {
+                    if u.ok {
+                        Some(UdpStunSample {
+                            rtt_ms: u.rtt_ms?,
+                            jitter_ms: u.jitter_ms.unwrap_or(0),
+                            loss_pct: u.loss_pct.unwrap_or(100),
+                        })
+                    } else {
+                        None
+                    }
+                });
+            (cand, sample)
+        });
+    }
+    let mut probe_results: Vec<(String, Option<UdpStunSample>)> = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(item) = joined {
+            probe_results.push(item);
+        }
+    }
+    if cancel.load(Ordering::Relaxed) || sh.exit_requested.load(Ordering::Relaxed) {
+        return UdpFailoverOutcome::Skipped;
+    }
+
+    let UdpCandidateSelection {
+        winner: best_winner,
+        best_observed,
+    } = select_best_udp_candidate(&probe_results, is_hard_fail, current_sample);
+    let Some((cand, win_sample)) = best_winner else {
+        if let (false, Some(cur)) = (is_hard_fail, current_sample) {
+            let best_desc = match best_observed {
+                Some((b_tag, bs)) => format!(
+                    "{b_tag} {}ms/{}%/jit{}ms (score={})",
+                    bs.rtt_ms,
+                    bs.loss_pct,
+                    bs.jitter_ms,
+                    udp_quality_score_ms(bs)
+                ),
+                None => "none".to_string(),
+            };
+            push_udp_timeline(
+                sh,
+                format!(
+                    "UDP_DEGRADED_KEEP: {leaf} (STUN {}ms/{}%/jit{}ms, score={}; best={best_desc})",
+                    cur.rtt_ms,
+                    cur.loss_pct,
+                    cur.jitter_ms,
+                    udp_quality_score_ms(cur)
+                ),
+            );
+            return UdpFailoverOutcome::KeptCooldown;
+        }
+        return UdpFailoverOutcome::Skipped;
+    };
+
+    if select_proxy_group(ctrl, "proxy-udp", &cand).await.is_err() {
+        return UdpFailoverOutcome::Skipped;
+    }
+    // Transactional demotion: demote `leaf` only after replacement switched cleanly.
+    let demote_secs = if is_hard_fail { 1800 } else { 600 };
+    lock_or_recover(&sh.demoted_until)
+        .insert(leaf.to_string(), Instant::now() + Duration::from_secs(demote_secs));
+    if let Some(voice_entry) = proxies.get("proxy-voice") {
+        let v_now = voice_entry.now.as_deref().unwrap_or("");
+        if (v_now == "auto-udp" || v_now == "proxy-udp" || v_now == leaf)
+            && voice_entry.all.iter().any(|a| a == &cand)
+        {
+            let _ = select_proxy_group(ctrl, "proxy-voice", &cand).await;
+        }
+    }
+    let _ = close_connections_by_chains(ctrl, &[leaf]).await;
+    if is_hard_fail {
+        push_udp_timeline(
+            sh,
+            format!(
+                "UDP_FAILOVER: {leaf} -> {cand} ({trigger_label}, STUN {}ms/{}%/jit{}ms)",
+                win_sample.rtt_ms, win_sample.loss_pct, win_sample.jitter_ms
+            ),
+        );
+    } else {
+        let cur_desc = current_sample
+            .map(|c| format!("{}ms/{}%/jit{}ms", c.rtt_ms, c.loss_pct, c.jitter_ms))
+            .unwrap_or_else(|| "degraded".to_string());
+        push_udp_timeline(
+            sh,
+            format!(
+                "UDP_FAILOVER_DEGRADED: {leaf} -> {cand} ({trigger_label}, {cur_desc} -> {}ms/{}%/jit{}ms)",
+                win_sample.rtt_ms, win_sample.loss_pct, win_sample.jitter_ms
+            ),
+        );
+    }
+    refresh_clash_resolved_routes(sh, ctrl).await;
+    UdpFailoverOutcome::Switched
+}
+
 pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) {
     {
         let guard = lock_or_recover(&shared.udp_cancel);
@@ -988,6 +1388,10 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
         let mut udp_active = false;
         let mut udp_ticks_active: u32 = 0;
         let mut consecutive_stun_fails: u32 = 0;
+        let mut consecutive_stun_degraded: u32 = 0;
+        let mut soft_failover_cooldown_until: Option<Instant> = None;
+        let mut last_http_spike_stun: Option<Instant> = None;
+        let mut stale_leader_next_check: Option<Instant> = None;
         let mut telemetry_client: Option<reqwest::Client> = None;
         let mut needs_warmup = true;
 
@@ -1100,6 +1504,8 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                             needs_warmup = true;
                             udp_ticks_active = 0;
                             consecutive_stun_fails = 0;
+                            consecutive_stun_degraded = 0;
+                            stale_leader_next_check = None;
                             push_udp_timeline(
                                 &sh,
                                 format!(
@@ -1134,24 +1540,61 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                     } else {
                         String::new()
                     };
-                    // Run STUN on tick 1, every 6th tick (~30s), OR immediately on the very next
-                    // 5s tick after a single failure (confirm-probe in ~5-10s instead of 30-60s).
-                    let run_stun_now = matches!(
+                    let now_tick = Instant::now();
+                    let in_soft_cooldown = soft_failover_cooldown_until
+                        .is_some_and(|until| now_tick < until);
+                    let stale_leader = proxies_opt
+                        .as_ref()
+                        .is_some_and(|p| is_auto_udp_leader_history_stale(p, &udp_now, &leaf));
+                    let http_spike = matches!(
+                        outcome,
+                        TelemetryProbeOutcome::Timeout
+                            | TelemetryProbeOutcome::Measured(900..)
+                    );
+                    let bypass_active = sh.auto_failover_bypass.load(Ordering::Relaxed);
+                    // Run STUN on tick 1, every 6th tick (~30s), immediately on confirm-probe
+                    // (1 hard fail or 1 soft degradation), when `auto-udp` leader has stale empty
+                    // history while peers are live, or on a severe HTTP telemetry spike (>=900ms/timeout).
+                    let mut run_stun_now = false;
+                    if matches!(
                         outcome,
                         TelemetryProbeOutcome::Measured(_) | TelemetryProbeOutcome::Timeout
-                    ) && {
+                    ) {
                         udp_ticks_active = udp_ticks_active.saturating_add(1);
-                        udp_ticks_active == 1
-                            || udp_ticks_active.is_multiple_of(6)
-                            || consecutive_stun_fails == 1
-                    };
+                        let scheduled =
+                            udp_ticks_active == 1 || udp_ticks_active.is_multiple_of(6);
+                        let confirm_hard = consecutive_stun_fails == 1;
+                        let confirm_soft =
+                            !bypass_active && !in_soft_cooldown && consecutive_stun_degraded == 1;
+                        let probe_stale = !bypass_active
+                            && !in_soft_cooldown
+                            && stale_leader
+                            && stale_leader_next_check.is_none_or(|t| now_tick >= t);
+                        let probe_http_spike = !bypass_active
+                            && !in_soft_cooldown
+                            && http_spike
+                            && last_http_spike_stun
+                                .is_none_or(|t| now_tick.saturating_duration_since(t) >= Duration::from_secs(15));
+                        run_stun_now = scheduled
+                            || confirm_hard
+                            || confirm_soft
+                            || probe_stale
+                            || probe_http_spike;
+                        if probe_stale && run_stun_now {
+                            stale_leader_next_check = Some(now_tick + Duration::from_secs(30));
+                        }
+                        if probe_http_spike && run_stun_now {
+                            last_http_spike_stun = Some(now_tick);
+                        }
+                    }
                     // Probe STUN directly via `socks-test` (`auth_user = leaf`) to bypass the
                     // upstream sing-box 1.12.12 bug where `urltest` silently drops SOCKS5 UDP
                     // domain (`ATYP=0x03`) datagrams. Never touches Clash delay API or urltest history.
-                    let (stun_suffix, stun_failed_real) = if run_stun_now
-                        && !is_clash_group_tag(&leaf)
-                        && ctrl_c.test_socks_port > 0
-                    {
+                    let mut stun_suffix = String::new();
+                    let mut stun_failed_real = false;
+                    let mut stun_degraded_real = false;
+                    let mut current_stun_sample: Option<UdpStunSample> = None;
+                    if run_stun_now && !is_clash_group_tag(&leaf) && ctrl_c.test_socks_port > 0 {
                         match probe_udp_stun_burst(
                             &leaf,
                             &ctrl_c.test_socks_password,
@@ -1162,27 +1605,38 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                         )
                         .await
                         {
-                            Some(u) if u.ok => {
+                            Some(u) if u.ok && u.rtt_ms.is_some() && u.loss_pct.unwrap_or(100) < 60 => {
                                 consecutive_stun_fails = 0;
-                                (
-                                    format!(
-                                        " · STUN {}ms/{}%/jit{}ms",
-                                        u.rtt_ms.unwrap_or(0),
-                                        u.loss_pct.unwrap_or(0),
-                                        u.jitter_ms.unwrap_or(0)
-                                    ),
-                                    false,
-                                )
+                                let sample = UdpStunSample {
+                                    rtt_ms: u.rtt_ms.unwrap_or(0),
+                                    jitter_ms: u.jitter_ms.unwrap_or(0),
+                                    loss_pct: u.loss_pct.unwrap_or(0),
+                                };
+                                current_stun_sample = Some(sample);
+                                stun_suffix = format!(
+                                    " · STUN {}ms/{}%/jit{}ms",
+                                    sample.rtt_ms, sample.loss_pct, sample.jitter_ms
+                                );
+                                if is_udp_stun_degraded(sample) {
+                                    consecutive_stun_degraded =
+                                        consecutive_stun_degraded.saturating_add(1);
+                                    stun_degraded_real = true;
+                                } else {
+                                    consecutive_stun_degraded = 0;
+                                }
                             }
-                            Some(_) => {
+                            Some(u) => {
                                 consecutive_stun_fails = consecutive_stun_fails.saturating_add(1);
-                                (" · STUN FAIL".to_string(), true)
+                                consecutive_stun_degraded = 0;
+                                stun_failed_real = true;
+                                stun_suffix = format!(
+                                    " · STUN FAIL (loss={}%)",
+                                    u.loss_pct.unwrap_or(100)
+                                );
                             }
-                            None => (String::new(), false),
+                            None => {}
                         }
-                    } else {
-                        (String::new(), false)
-                    };
+                    }
                     match outcome {
                         TelemetryProbeOutcome::WarmupDone => {
                             // Seed byte deltas above without burning a 5-packet STUN burst that would be discarded.
@@ -1208,160 +1662,75 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                             );
                         }
                     }
-                    // After 2 consecutive real STUN failures on an auto-managed UDP leaf:
-                    // 1) try dual-backend `-native -> -bridge` fallback first;
-                    // 2) otherwise verify a replacement candidate via STUN BEFORE transactionally
-                    // demoting `leaf` and moving both `proxy-udp` and `proxy-voice`.
-                    if stun_failed_real
-                        && consecutive_stun_fails >= 2
-                        && !is_clash_group_tag(&leaf)
-                        && !sh.auto_failover_bypass.load(Ordering::Relaxed)
-                        && ctrl_c.test_socks_port > 0
+                    // Failover on 2 consecutive hard STUN failures, OR on severe TCP-HoL / jitter /
+                    // latency / loss degradation (2 consecutive degraded samples, or 1 when `auto-udp`
+                    // leader already has stale empty history while peers have live Clash history).
+                    if stun_failed_real && consecutive_stun_fails >= 2 {
+                        if let Some(proxies) = proxies_opt.as_ref() {
+                            let label = format!("STUN FAIL x{consecutive_stun_fails}");
+                            let res = perform_udp_stun_failover(
+                                &sh,
+                                &ctrl_c,
+                                proxies,
+                                &leaf,
+                                &udp_now,
+                                true,
+                                &label,
+                                None,
+                                &cancel,
+                            )
+                            .await;
+                            if res == UdpFailoverOutcome::Switched {
+                                consecutive_stun_fails = 0;
+                                consecutive_stun_degraded = 0;
+                                telemetry_client = None;
+                                needs_warmup = true;
+                            }
+                        }
+                    } else if stun_degraded_real
+                        && !bypass_active
+                        && !in_soft_cooldown
+                        && (consecutive_stun_degraded >= 2
+                            || (stale_leader && consecutive_stun_degraded >= 1))
                     {
-                        let plan_opt = {
-                            let _g = sh.lock_state();
-                            let s = load_state(&sh.paths);
-                            compute_plan_for_state(&sh.paths, &s).ok().map(|(_, p)| p)
-                        };
-                        if let (Some(plan), Some(proxies)) = (plan_opt, proxies_opt.as_ref()) {
-                            let udp_auto_active = plan.auto_mode_active || udp_now == "auto-udp";
-                            if udp_auto_active {
-                                let mut recovered_via_bridge = false;
-                                if let Some(node_sel) = proxies.get(&leaf) {
-                                    let nat_tag = format!("{leaf}-native");
-                                    let br_tag = format!("{leaf}-bridge");
-                                    if is_dual_backend_selector(node_sel, &leaf)
-                                        && node_sel.now.as_deref() == Some(nat_tag.as_str())
-                                        && select_proxy_group(&ctrl_c, &leaf, &br_tag)
-                                            .await
-                                            .is_ok()
-                                    {
-                                        let _ = close_connections_by_chains(
-                                            &ctrl_c,
-                                            &[nat_tag.as_str()],
-                                        )
-                                        .await;
-                                        let br_ok = probe_udp_stun_burst(
-                                            &leaf,
-                                            &ctrl_c.test_socks_password,
-                                            ctrl_c.test_socks_port,
-                                            5,
-                                            30,
-                                            &cancel,
-                                        )
-                                        .await
-                                        .is_some_and(|u| u.ok);
-                                        if br_ok {
-                                            lock_or_recover(&sh.dual_bridge_switched_at)
-                                                .insert(leaf.clone(), Instant::now());
-                                            push_udp_timeline(
-                                                &sh,
-                                                format!(
-                                                    "UDP_FAILOVER_BRIDGE: {leaf} ({nat_tag} -> {br_tag})"
-                                                ),
-                                            );
-                                            consecutive_stun_fails = 0;
-                                            recovered_via_bridge = true;
-                                            refresh_clash_resolved_routes(&sh, &ctrl_c).await;
-                                        } else {
-                                            let _ = select_proxy_group(&ctrl_c, &leaf, &nat_tag)
-                                                .await;
-                                            let _ = close_connections_by_chains(
-                                                &ctrl_c,
-                                                &[br_tag.as_str()],
-                                            )
-                                            .await;
-                                        }
-                                    }
+                        if let (Some(proxies), Some(cur_sample)) =
+                            (proxies_opt.as_ref(), current_stun_sample)
+                        {
+                            let label = if stale_leader && consecutive_stun_degraded == 1 {
+                                "auto-udp stale+degraded".to_string()
+                            } else {
+                                format!("STUN degraded x{consecutive_stun_degraded}")
+                            };
+                            match perform_udp_stun_failover(
+                                &sh,
+                                &ctrl_c,
+                                proxies,
+                                &leaf,
+                                &udp_now,
+                                false,
+                                &label,
+                                Some(cur_sample),
+                                &cancel,
+                            )
+                            .await
+                            {
+                                UdpFailoverOutcome::Switched => {
+                                    consecutive_stun_fails = 0;
+                                    consecutive_stun_degraded = 0;
+                                    soft_failover_cooldown_until =
+                                        Some(Instant::now() + Duration::from_secs(60));
+                                    telemetry_client = None;
+                                    needs_warmup = true;
                                 }
-
-                                if !recovered_via_bridge {
-                                    let now = Instant::now();
-                                    let candidates: Vec<String> = {
-                                        let mut demoted = lock_or_recover(&sh.demoted_until);
-                                        demoted.retain(|_, exp| *exp > now);
-                                        let udp_all = proxies
-                                            .get("proxy-udp")
-                                            .map(|e| e.all.as_slice())
-                                            .unwrap_or(&[]);
-                                        let mut out = Vec::new();
-                                        for t in plan
-                                            .auto_udp_tags
-                                            .iter()
-                                            .chain(plan.normal_eu_tags.iter())
-                                        {
-                                            if t != &leaf
-                                                && !is_clash_group_tag(t)
-                                                && !demoted.contains_key(t)
-                                                && udp_all.iter().any(|a| a == t)
-                                                && !out.iter().any(|x| x == t)
-                                            {
-                                                out.push(t.clone());
-                                            }
-                                        }
-                                        out
-                                    };
-                                    let mut verified_cand: Option<String> = None;
-                                    for cand in candidates.into_iter().take(6) {
-                                        if cancel.load(Ordering::Relaxed) {
-                                            break;
-                                        }
-                                        let cand_ok = probe_udp_stun_burst(
-                                            &cand,
-                                            &ctrl_c.test_socks_password,
-                                            ctrl_c.test_socks_port,
-                                            5,
-                                            30,
-                                            &cancel,
-                                        )
-                                        .await
-                                        .is_some_and(|u| u.ok);
-                                        if cand_ok {
-                                            verified_cand = Some(cand);
-                                            break;
-                                        }
-                                    }
-                                    if let Some(cand) = verified_cand {
-                                        if select_proxy_group(&ctrl_c, "proxy-udp", &cand)
-                                            .await
-                                            .is_ok()
-                                        {
-                                            // Transactional demotion: demote `leaf` only after replacement switched cleanly.
-                                            lock_or_recover(&sh.demoted_until).insert(
-                                                leaf.clone(),
-                                                Instant::now() + Duration::from_secs(1800),
-                                            );
-                                            if let Some(voice_entry) = proxies.get("proxy-voice") {
-                                                let v_now =
-                                                    voice_entry.now.as_deref().unwrap_or("");
-                                                if (v_now == "auto-udp"
-                                                    || v_now == "proxy-udp"
-                                                    || v_now == leaf)
-                                                    && voice_entry.all.iter().any(|a| a == &cand)
-                                                {
-                                                    let _ = select_proxy_group(
-                                                        &ctrl_c,
-                                                        "proxy-voice",
-                                                        &cand,
-                                                    )
-                                                    .await;
-                                                }
-                                            }
-                                            let _ = close_connections_by_chains(
-                                                &ctrl_c,
-                                                &[leaf.as_str()],
-                                            )
-                                            .await;
-                                            push_udp_timeline(
-                                                &sh,
-                                                format!(
-                                                    "UDP_FAILOVER: {leaf} -> {cand} (STUN FAIL x{consecutive_stun_fails})"
-                                                ),
-                                            );
-                                            consecutive_stun_fails = 0;
-                                            refresh_clash_resolved_routes(&sh, &ctrl_c).await;
-                                        }
-                                    }
+                                UdpFailoverOutcome::KeptCooldown => {
+                                    consecutive_stun_degraded = 0;
+                                    soft_failover_cooldown_until =
+                                        Some(Instant::now() + Duration::from_secs(90));
+                                }
+                                UdpFailoverOutcome::Skipped => {
+                                    consecutive_stun_degraded = 0;
+                                    soft_failover_cooldown_until =
+                                        Some(Instant::now() + Duration::from_secs(90));
                                 }
                             }
                         }
@@ -1372,6 +1741,9 @@ pub fn start_udp_telemetry_watcher(shared: &Arc<SharedApp>, ctrl: &ControlInfo) 
                     udp_active = false;
                     udp_ticks_active = 0;
                     consecutive_stun_fails = 0;
+                    consecutive_stun_degraded = 0;
+                    stale_leader_next_check = None;
+                    last_http_spike_stun = None;
                     telemetry_client = None;
                     needs_warmup = true;
                     last_bytes_by_id.clear();
@@ -3856,5 +4228,111 @@ mod tests {
             TelemetryProbeOutcome::Timeout
         );
         srv_task.abort();
+    }
+
+    #[test]
+    fn udp_degradation_scoring_and_anti_flapping_margins() {
+        let good_wifi = UdpStunSample { rtt_ms: 25, jitter_ms: 12, loss_pct: 0 };
+        let normal_lte = UdpStunSample { rtt_ms: 238, jitter_ms: 50, loss_pct: 0 };
+        let hol_stall = UdpStunSample { rtt_ms: 506, jitter_ms: 80, loss_pct: 0 };
+        let jitter_spike = UdpStunSample { rtt_ms: 379, jitter_ms: 117, loss_pct: 0 };
+        let loss_20 = UdpStunSample { rtt_ms: 140, jitter_ms: 15, loss_pct: 20 };
+
+        assert!(!is_udp_stun_degraded(good_wifi));
+        assert!(!is_udp_stun_degraded(normal_lte));
+        assert!(is_udp_stun_degraded(hol_stall));
+        assert!(is_udp_stun_degraded(jitter_spike));
+        assert!(is_udp_stun_degraded(loss_20));
+
+        assert_eq!(udp_quality_score_ms(hol_stall), 746);
+        assert_eq!(udp_quality_score_ms(loss_20), 1185);
+
+        // Clean peer on LTE beats TCP-HoL stall comfortably.
+        let clean_poland = UdpStunSample { rtt_ms: 128, jitter_ms: 24, loss_pct: 0 };
+        assert!(is_udp_improvement_sufficient(hol_stall, clean_poland));
+        assert!(is_udp_improvement_sufficient(jitter_spike, clean_poland));
+
+        // Congested LTE tower (peers also degraded or only marginally better) must NOT flap.
+        let congested_peer = UdpStunSample { rtt_ms: 460, jitter_ms: 72, loss_pct: 0 };
+        let marginal_peer = UdpStunSample { rtt_ms: 410, jitter_ms: 60, loss_pct: 0 }; // score 590 vs 746 -> 590*100 > 746*75 (55950)
+        assert!(!is_udp_improvement_sufficient(hol_stall, congested_peer));
+        assert!(!is_udp_improvement_sufficient(hol_stall, marginal_peer));
+
+        // Packet loss recovery (20% -> 0% with slightly higher RTT <= +50ms) passes.
+        let clean_higher_rtt = UdpStunSample { rtt_ms: 185, jitter_ms: 20, loss_pct: 0 };
+        assert!(is_udp_improvement_sufficient(loss_20, clean_higher_rtt));
+
+        // Candidate selection chooses the best composite score, not the first one.
+        let probes = vec![
+            ("DE-slow".to_string(), Some(UdpStunSample { rtt_ms: 240, jitter_ms: 40, loss_pct: 0 })),
+            ("WL-fast".to_string(), Some(clean_poland)),
+            ("FR-dead".to_string(), None),
+        ];
+        let sel = select_best_udp_candidate(&probes, false, Some(hol_stall));
+        assert_eq!(sel.winner.map(|(t, _)| t), Some("WL-fast".to_string()));
+    }
+
+    #[test]
+    fn auto_udp_stale_leader_and_candidate_ordering() {
+        use rf_vpn_core::clash_api::ClashDelayHistoryEntry;
+        let mk = |now: Option<&str>, all: &[&str], delay: Option<u64>| ClashProxyEntry {
+            proxy_type: "VLESS".to_string(),
+            now: now.map(str::to_string),
+            all: all.iter().map(|s| (*s).to_string()).collect(),
+            history: delay
+                .map(|d| vec![ClashDelayHistoryEntry { delay: d }])
+                .unwrap_or_default(),
+        };
+
+        let mut proxies = std::collections::HashMap::new();
+        proxies.insert(
+            "auto-udp".to_string(),
+            mk(Some("NL-stale"), &["NL-stale", "PL-live", "SE-unknown", "DE-live"], None),
+        );
+        proxies.insert(
+            "proxy-udp".to_string(),
+            mk(Some("auto-udp"), &["auto-udp", "NL-stale", "PL-live", "SE-unknown", "DE-live", "WL-eu"], None),
+        );
+        proxies.insert("NL-stale".to_string(), mk(None, &[], None));
+        proxies.insert("SE-unknown".to_string(), mk(None, &[], None));
+        proxies.insert("PL-live".to_string(), mk(None, &[], Some(350)));
+        proxies.insert("DE-live".to_string(), mk(None, &[], Some(316)));
+        proxies.insert("WL-eu".to_string(), mk(None, &[], Some(180)));
+
+        // Leader has empty history while peers have live history -> stale!
+        assert!(is_auto_udp_leader_history_stale(&proxies, "auto-udp", "NL-stale"));
+        // Manual selection of NL-stale must NOT be treated as stale auto-udp leader.
+        assert!(!is_auto_udp_leader_history_stale(&proxies, "NL-stale", "NL-stale"));
+        // Live leader -> not stale.
+        assert!(!is_auto_udp_leader_history_stale(&proxies, "auto-udp", "DE-live"));
+
+        // Candidate ordering prioritizes live auto-udp (fastest first), then live normal-eu, then unknown.
+        let demoted = std::collections::HashMap::new();
+        let ordered = order_udp_failover_candidates(
+            &[
+                "NL-stale".to_string(),
+                "PL-live".to_string(),
+                "SE-unknown".to_string(),
+                "DE-live".to_string(),
+            ],
+            &["WL-eu".to_string()],
+            &proxies,
+            &demoted,
+            "NL-stale",
+        );
+        assert_eq!(
+            ordered,
+            vec![
+                "DE-live".to_string(),
+                "PL-live".to_string(),
+                "WL-eu".to_string(),
+                "SE-unknown".to_string(),
+            ]
+        );
+
+        // Cold start (all empty) must NOT be treated as stale.
+        proxies.get_mut("PL-live").unwrap().history.clear();
+        proxies.get_mut("DE-live").unwrap().history.clear();
+        assert!(!is_auto_udp_leader_history_stale(&proxies, "auto-udp", "NL-stale"));
     }
 }

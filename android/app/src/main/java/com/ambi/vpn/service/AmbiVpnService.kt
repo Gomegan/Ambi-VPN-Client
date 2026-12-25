@@ -45,6 +45,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -1600,88 +1602,248 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
         )
     }
 
+    private data class UdpStunSample(
+        val rttMs: Long,
+        val jitterMs: Long,
+        val lossPct: Int,
+    )
+
+    private enum class UdpFailoverOutcome {
+        SWITCHED,
+        KEPT_COOLDOWN,
+        SKIPPED,
+    }
+
+    private fun udpQualityScoreMs(sample: UdpStunSample): Long =
+        sample.rttMs.coerceAtLeast(0L) +
+            sample.jitterMs.coerceAtLeast(0L) * 3L +
+            sample.lossPct.coerceIn(0, 100).toLong() * 50L
+
+    private fun isUdpStunDegraded(sample: UdpStunSample): Boolean =
+        sample.lossPct >= 20 || sample.rttMs >= 450L || sample.jitterMs >= 70L
+
+    private fun isUdpImprovementSufficient(cur: UdpStunSample, cand: UdpStunSample): Boolean {
+        if (isUdpStunDegraded(cand)) return false
+        val curScore = udpQualityScoreMs(cur)
+        val candScore = udpQualityScoreMs(cand)
+        val scoreMargin = candScore + 120L <= curScore && candScore * 100L <= curScore * 75L
+        val lossRecovery = cur.lossPct >= 20 && cand.lossPct == 0 && cand.rttMs <= cur.rttMs + 50L
+        return scoreMargin || lossRecovery
+    }
+
+    private fun lookupProxyHistoryDelayMs(proxies: JSONObject, tag: String): Long? {
+        val entry = proxies.optJSONObject(tag) ?: return null
+        val hist = entry.optJSONArray("history")
+        if (hist != null && hist.length() > 0) {
+            val d = hist.optJSONObject(hist.length() - 1)?.optLong("delay", 0L) ?: 0L
+            if (d > 0L) return d
+        }
+        val subNow = entry.optString("now", "").trim()
+        if (subNow.isNotEmpty() && subNow != tag) {
+            val subHist = proxies.optJSONObject(subNow)?.optJSONArray("history")
+            if (subHist != null && subHist.length() > 0) {
+                val d = subHist.optJSONObject(subHist.length() - 1)?.optLong("delay", 0L) ?: 0L
+                if (d > 0L) return d
+            }
+        }
+        return null
+    }
+
+    private fun isAutoUdpLeaderHistoryStale(proxies: JSONObject, udpNow: String, leaf: String): Boolean {
+        if (udpNow != "auto-udp" || isClashGroupTag(leaf)) return false
+        if (lookupProxyHistoryDelayMs(proxies, leaf) != null) return false
+        val members = collectJsonArrayStrings(proxies.optJSONObject("auto-udp")?.optJSONArray("all"))
+        return members.any { m ->
+            m != leaf && !isClashGroupTag(m) && lookupProxyHistoryDelayMs(proxies, m) != null
+        }
+    }
+
+    private fun orderUdpFailoverCandidates(
+        plan: PreparedTunnelPlan,
+        proxies: JSONObject,
+        leaf: String,
+        nowMs: Long,
+    ): List<String> {
+        val bypassSet = collectJsonArrayStrings(proxies.optJSONObject("auto-bypass")?.optJSONArray("all")).toSet()
+        val udpAllSet = collectJsonArrayStrings(proxies.optJSONObject("proxy-udp")?.optJSONArray("all")).toSet()
+        val autoUdpMembers = collectJsonArrayStrings(proxies.optJSONObject("auto-udp")?.optJSONArray("all"))
+
+        fun eligible(t: String, allowBypass: Boolean): Boolean =
+            t != leaf &&
+                !isClashGroupTag(t) &&
+                t in udpAllSet &&
+                (allowBypass || t !in bypassSet) &&
+                demotedUntilMs[t]?.let { it > nowMs } != true
+
+        val autoUdpLive = mutableListOf<Pair<String, Long>>()
+        val autoUdpUnknown = mutableListOf<String>()
+        for (t in autoUdpMembers) {
+            if (!eligible(t, allowBypass = true)) continue
+            val d = lookupProxyHistoryDelayMs(proxies, t)
+            if (d != null) autoUdpLive.add(t to d) else autoUdpUnknown.add(t)
+        }
+        autoUdpLive.sortBy { it.second }
+
+        val euLive = mutableListOf<Pair<String, Long>>()
+        val euUnknown = mutableListOf<String>()
+        for (t in plan.normalEuTags) {
+            if (!eligible(t, allowBypass = false)) continue
+            val d = lookupProxyHistoryDelayMs(proxies, t)
+            if (d != null) euLive.add(t to d) else euUnknown.add(t)
+        }
+        euLive.sortBy { it.second }
+
+        val ordered = LinkedHashSet<String>()
+        autoUdpLive.forEach { ordered.add(it.first) }
+        euLive.forEach { ordered.add(it.first) }
+        autoUdpUnknown.forEach { ordered.add(it) }
+        euUnknown.forEach { ordered.add(it) }
+        return ordered.toList()
+    }
+
     private suspend fun performUdpStunFailover(
         plan: PreparedTunnelPlan,
         proxies: JSONObject,
         leaf: String,
         udpNow: String,
-        failCount: Int,
-    ): Boolean {
+        isHardFail: Boolean,
+        triggerLabel: String,
+        currentSample: UdpStunSample?,
+    ): UdpFailoverOutcome {
         val udpAutoActive = plan.autoModeActive || udpNow == "auto-udp"
-        if (!udpAutoActive || isClashGroupTag(leaf) || activeFailoverBypass) return false
-        if (plan.testSocksPort <= 0 || plan.testSocksPassword.isBlank()) return false
+        if (!udpAutoActive || isClashGroupTag(leaf) || activeFailoverBypass) {
+            return UdpFailoverOutcome.SKIPPED
+        }
+        if (plan.testSocksPort <= 0 || plan.testSocksPassword.isBlank()) {
+            return UdpFailoverOutcome.SKIPPED
+        }
 
-        // 1. If this server is a dual-backend selector currently on `-native`, try `-bridge` first.
+        // 1. If this server is a dual-backend selector currently on `-native`, test `-bridge` first.
+        // Because the per-node selector uses `interrupt_exist_connections: false`, switching it
+        // temporarily to `-bridge` lets our `socks-test` probe verify `-bridge` without dropping
+        // the live game socket on `-native` unless `-bridge` actually wins.
         if (isDualBackendSelector(proxies, leaf)) {
             val innerNow = proxies.optJSONObject(leaf)?.optString("now", "").orEmpty()
             val nativeTag = "$leaf-native"
             val bridgeTag = "$leaf-bridge"
             if (innerNow == nativeTag && putClashSelector(plan.clashPort, plan.clashSecret, leaf, bridgeTag)) {
-                closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, nativeTag)
-                val (brRtt, _, brLoss) = probeUdpStunBurst(
+                val (brRtt, brJitter, brLoss) = probeUdpStunBurst(
                     plan.testSocksPort,
                     leaf,
                     plan.testSocksPassword,
                     count = 5,
                 )
-                if (brRtt != null && brLoss < 40) {
+                val brSample = brRtt?.let { UdpStunSample(it, brJitter ?: 0L, brLoss) }
+                val bridgeAccepted = if (isHardFail) {
+                    brSample != null && brSample.lossPct < 40
+                } else {
+                    brSample != null && currentSample != null && isUdpImprovementSufficient(currentSample, brSample)
+                }
+                if (bridgeAccepted && brSample != null) {
+                    closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, nativeTag)
+                    val prefix = if (isHardFail) "UDP_FAILOVER_BRIDGE" else "UDP_FAILOVER_DEGRADED_BRIDGE"
                     recordUdpTimelineEvent(
-                        "UDP_FAILOVER_BRIDGE: $leaf ($nativeTag -> $bridgeTag, STUN ${brRtt}ms/${brLoss}%)",
+                        "$prefix: $leaf ($nativeTag -> $bridgeTag, STUN ${brSample.rttMs}ms/${brSample.lossPct}%/jit${brSample.jitterMs}ms)",
                         persistAsync = true,
                     )
-                    return true
+                    return UdpFailoverOutcome.SWITCHED
                 }
                 putClashSelector(plan.clashPort, plan.clashSecret, leaf, nativeTag)
                 closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, bridgeTag)
             }
         }
 
-        // 2. Otherwise search concrete UDP candidates (auto-udp members first, then proxy-udp non-bypass tags).
+        // 2. Probe top 5 ordered candidates in parallel via `socks-test` and pick the lowest quality score.
         val now = System.currentTimeMillis()
         demotedUntilMs.entries.removeIf { it.value <= now }
-        val bypassSet = collectJsonArrayStrings(proxies.optJSONObject("auto-bypass")?.optJSONArray("all")).toSet()
-        val udpAll = collectJsonArrayStrings(proxies.optJSONObject("proxy-udp")?.optJSONArray("all"))
-        val udpAllSet = udpAll.toSet()
-        val orderedCandidates = LinkedHashSet<String>()
-        for (t in collectJsonArrayStrings(proxies.optJSONObject("auto-udp")?.optJSONArray("all"))) {
-            if (t != leaf && !isClashGroupTag(t) && t in udpAllSet && demotedUntilMs[t]?.let { it > now } != true) {
-                orderedCandidates.add(t)
+        val candidates = orderUdpFailoverCandidates(plan, proxies, leaf, now).take(5)
+        if (candidates.isEmpty()) {
+            if (!isHardFail && currentSample != null) {
+                val curScore = udpQualityScoreMs(currentSample)
+                recordUdpTimelineEvent(
+                    "UDP_DEGRADED_KEEP: $leaf (STUN ${currentSample.rttMs}ms/${currentSample.lossPct}%/jit${currentSample.jitterMs}ms, score=$curScore; no peers)",
+                    persistAsync = false,
+                )
+                return UdpFailoverOutcome.KEPT_COOLDOWN
             }
-        }
-        for (t in plan.normalEuTags) {
-            if (t != leaf && !isClashGroupTag(t) && t in udpAllSet && t !in bypassSet && demotedUntilMs[t]?.let { it > now } != true) {
-                orderedCandidates.add(t)
-            }
+            return UdpFailoverOutcome.SKIPPED
         }
 
-        var replacement: String? = null
-        for (cand in orderedCandidates.take(6)) {
-            if (activePlan == null || currentPhase != TunnelPhase.CONNECTED) return false
-            val (candRtt, _, candLoss) = probeUdpStunBurst(
-                plan.testSocksPort,
-                cand,
-                plan.testSocksPassword,
-                count = 5,
-            )
-            if (candRtt != null && candLoss < 40) {
-                replacement = cand
-                break
-            }
+        val probeResults = coroutineScope {
+            candidates.map { cand ->
+                async(Dispatchers.IO) {
+                    val (candRtt, candJitter, candLoss) = probeUdpStunBurst(
+                        plan.testSocksPort,
+                        cand,
+                        plan.testSocksPassword,
+                        count = 5,
+                    )
+                    cand to candRtt?.let { UdpStunSample(it, candJitter ?: 0L, candLoss) }
+                }
+            }.awaitAll()
         }
-        val cand = replacement ?: return false
+        if (activePlan == null || currentPhase != TunnelPhase.CONNECTED) {
+            return UdpFailoverOutcome.SKIPPED
+        }
 
+        var bestCandidate: Pair<String, UdpStunSample>? = null
+        var bestObserved: Pair<String, UdpStunSample>? = null
+        for ((cand, sample) in probeResults) {
+            if (sample == null) continue
+            if (sample.lossPct < 60) {
+                val obsBetter = bestObserved == null ||
+                    compareValuesBy(sample, bestObserved.second, ::udpQualityScoreMs, { it.lossPct }, { it.rttMs }) < 0
+                if (obsBetter) bestObserved = cand to sample
+            }
+            val passes = if (isHardFail) {
+                sample.lossPct < 40
+            } else {
+                currentSample != null && isUdpImprovementSufficient(currentSample, sample)
+            }
+            if (!passes) continue
+            val isBetter = bestCandidate == null ||
+                compareValuesBy(sample, bestCandidate.second, ::udpQualityScoreMs, { it.lossPct }, { it.rttMs }) < 0
+            if (isBetter) bestCandidate = cand to sample
+        }
+
+        val winner = bestCandidate
+        if (winner == null) {
+            if (!isHardFail && currentSample != null) {
+                val curScore = udpQualityScoreMs(currentSample)
+                val bestDesc = bestObserved?.let { (bTag, bSample) ->
+                    "$bTag ${bSample.rttMs}ms/${bSample.lossPct}%/jit${bSample.jitterMs}ms (score=${udpQualityScoreMs(bSample)})"
+                } ?: "none"
+                recordUdpTimelineEvent(
+                    "UDP_DEGRADED_KEEP: $leaf (STUN ${currentSample.rttMs}ms/${currentSample.lossPct}%/jit${currentSample.jitterMs}ms, score=$curScore; best=$bestDesc)",
+                    persistAsync = false,
+                )
+                return UdpFailoverOutcome.KEPT_COOLDOWN
+            }
+            return UdpFailoverOutcome.SKIPPED
+        }
+
+        val (cand, winSample) = winner
         // Transactional demotion: only demote `leaf` after a verified replacement switches cleanly.
         if (!putClashSelector(plan.clashPort, plan.clashSecret, "proxy-udp", cand)) {
-            return false
+            return UdpFailoverOutcome.SKIPPED
         }
-        demotedUntilMs[leaf] = System.currentTimeMillis() + 1_800_000L
+        val demoteMs = if (isHardFail) 1_800_000L else 600_000L
+        demotedUntilMs[leaf] = System.currentTimeMillis() + demoteMs
         syncVoiceWithUdpSelector(plan, proxies, expectedPrevLeaf = leaf, newTarget = cand)
         closeConnectionsByChainTag(plan.clashPort, plan.clashSecret, leaf)
-        recordUdpTimelineEvent(
-            "UDP_FAILOVER: $leaf -> $cand (STUN FAIL x$failCount)",
-            persistAsync = true,
-        )
-        return true
+        if (isHardFail) {
+            recordUdpTimelineEvent(
+                "UDP_FAILOVER: $leaf -> $cand ($triggerLabel, STUN ${winSample.rttMs}ms/${winSample.lossPct}%/jit${winSample.jitterMs}ms)",
+                persistAsync = true,
+            )
+        } else {
+            val curDesc = currentSample?.let { "${it.rttMs}ms/${it.lossPct}%/jit${it.jitterMs}ms" } ?: "degraded"
+            recordUdpTimelineEvent(
+                "UDP_FAILOVER_DEGRADED: $leaf -> $cand ($triggerLabel, $curDesc -> ${winSample.rttMs}ms/${winSample.lossPct}%/jit${winSample.jitterMs}ms)",
+                persistAsync = true,
+            )
+        }
+        return UdpFailoverOutcome.SWITCHED
     }
 
     private fun syncVoiceWithUdpSelector(
@@ -1717,6 +1879,10 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
             )
             var activeUdpTicks = 0
             var consecutiveStunFails = 0
+            var consecutiveStunDegraded = 0
+            var softFailoverCooldownUntilMs = 0L
+            var lastHttpSpikeStunMs = 0L
+            var staleLeaderNextCheckMs = 0L
             try {
                 delay(3_000L)
                 while (isActive && activePlan != null && currentPhase == TunnelPhase.CONNECTED &&
@@ -1770,6 +1936,8 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                             prober.reset()
                             activeUdpTicks = 0
                             consecutiveStunFails = 0
+                            consecutiveStunDegraded = 0
+                            staleLeaderNextCheckMs = 0L
                             recordUdpTimelineEvent(
                                 "ROUTE_CHANGE: $prevLeaf -> $leaf (proxy-udp=${udpNow.ifBlank { leaf }})",
                                 persistAsync = false,
@@ -1777,14 +1945,35 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                         }
                         lastUdpRouteLeaf = leaf
                         val outcome = prober.probe(timeoutMs = 3_500)
-                        val runStunNow = (outcome is TelemetryProbeOutcome.Measured || outcome is TelemetryProbeOutcome.Timeout) && run {
+                        val nowElapsedMs = SystemClock.elapsedRealtime()
+                        val udpAutoActive = (plan.autoModeActive || udpNow == "auto-udp") && !activeFailoverBypass
+                        val inSoftCooldown = nowElapsedMs < softFailoverCooldownUntilMs
+                        val staleLeader = proxies != null && isAutoUdpLeaderHistoryStale(proxies, udpNow, leaf)
+                        val httpSpike = outcome is TelemetryProbeOutcome.Timeout ||
+                            (outcome is TelemetryProbeOutcome.Measured && outcome.rttMs >= 900L)
+                        var runStunNow = false
+                        if (outcome is TelemetryProbeOutcome.Measured || outcome is TelemetryProbeOutcome.Timeout) {
                             activeUdpTicks++
-                            activeUdpTicks == 1 || activeUdpTicks % 6 == 0 || consecutiveStunFails == 1
+                            val scheduled = activeUdpTicks == 1 || activeUdpTicks % 6 == 0
+                            val confirmHard = consecutiveStunFails == 1
+                            val confirmSoft = udpAutoActive && !inSoftCooldown && consecutiveStunDegraded == 1
+                            val probeStale = udpAutoActive && !inSoftCooldown && staleLeader && nowElapsedMs >= staleLeaderNextCheckMs
+                            val probeHttpSpike = udpAutoActive && !inSoftCooldown && httpSpike &&
+                                (nowElapsedMs - lastHttpSpikeStunMs >= 15_000L)
+                            runStunNow = scheduled || confirmHard || confirmSoft || probeStale || probeHttpSpike
+                            if (probeStale && runStunNow) {
+                                staleLeaderNextCheckMs = nowElapsedMs + 30_000L
+                            }
+                            if (probeHttpSpike && runStunNow) {
+                                lastHttpSpikeStunMs = nowElapsedMs
+                            }
                         }
                         // Probe STUN directly via `socks-test` (`auth_user = leaf`) to bypass the
                         // upstream sing-box 1.12.12 bug where `urltest` drops SOCKS5 UDP domain packets.
                         var stunSuffix = ""
                         var stunFailedReal = false
+                        var stunDegradedReal = false
+                        var currentStunSample: UdpStunSample? = null
                         if (runStunNow &&
                             !isClashGroupTag(leaf) &&
                             plan.testSocksPort > 0 &&
@@ -1798,9 +1987,18 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                             )
                             if (rtt != null && lossPct < 60) {
                                 consecutiveStunFails = 0
-                                stunSuffix = " · STUN ${rtt}ms/${lossPct}%/jit${jitter ?: 0}ms"
+                                val sample = UdpStunSample(rtt, jitter ?: 0L, lossPct)
+                                currentStunSample = sample
+                                stunSuffix = " · STUN ${sample.rttMs}ms/${sample.lossPct}%/jit${sample.jitterMs}ms"
+                                if (isUdpStunDegraded(sample)) {
+                                    consecutiveStunDegraded++
+                                    stunDegradedReal = true
+                                } else {
+                                    consecutiveStunDegraded = 0
+                                }
                             } else {
                                 consecutiveStunFails++
+                                consecutiveStunDegraded = 0
                                 stunFailedReal = true
                                 stunSuffix = " · STUN FAIL (loss=${lossPct}%)"
                             }
@@ -1825,9 +2023,56 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                             }
                         }
                         if (stunFailedReal && consecutiveStunFails >= 2 && proxies != null) {
-                            if (performUdpStunFailover(plan, proxies, leaf, udpNow, consecutiveStunFails)) {
+                            val res = performUdpStunFailover(
+                                plan = plan,
+                                proxies = proxies,
+                                leaf = leaf,
+                                udpNow = udpNow,
+                                isHardFail = true,
+                                triggerLabel = "STUN FAIL x$consecutiveStunFails",
+                                currentSample = null,
+                            )
+                            if (res == UdpFailoverOutcome.SWITCHED) {
                                 consecutiveStunFails = 0
+                                consecutiveStunDegraded = 0
                                 prober.reset()
+                            }
+                        } else if (stunDegradedReal &&
+                            udpAutoActive &&
+                            !inSoftCooldown &&
+                            proxies != null &&
+                            currentStunSample != null &&
+                            (consecutiveStunDegraded >= 2 || (staleLeader && consecutiveStunDegraded >= 1))
+                        ) {
+                            val trigger = if (staleLeader && consecutiveStunDegraded == 1) {
+                                "auto-udp stale+degraded"
+                            } else {
+                                "STUN degraded x$consecutiveStunDegraded"
+                            }
+                            when (
+                                performUdpStunFailover(
+                                    plan = plan,
+                                    proxies = proxies,
+                                    leaf = leaf,
+                                    udpNow = udpNow,
+                                    isHardFail = false,
+                                    triggerLabel = trigger,
+                                    currentSample = currentStunSample,
+                                )
+                            ) {
+                                UdpFailoverOutcome.SWITCHED -> {
+                                    consecutiveStunFails = 0
+                                    consecutiveStunDegraded = 0
+                                    softFailoverCooldownUntilMs = SystemClock.elapsedRealtime() + 60_000L
+                                    prober.reset()
+                                }
+                                UdpFailoverOutcome.KEPT_COOLDOWN -> {
+                                    consecutiveStunDegraded = 0
+                                    softFailoverCooldownUntilMs = SystemClock.elapsedRealtime() + 90_000L
+                                }
+                                UdpFailoverOutcome.SKIPPED -> {
+                                    consecutiveStunDegraded = 0
+                                }
                             }
                         }
                         udpSessionActive = true
@@ -1835,6 +2080,9 @@ class AmbiVpnService : VpnService(), NativeSingbox.PlatformBridgeCallbacks {
                         prober.reset()
                         activeUdpTicks = 0
                         consecutiveStunFails = 0
+                        consecutiveStunDegraded = 0
+                        staleLeaderNextCheckMs = 0L
+                        lastHttpSpikeStunMs = 0L
                         recordUdpTimelineEvent("UDP завершён", persistAsync = false)
                         udpSessionActive = false
                         synchronized(lastUdpConnBytes) { lastUdpConnBytes.clear() }
