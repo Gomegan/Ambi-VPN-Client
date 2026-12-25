@@ -593,6 +593,8 @@ mod tests {
             stack: Some(crate::models::TunStack::Gvisor),
             tun_mtu: Some(1400),
             force_tls_fragment: Some(false),
+            allow_insecure_tls: Some(false),
+            role_overrides_hash: None,
             direct_dns: Some("77.88.8.8".to_string()),
             elevated: false,
             has_xray_bridge: true,

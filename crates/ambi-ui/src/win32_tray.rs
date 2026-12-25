@@ -236,7 +236,10 @@ impl NativeTray {
             Err(p) => *p.into_inner(),
         };
         let key = if vs.connected {
-            format!("on:{:?}:{}:{}", vs.mode, vs.is_bypass, vs.is_busy)
+            format!(
+                "on:{:?}:{}:{}:{}",
+                vs.mode, vs.local_proxy_only, vs.is_bypass, vs.is_busy
+            )
         } else {
             format!("off:{}", vs.is_busy)
         };

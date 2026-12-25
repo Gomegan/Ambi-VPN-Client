@@ -11,6 +11,8 @@ pub mod geo_update;
 pub mod http_safe;
 #[cfg(windows)]
 pub mod ipc;
+#[cfg(windows)]
+pub mod local_dns;
 pub mod models;
 pub mod parser;
 pub mod paths;

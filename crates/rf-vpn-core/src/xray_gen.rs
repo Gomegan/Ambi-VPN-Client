@@ -1043,7 +1043,7 @@ pub fn generate_xray_config_ex(
         if seen.insert(url.to_string()) {
             servers.push(json!({
                 "address": url,
-                "timeoutMs": 1500,
+                "timeoutMs": 1200,
                 "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
             }));
         }
@@ -1069,13 +1069,15 @@ pub fn generate_xray_config_ex(
             servers.push(json!({
                 "address": ip,
                 "port": 53,
-                "timeoutMs": 1500,
+                "timeoutMs": 1200,
                 "unexpectedIPs": UNEXPECTED_SINKHOLE_CIDRS
             }));
         }
     };
     push_udp(&mut dns_servers, &mut seen_dns, &fallback_ip);
-    if fallback_ip != "77.88.8.8" {
+    if fallback_ip == "77.88.8.8" {
+        push_udp(&mut dns_servers, &mut seen_dns, "77.88.8.1");
+    } else {
         push_udp(&mut dns_servers, &mut seen_dns, "77.88.8.8");
     }
 

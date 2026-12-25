@@ -1089,6 +1089,7 @@ enum ConfigTarget<'a> {
         bind_interface: Option<&'a str>,
         bootstrap_doh_ip: Option<&'a str>,
         has_ipv6: bool,
+        local_direct_dns_port: Option<u16>,
     },
     Android,
 }
@@ -1230,6 +1231,39 @@ pub fn generate_singbox_config_desktop_ex(
     bootstrap_doh_ip: Option<&str>,
     has_ipv6: bool,
 ) -> Result<GeneratedSingBox, String> {
+    generate_singbox_config_desktop_with_local_dns(
+        project_root,
+        ui_dir,
+        rules_dir_override,
+        nodes,
+        xray_routes,
+        state,
+        mode,
+        ports,
+        clash_secret,
+        bind_interface,
+        bootstrap_doh_ip,
+        has_ipv6,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_singbox_config_desktop_with_local_dns(
+    project_root: &Path,
+    ui_dir: &Path,
+    rules_dir_override: Option<&Path>,
+    nodes: &[Node],
+    xray_routes: &[XrayBridgeRoute],
+    state: &AppState,
+    mode: AppMode,
+    ports: RuntimePorts,
+    clash_secret: String,
+    bind_interface: Option<&str>,
+    bootstrap_doh_ip: Option<&str>,
+    has_ipv6: bool,
+    local_direct_dns_port: Option<u16>,
+) -> Result<GeneratedSingBox, String> {
     generate_singbox_config_inner(
         project_root,
         ConfigTarget::Desktop {
@@ -1238,6 +1272,7 @@ pub fn generate_singbox_config_desktop_ex(
             bind_interface,
             bootstrap_doh_ip,
             has_ipv6,
+            local_direct_dns_port,
         },
         nodes,
         xray_routes,
@@ -1281,11 +1316,17 @@ fn generate_singbox_config_inner(
     ports: RuntimePorts,
     clash_secret: String,
 ) -> Result<GeneratedSingBox, String> {
-    let (desktop_bind_iface, desktop_bootstrap_doh_ip, desktop_has_ipv6): (Option<&str>, Option<&str>, bool) = match target {
+    let (desktop_bind_iface, desktop_bootstrap_doh_ip, desktop_has_ipv6, desktop_local_dns_port): (
+        Option<&str>,
+        Option<&str>,
+        bool,
+        Option<u16>,
+    ) = match target {
         ConfigTarget::Desktop {
             bind_interface,
             bootstrap_doh_ip,
             has_ipv6,
+            local_direct_dns_port,
             ..
         } => (
             bind_interface.map(str::trim).filter(|s| !s.is_empty()),
@@ -1293,8 +1334,9 @@ fn generate_singbox_config_inner(
                 .map(str::trim)
                 .filter(|s| s.parse::<IpAddr>().is_ok_and(crate::http_safe::is_public_routable_ip)),
             has_ipv6,
+            local_direct_dns_port.filter(|&p| p > 0),
         ),
-        ConfigTarget::Android => (None, None, false),
+        ConfigTarget::Android => (None, None, false, None),
     };
 
     let (local_proxy_user, local_proxy_password) = if crate::store::is_valid_local_proxy_token(
@@ -1480,8 +1522,8 @@ fn generate_singbox_config_inner(
     let plan = build_selector_plan_with_cache(nodes, state, Some(&scan_cache))?;
 
     let (urltest_interval, urltest_idle_timeout) = match target {
-        ConfigTarget::Android => ("5m", "15m"),
-        ConfigTarget::Desktop { .. } => ("3m", "10m"),
+        ConfigTarget::Android => ("3m", "10m"),
+        ConfigTarget::Desktop { .. } => ("90s", "5m"),
     };
 
     if plan.has_auto_eu {
@@ -1517,7 +1559,7 @@ fn generate_singbox_config_inner(
             "outbounds": plan.auto_udp_tags,
             "url": "https://cp.cloudflare.com/generate_204",
             "interval": urltest_interval,
-            "tolerance": 400,
+            "tolerance": 150,
             "idle_timeout": urltest_idle_timeout,
             "interrupt_exist_connections": false
         }));
@@ -1821,20 +1863,29 @@ fn generate_singbox_config_inner(
 
     let direct_dns_server = match target {
         ConfigTarget::Desktop { .. } => {
-            let mut srv = json!({
-                "type": "udp",
-                "tag": "dns-direct",
-                "server": direct_dns_ip
-            });
-            if let Some(iface) = desktop_bind_iface {
-                let is_loopback = direct_dns_ip
-                    .parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback());
-                if !is_loopback {
-                    srv["bind_interface"] = json!(iface);
+            if let Some(local_port) = desktop_local_dns_port {
+                json!({
+                    "type": "udp",
+                    "tag": "dns-direct",
+                    "server": "127.0.0.1",
+                    "server_port": local_port
+                })
+            } else {
+                let mut srv = json!({
+                    "type": "udp",
+                    "tag": "dns-direct",
+                    "server": direct_dns_ip
+                });
+                if let Some(iface) = desktop_bind_iface {
+                    let is_loopback = direct_dns_ip
+                        .parse::<IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback());
+                    if !is_loopback {
+                        srv["bind_interface"] = json!(iface);
+                    }
                 }
+                srv
             }
-            srv
         }
         ConfigTarget::Android => json!({
             "type": "local",
@@ -1874,7 +1925,9 @@ fn generate_singbox_config_inner(
         "servers": dns_servers_list,
         "rules": dns_rules,
         "final": "dns-proxy",
-        "strategy": "ipv4_only"
+        "strategy": "ipv4_only",
+        "independent_cache": true,
+        "cache_capacity": 4096
     });
 
     let mut rules: Vec<Value> = vec![
@@ -2304,8 +2357,8 @@ mod tests {
 
         let outbounds = gen.config["outbounds"].as_array().unwrap();
         let auto_eu = outbounds.iter().find(|o| o["tag"] == "auto-eu").unwrap();
-        assert_eq!(auto_eu["interval"], "3m");
-        assert_eq!(auto_eu["idle_timeout"], "10m");
+        assert_eq!(auto_eu["interval"], "90s");
+        assert_eq!(auto_eu["idle_timeout"], "5m");
         assert_eq!(auto_eu["tolerance"], 150);
         assert_eq!(auto_eu["interrupt_exist_connections"], false);
         let auto_list: Vec<&str> = auto_eu["outbounds"]
@@ -2321,8 +2374,8 @@ mod tests {
         assert!(!auto_list.contains(&"DE-reserve"));
 
         let auto_bypass = outbounds.iter().find(|o| o["tag"] == "auto-bypass").unwrap();
-        assert_eq!(auto_bypass["interval"], "3m");
-        assert_eq!(auto_bypass["idle_timeout"], "10m");
+        assert_eq!(auto_bypass["interval"], "90s");
+        assert_eq!(auto_bypass["idle_timeout"], "5m");
         assert_eq!(auto_bypass["tolerance"], 80);
         assert_eq!(auto_bypass["interrupt_exist_connections"], true);
         let bypass_list: Vec<&str> = auto_bypass["outbounds"]
@@ -2696,8 +2749,8 @@ mod tests {
             .iter()
             .find(|o| o["tag"] == "auto-eu")
             .unwrap();
-        assert_eq!(auto_eu["interval"], "5m");
-        assert_eq!(auto_eu["idle_timeout"], "15m");
+        assert_eq!(auto_eu["interval"], "3m");
+        assert_eq!(auto_eu["idle_timeout"], "10m");
         assert_eq!(auto_eu["tolerance"], 150);
         assert_eq!(auto_eu["interrupt_exist_connections"], false);
         // sing-box enforces interval <= idle_timeout on urltest outbounds
@@ -3087,7 +3140,7 @@ mod tests {
             .iter()
             .find(|o| o["tag"] == "auto-udp")
             .expect("auto-udp outbound");
-        assert_eq!(auto_udp["tolerance"], 400);
+        assert_eq!(auto_udp["tolerance"], 150);
     }
 
     #[test]
@@ -4225,6 +4278,81 @@ mod tests {
             })
             .unwrap();
         assert!(idx_vb < idx_us_b);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_local_direct_dns_and_cache_pass_real_singbox_check() {
+        let tmp = std::env::temp_dir().join(format!("rfvpn_ldns_{}", random_hex(4)));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("rules")).unwrap();
+        std::fs::create_dir_all(tmp.join("runtime")).unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        for name in ["geosite-category-ru.srs", "geoip-ru.srs"] {
+            let src = repo_root.join("rules").join(name);
+            if src.is_file() {
+                std::fs::copy(&src, tmp.join("rules").join(name)).unwrap();
+            }
+        }
+        for name in ["user-direct.json", "user-eu.json", "user-us.json", "user-block.json"] {
+            std::fs::write(
+                tmp.join("rules").join(name),
+                r#"{"version":2,"rules":[{"domain_suffix":["example.invalid"]}]}"#,
+            )
+            .unwrap();
+        }
+        let parsed = crate::parser::parse_subscription_text(
+            "vless://11111111-1111-4111-8111-111111111111@de.example.invalid:443?encryption=none&security=tls&sni=de.example.invalid#DE",
+        )
+        .unwrap();
+        let ports = RuntimePorts {
+            mixed_port: 17808,
+            sysproxy_port: None,
+            test_socks_port: 17899,
+            telemetry_socks_port: 17900,
+            clash_port: 19097,
+            xray_bridge_port: 18080,
+        };
+        let gen = generate_singbox_config_desktop_with_local_dns(
+            &tmp,
+            &repo_root.join("ui"),
+            Some(&tmp.join("rules")),
+            &parsed,
+            &[],
+            &AppState::default(),
+            AppMode::Tun,
+            ports,
+            "secret1234567890".into(),
+            None,
+            Some("1.1.1.1"),
+            false,
+            Some(15353),
+        )
+        .unwrap();
+
+        assert_eq!(gen.config["dns"]["independent_cache"], true);
+        assert_eq!(gen.config["dns"]["cache_capacity"], 4096);
+        let servers = gen.config["dns"]["servers"].as_array().unwrap();
+        let dns_direct = servers.iter().find(|s| s["tag"] == "dns-direct").unwrap();
+        assert_eq!(dns_direct["server"], "127.0.0.1");
+        assert_eq!(dns_direct["server_port"], 15353);
+
+        let sb_exe = repo_root.join("bin").join("sing-box.exe");
+        if sb_exe.is_file() && tmp.join("rules").join("geosite-category-ru.srs").is_file() {
+            let cfg_path = tmp.join("runtime").join("ldns-sb.json");
+            std::fs::write(&cfg_path, serde_json::to_vec_pretty(&gen.config).unwrap()).unwrap();
+            let sb_out = std::process::Command::new(&sb_exe)
+                .args(["check", "-c"])
+                .arg(&cfg_path)
+                .output()
+                .expect("run sing-box check");
+            assert!(
+                sb_out.status.success(),
+                "sing-box check failed with local_direct_dns_port: {}{}",
+                String::from_utf8_lossy(&sb_out.stdout),
+                String::from_utf8_lossy(&sb_out.stderr)
+            );
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

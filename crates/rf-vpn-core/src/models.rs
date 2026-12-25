@@ -293,6 +293,10 @@ pub struct ControlInfo {
     #[serde(default)]
     pub force_tls_fragment: Option<bool>,
     #[serde(default)]
+    pub allow_insecure_tls: Option<bool>,
+    #[serde(default)]
+    pub role_overrides_hash: Option<String>,
+    #[serde(default)]
     pub direct_dns: Option<String>,
     pub elevated: bool,
     pub has_xray_bridge: bool,
@@ -308,6 +312,22 @@ pub struct ControlInfo {
 }
 
 impl ControlInfo {
+    /// Computes a deterministic hash of user node role overrides for `tunnel_settings_dirty` checks.
+    pub fn compute_role_overrides_hash(overrides: &HashMap<String, RoleOverride>) -> String {
+        use sha2::{Digest, Sha256};
+        let mut pairs: Vec<(&String, &RoleOverride)> = overrides.iter().collect();
+        pairs.sort_by(|a, b| a.0.cmp(b.0));
+        let mut h = Sha256::new();
+        for (k, v) in pairs {
+            h.update(k.as_bytes());
+            h.update(b"=");
+            h.update(format!("{v:?}").as_bytes());
+            h.update(b"\n");
+        }
+        let digest = h.finalize();
+        digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
+    }
+
     /// Returns the authenticated local mixed proxy endpoint for internal Rust/Android HTTP callers.
     pub fn local_proxy_auth(&self) -> Option<LocalProxyAuth> {
         if self.mixed_port > 0

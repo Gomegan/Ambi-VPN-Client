@@ -382,7 +382,11 @@ pub fn detect_physical_nic() -> Result<PhysicalNicInfo, String> {
             return Err(format!("GetAdaptersAddresses failed with error {ret}"));
         }
 
-        let mut candidates: Vec<(u8, bool, u8, u8, PhysicalNicInfo)> = Vec::new();
+        struct NicCandidate {
+            sort_key: (u8, bool, u8, u8, u32, u8, u32),
+            info: PhysicalNicInfo,
+        }
+        let mut candidates: Vec<NicCandidate> = Vec::new();
         let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !ptr.is_null() {
             let ad = &*ptr;
@@ -424,33 +428,68 @@ pub fn detect_physical_nic() -> Result<PhysicalNicInfo, String> {
                 }
 
                 let tier = if is_virtual_tunnel { 1u8 } else { 0u8 };
-                let media_rank = if ad.IfType == 6 || ad.IfType == 71 { 0u8 } else { 1u8 };
-                candidates.push((
-                    tier,
-                    is_best,
-                    if has_gateway { 0 } else { 1 },
-                    media_rank,
-                    PhysicalNicInfo {
+                let dns_rank = if dns_servers.is_empty() { 1u8 } else { 0u8 };
+                let metric = ad.Ipv4Metric;
+                // Deterministic media tie-breaker when rfvpn-tun owns the default route (`is_best == false`):
+                // prefer wired Ethernet (IfType 6) over Wi-Fi (IfType 71) over other links.
+                let media_rank = if ad.IfType == 6 {
+                    0u8
+                } else if ad.IfType == 71 {
+                    1u8
+                } else {
+                    2u8
+                };
+                let gw_rank = if has_gateway { 0u8 } else { 1u8 };
+                candidates.push(NicCandidate {
+                    sort_key: (tier, !is_best, gw_rank, dns_rank, metric, media_rank, if_idx),
+                    info: PhysicalNicInfo {
                         interface_index: if_idx,
                         alias,
                         description: desc,
                         dns_servers,
                         has_ipv6: detect_nic_has_global_ipv6(if_idx),
                     },
-                ));
+                });
             }
 
             ptr = ad.Next;
         }
 
-        candidates.sort_by_key(|(tier, is_best, gw_rank, media_rank, _)| {
-            (*tier, !*is_best, *gw_rank, *media_rank)
-        });
+        candidates.sort_by_key(|c| c.sort_key);
         candidates
             .into_iter()
             .next()
-            .map(|(_, _, _, _, info)| info)
+            .map(|c| c.info)
             .ok_or_else(|| "Не найден активный физический сетевой адаптер".to_string())
+    }
+}
+
+/// Binds an IPv4 Windows socket to a specific physical network adapter via `IP_UNICAST_IF`
+/// (network byte order interface index), bypassing active TUN `0.0.0.0/0` routes.
+pub fn bind_ipv4_socket_to_if_index(
+    raw_sock: std::os::windows::io::RawSocket,
+    if_index: u32,
+) -> std::io::Result<()> {
+    if if_index == 0 {
+        return Ok(());
+    }
+    use windows::Win32::Networking::WinSock::{
+        setsockopt, WSAGetLastError, IPPROTO_IP, IP_UNICAST_IF, SOCKET, SOCKET_ERROR,
+    };
+    let opt_bytes = if_index.to_be().to_ne_bytes();
+    let rc = unsafe {
+        setsockopt(
+            SOCKET(raw_sock as usize),
+            IPPROTO_IP.0,
+            IP_UNICAST_IF,
+            Some(&opt_bytes),
+        )
+    };
+    if rc == SOCKET_ERROR {
+        let code = unsafe { WSAGetLastError().0 };
+        Err(std::io::Error::from_raw_os_error(code))
+    } else {
+        Ok(())
     }
 }
 

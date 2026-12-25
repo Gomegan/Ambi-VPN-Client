@@ -1,9 +1,10 @@
 use crate::ipc::{send_control_request, ControlServer};
+use crate::local_dns::LocalDirectDnsServer;
 use crate::models::{AppMode, AppState, ControlInfo, RoutePolicy, TunStack};
 use crate::parser::parse_subscription_text;
 use crate::singbox_gen::{
-    generate_singbox_config_desktop_ex, load_or_create_clash_secret, random_hex, RuntimePorts,
-    DEFAULT_MIXED_INBOUND_PORT,
+    build_selector_plan_for_paths, generate_singbox_config_desktop_with_local_dns,
+    load_or_create_clash_secret, random_hex, RuntimePorts, DEFAULT_MIXED_INBOUND_PORT,
 };
 use crate::store::{load_state, resolve_nodes_from_state};
 use crate::win_net::{
@@ -457,9 +458,26 @@ pub fn generate_from_state_with_sysproxy(
     mode_override: Option<AppMode>,
     need_sysproxy: bool,
 ) -> Result<GeneratedMeta, String> {
+    generate_from_state_with_options(paths, state, mode_override, need_sysproxy, None)
+}
+
+fn generate_from_state_with_options(
+    paths: &Paths,
+    state: &AppState,
+    mode_override: Option<AppMode>,
+    need_sysproxy: bool,
+    local_direct_dns_port: Option<u16>,
+) -> Result<GeneratedMeta, String> {
     let (nodes, _) = resolve_nodes_from_state(paths, state)?;
     let mode = mode_override.unwrap_or(state.mode);
-    generate_for_nodes_inner(paths, &nodes, state, mode, need_sysproxy)
+    generate_for_nodes_inner(
+        paths,
+        &nodes,
+        state,
+        mode,
+        need_sysproxy,
+        local_direct_dns_port,
+    )
 }
 
 pub fn generate_and_validate(
@@ -480,6 +498,26 @@ pub fn generate_and_validate_with_sysproxy(
     direct_dns_ip: &str,
     need_sysproxy: bool,
 ) -> Result<GeneratedMeta, String> {
+    generate_and_validate_with_options(
+        paths,
+        input_path,
+        mode,
+        stack,
+        direct_dns_ip,
+        need_sysproxy,
+        None,
+    )
+}
+
+fn generate_and_validate_with_options(
+    paths: &Paths,
+    input_path: Option<&Path>,
+    mode: AppMode,
+    stack: TunStack,
+    direct_dns_ip: &str,
+    need_sysproxy: bool,
+    local_direct_dns_port: Option<u16>,
+) -> Result<GeneratedMeta, String> {
     let mut state = load_state(paths);
     state.stack = stack;
     state.direct_dns = direct_dns_ip.to_string();
@@ -492,7 +530,14 @@ pub fn generate_and_validate_with_sysproxy(
         let (n, _) = resolve_nodes_from_state(paths, &state)?;
         n
     };
-    generate_for_nodes_inner(paths, &nodes, &state, mode, need_sysproxy)
+    generate_for_nodes_inner(
+        paths,
+        &nodes,
+        &state,
+        mode,
+        need_sysproxy,
+        local_direct_dns_port,
+    )
 }
 
 pub fn generate_for_nodes(
@@ -501,7 +546,7 @@ pub fn generate_for_nodes(
     state: &AppState,
     mode: AppMode,
 ) -> Result<GeneratedMeta, String> {
-    generate_for_nodes_inner(paths, nodes, state, mode, false)
+    generate_for_nodes_inner(paths, nodes, state, mode, false, None)
 }
 
 fn generate_for_nodes_inner(
@@ -510,6 +555,7 @@ fn generate_for_nodes_inner(
     state: &AppState,
     mode: AppMode,
     need_sysproxy: bool,
+    local_direct_dns_port: Option<u16>,
 ) -> Result<GeneratedMeta, String> {
     let ports = crate::singbox_gen::allocate_runtime_ports_with_sysproxy(
         need_sysproxy && mode == AppMode::Proxy,
@@ -601,7 +647,7 @@ fn generate_for_nodes_inner(
         );
     }
 
-    let sb_gen = generate_singbox_config_desktop_ex(
+    let sb_gen = generate_singbox_config_desktop_with_local_dns(
         &paths.root,
         &paths.ui_dir,
         Some(&paths.rules_dir),
@@ -614,6 +660,7 @@ fn generate_for_nodes_inner(
         physical_nic.as_ref().map(|n| n.alias.as_str()),
         doh_report.best_bootstrap_ip.as_deref(),
         physical_nic.as_ref().is_some_and(|n| n.has_ipv6),
+        local_direct_dns_port,
     )?;
     let sb_text = serde_json::to_string_pretty(&sb_gen.config)
         .map_err(|e| format!("Ошибка сериализации sing-box.json: {e}"))?;
@@ -909,8 +956,13 @@ fn start_background_inner(
         }
     }
 
-    let set_sysproxy = mode == AppMode::Proxy && apply_system_proxy && !scan_only;
-    let _ = generate_from_state_with_sysproxy(paths, state, Some(mode), set_sysproxy)?;
+    // Lightweight pre-flight validation (<5ms, zero DoH/core checks) so broken state fails
+    // immediately before UAC/spawn, while actual config generation + resilient LocalDirectDnsServer
+    // run EXACTLY ONCE inside the spawned `rf-vpn-runner.exe` process.
+    {
+        let (nodes, _) = resolve_nodes_from_state(paths, state)?;
+        let _ = build_selector_plan_for_paths(paths, &nodes, state)?;
+    }
     let _ = fs::remove_file(&paths.runner_log);
 
     let runner_exe = resolve_runner_exe(paths)?;
@@ -961,7 +1013,6 @@ fn start_background_inner(
             })
             .arg("--dns")
             .arg(safe_dns.to_string())
-            .arg("--skip-gen")
             .arg("--owner-pid")
             .arg(gui_pid.to_string())
             .current_dir(&paths.bin_root)
@@ -991,7 +1042,7 @@ fn start_background_inner(
     }
 
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(12) {
+    while start.elapsed() < Duration::from_secs(15) {
         if let Some(ctrl) = read_active_control(paths) {
             if send_control_request(&ctrl, "GET", "/health").is_ok() {
                 return Ok(ctrl);
@@ -1621,10 +1672,12 @@ fn run_runner_inner(
         ),
     );
 
+    let stop_flag = Arc::new(AtomicBool::new(false));
     let set_sysproxy = mode == AppMode::Proxy && apply_system_proxy && !scan_only;
     // Security: NEVER honor `--skip-gen` in elevated TUN mode (always regenerate & validate
     // configs inside the elevated boundary so user-writable pending-meta/configs cannot be swapped).
     let allow_skip_gen = skip_gen && mode != AppMode::Tun;
+    let mut local_dns_srv: Option<LocalDirectDnsServer> = None;
     let meta = if allow_skip_gen && paths.pending_meta.exists() {
         let raw = fs::read_to_string(&paths.pending_meta)
             .map_err(|e| format!("Не удалось прочитать pending-meta.json: {e}"))?;
@@ -1633,13 +1686,45 @@ fn run_runner_inner(
         let _ = fs::remove_file(&paths.pending_meta);
         parsed
     } else {
-        let m = generate_and_validate_with_sysproxy(
+        if !scan_only {
+            let nic_opt = detect_physical_nic().ok();
+            let phys_if = nic_opt.as_ref().map(|n| n.interface_index);
+            let extra_dns = nic_opt
+                .as_ref()
+                .map(|n| n.dns_servers.clone())
+                .unwrap_or_default();
+            match LocalDirectDnsServer::start(
+                direct_dns_ip,
+                phys_if,
+                &extra_dns,
+                Arc::clone(&stop_flag),
+            ) {
+                Ok(srv) => {
+                    append_runner_log(
+                        paths,
+                        &format!(
+                            "[INFO] Локальный резервный DNS-форвардер (dns-direct): 127.0.0.1:{}",
+                            srv.port
+                        ),
+                    );
+                    local_dns_srv = Some(srv);
+                }
+                Err(e) => {
+                    append_runner_log(
+                        paths,
+                        &format!("[WARN] Локальный DNS-форвардер не запущен, используется прямой UDP DNS: {e}"),
+                    );
+                }
+            }
+        }
+        let m = generate_and_validate_with_options(
             paths,
             input_path,
             mode,
             stack,
             direct_dns_ip,
             set_sysproxy,
+            local_dns_srv.as_ref().map(|s| s.port),
         )?;
         let _ = fs::remove_file(&paths.pending_meta);
         m
@@ -1648,7 +1733,6 @@ fn run_runner_inner(
     let job = JobGuard::new()?;
     let mut children = spawn_core_children(paths, meta.has_xray_bridge, &job)?;
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
     CONSOLE_STOP.store(false, Ordering::SeqCst);
     CLEANUP_DONE.store(false, Ordering::SeqCst);
     PROXY_ACTIVE.store(set_sysproxy, Ordering::SeqCst);
@@ -1669,6 +1753,10 @@ fn run_runner_inner(
         Ok(s) => s,
         Err(e) => {
             shutdown_core_children(children);
+    if let Some(ref srv) = local_dns_srv {
+        srv.request_stop();
+    }
+    drop(local_dns_srv);
             return Err(e);
         }
     };
@@ -1696,6 +1784,10 @@ fn run_runner_inner(
         stack: Some(stack),
         tun_mtu: run_state.tun_mtu,
         force_tls_fragment: Some(run_state.force_tls_fragment),
+        allow_insecure_tls: Some(run_state.allow_insecure_tls),
+        role_overrides_hash: Some(ControlInfo::compute_role_overrides_hash(
+            &run_state.role_overrides,
+        )),
         direct_dns: Some(direct_dns_ip.trim().to_string()),
         elevated: is_elevated(),
         has_xray_bridge: meta.has_xray_bridge,
@@ -1709,6 +1801,10 @@ fn run_runner_inner(
     if let Err(e) = fs::write(&paths.control_file, ctrl_json.as_bytes()) {
         ctrl_srv.request_stop();
         shutdown_core_children(children);
+    if let Some(ref srv) = local_dns_srv {
+        srv.request_stop();
+    }
+    drop(local_dns_srv);
         return Err(format!("Не удалось записать control.json: {e}"));
     }
 
@@ -1720,6 +1816,10 @@ fn run_runner_inner(
         ) {
             ctrl_srv.request_stop();
             shutdown_core_children(children);
+    if let Some(ref srv) = local_dns_srv {
+        srv.request_stop();
+    }
+    drop(local_dns_srv);
             let _ = fs::remove_file(&paths.control_file);
             return Err(e);
         }
@@ -1797,6 +1897,10 @@ fn run_runner_inner(
         }
     }
     shutdown_core_children(children);
+    if let Some(ref srv) = local_dns_srv {
+        srv.request_stop();
+    }
+    drop(local_dns_srv);
     if cli_owns_coexistence {
         let _ = crate::coexistence::remove_ambi_coexistence_marker_if_owner(
             Some(ctrl_info.pid),
@@ -1841,7 +1945,49 @@ pub fn spawn_tunnel_for_service(
         "[INFO] Старт TUN через службу AmbiService (elevated=true)",
     );
 
-    let meta = generate_from_state_and_validate(paths, state, Some(AppMode::Tun))?;
+    let nic_opt = detect_physical_nic().ok();
+    let phys_if = nic_opt.as_ref().map(|n| n.interface_index);
+    let extra_dns = nic_opt
+        .as_ref()
+        .map(|n| n.dns_servers.clone())
+        .unwrap_or_default();
+    let direct_dns_ip = if state.direct_dns.trim().is_empty() {
+        "77.88.8.8"
+    } else {
+        state.direct_dns.trim()
+    };
+    let local_dns_srv = match LocalDirectDnsServer::start(
+        direct_dns_ip,
+        phys_if,
+        &extra_dns,
+        Arc::clone(&stop_flag),
+    ) {
+        Ok(srv) => {
+            append_runner_log(
+                paths,
+                &format!(
+                    "[INFO] Локальный резервный DNS-форвардер (dns-direct): 127.0.0.1:{}",
+                    srv.port
+                ),
+            );
+            Some(srv)
+        }
+        Err(e) => {
+            append_runner_log(
+                paths,
+                &format!("[WARN] Локальный DNS-форвардер не запущен, используется прямой UDP DNS: {e}"),
+            );
+            None
+        }
+    };
+
+    let meta = generate_from_state_with_options(
+        paths,
+        state,
+        Some(AppMode::Tun),
+        false,
+        local_dns_srv.as_ref().map(|s| s.port),
+    )?;
     let _ = fs::remove_file(&paths.pending_meta);
     let job = JobGuard::new()?;
     let mut children = spawn_core_children(paths, meta.has_xray_bridge, &job)?;
@@ -1851,6 +1997,10 @@ pub fn spawn_tunnel_for_service(
         Ok(s) => s,
         Err(e) => {
             shutdown_core_children(children);
+    if let Some(ref srv) = local_dns_srv {
+        srv.request_stop();
+    }
+    drop(local_dns_srv);
             return Err(e);
         }
     };
@@ -1876,6 +2026,10 @@ pub fn spawn_tunnel_for_service(
         stack: Some(state.stack),
         tun_mtu: state.tun_mtu,
         force_tls_fragment: Some(state.force_tls_fragment),
+        allow_insecure_tls: Some(state.allow_insecure_tls),
+        role_overrides_hash: Some(ControlInfo::compute_role_overrides_hash(
+            &state.role_overrides,
+        )),
         direct_dns: Some(state.direct_dns.trim().to_string()),
         elevated: true,
         has_xray_bridge: meta.has_xray_bridge,
@@ -1889,6 +2043,10 @@ pub fn spawn_tunnel_for_service(
     if let Err(e) = fs::write(&paths.control_file, ctrl_json.as_bytes()) {
         ctrl_srv.request_stop();
         shutdown_core_children(children);
+    if let Some(ref srv) = local_dns_srv {
+        srv.request_stop();
+    }
+    drop(local_dns_srv);
         return Err(format!("Не удалось записать control.json: {e}"));
     }
 
@@ -1903,6 +2061,7 @@ pub fn spawn_tunnel_for_service(
     let paths_c = paths.clone();
     let monitor_handle = std::thread::spawn(move || {
         let _job_guard = job;
+        let _local_dns_guard = local_dns_srv;
         while !stop_flag.load(Ordering::Relaxed) {
             if owner_watch.as_ref().is_some_and(|w| !w.is_alive()) {
                 append_runner_log(
@@ -1927,6 +2086,10 @@ pub fn spawn_tunnel_for_service(
 
         ctrl_srv.request_stop();
         shutdown_core_children(children);
+        if let Some(ref srv) = _local_dns_guard {
+            srv.request_stop();
+        }
+        drop(_local_dns_guard);
         let _ = fs::remove_file(&paths_c.control_file);
         let _ = fs::remove_file(&paths_c.singbox_cfg);
         let _ = fs::remove_file(&paths_c.xray_cfg);

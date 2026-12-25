@@ -1137,6 +1137,8 @@ fn main() {
         auto_failover_bypass: AtomicBool::new(false),
         bypass_failover_reason: Mutex::new(None),
         demoted_until: Mutex::new(std::collections::HashMap::new()),
+        probe_128kb_running: AtomicBool::new(false),
+        dual_bridge_switched_at: Mutex::new(std::collections::HashMap::new()),
         udp_cancel: Mutex::new(None),
         udp_timeline: Mutex::new(VecDeque::new()),
         app_icons_cache: Mutex::new(AppIconCache::new()),
@@ -1226,6 +1228,7 @@ fn main() {
             let mut last_scan_rev = sh_mon.scanner.revision();
             let mut last_busy = sh_mon.busy.load(Ordering::Relaxed);
             let mut last_geo_updating = sh_mon.geo_updating.load(Ordering::Relaxed);
+            let mut last_failover = sh_mon.auto_failover_bypass.load(Ordering::Relaxed);
             let mut last_connected = check_live_control(&sh_mon.paths).is_some();
             if last_connected {
                 if let Some(ctrl) = check_live_control(&sh_mon.paths) {
@@ -1244,29 +1247,64 @@ fn main() {
                 }
                 ticks = ticks.wrapping_add(1);
 
-                // Every 15 minutes refresh due subscriptions in background
+                // Every 15 minutes refresh due subscriptions asynchronously so monitor/tray ticks never block.
                 if ticks.is_multiple_of(900) {
-                    let count = auto_refresh_due_subscriptions_impl(Arc::clone(&sh_mon)).await;
-                    if count > 0 && ui_is_ready() {
-                        push_snapshot_bg(Arc::clone(&sh_mon), px_mon.clone());
-                    }
+                    let sh_sub = Arc::clone(&sh_mon);
+                    let px_sub = px_mon.clone();
+                    tokio::spawn(async move {
+                        let count = auto_refresh_due_subscriptions_impl(Arc::clone(&sh_sub)).await;
+                        if count > 0 && ui_is_ready() {
+                            push_snapshot_bg(sh_sub, px_sub);
+                        }
+                    });
                 }
 
                 if !ui_is_ready() {
                     let busy_now = sh_mon.busy.load(Ordering::Relaxed);
                     let failover_now = sh_mon.auto_failover_bypass.load(Ordering::Relaxed);
-                    if busy_now != last_busy {
+                    let mut tray_dirty = busy_now != last_busy || failover_now != last_failover;
+                    let mut live_ctrl: Option<rf_vpn_core::models::ControlInfo> = None;
+                    if ticks.is_multiple_of(4) || tray_dirty {
+                        let paths_c = sh_mon.paths.clone();
+                        live_ctrl = tokio::task::spawn_blocking(move || check_live_control(&paths_c))
+                            .await
+                            .ok()
+                            .flatten();
+                        let now_conn = live_ctrl.is_some();
+                        if now_conn != last_connected {
+                            last_connected = now_conn;
+                            tray_dirty = true;
+                            if !now_conn {
+                                let _ = rf_vpn_core::coexistence::remove_ambi_coexistence_marker_if_owner(
+                                    None,
+                                    Some(std::process::id()),
+                                );
+                            }
+                        }
+                        if let Some(ref ctrl) = live_ctrl {
+                            ensure_traffic_and_failover(&sh_mon, ctrl);
+                        }
+                    }
+                    if tray_dirty {
                         last_busy = busy_now;
-                        let st_mode = {
+                        last_failover = failover_now;
+                        let (active_mode, active_lpo, active_scen) = {
                             let _g = sh_mon.lock_state();
                             let st = load_state(&sh_mon.paths);
-                            (st.mode, st.local_proxy_only, st.active_scenario)
+                            (
+                                live_ctrl.as_ref().map(|c| c.mode).unwrap_or(st.mode),
+                                live_ctrl
+                                    .as_ref()
+                                    .map(|c| c.local_proxy_only)
+                                    .unwrap_or(st.local_proxy_only),
+                                st.active_scenario,
+                            )
                         };
                         notify_tray_state(
                             last_connected,
-                            last_connected.then_some(st_mode.0),
-                            st_mode.1,
-                            failover_now || st_mode.2 == TrafficScenario::Bypass,
+                            last_connected.then_some(active_mode),
+                            active_lpo,
+                            failover_now || active_scen == TrafficScenario::Bypass,
                             busy_now,
                         );
                     }

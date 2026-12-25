@@ -1,11 +1,11 @@
 use crate::models::ControlInfo;
 use crate::singbox_gen::SelectorPlan;
-use futures_util::StreamExt;
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 #[derive(Debug, Deserialize)]
@@ -73,14 +73,21 @@ pub struct TrafficTick {
     pub down: u64,
 }
 
-fn build_clash_client(timeout_secs: Option<u64>) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(2));
-    if let Some(secs) = timeout_secs {
-        builder = builder.timeout(Duration::from_secs(secs));
-    }
-    builder.build().map_err(|e| format!("{e}"))
+static CLASH_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn clash_http_client() -> Result<&'static reqwest::Client, String> {
+    CLASH_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(2))
+                .pool_max_idle_per_host(16)
+                .pool_idle_timeout(Duration::from_secs(60))
+                .build()
+                .map_err(|e| format!("{e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn encode_uri_segment(s: &str) -> String {
@@ -97,11 +104,12 @@ fn encode_uri_segment(s: &str) -> String {
 
 /// Fetches active connections from sing-box Clash API (`GET /connections`).
 pub async fn get_connections(ctrl: &ControlInfo) -> Result<Vec<ClashConnectionInfo>, String> {
-    let client = build_clash_client(Some(3))?;
+    let client = clash_http_client()?;
     let base = format!("http://127.0.0.1:{}", ctrl.clash_port);
     let resp = client
         .get(format!("{base}/connections"))
         .bearer_auth(&ctrl.clash_secret)
+        .timeout(Duration::from_secs(3))
         .send()
         .await
         .map_err(|e| format!("Не удалось получить список соединений: {}", crate::http_safe::sanitize_reqwest_error(&e)))?;
@@ -117,27 +125,34 @@ pub async fn get_connections(ctrl: &ControlInfo) -> Result<Vec<ClashConnectionIn
     Ok(body.connections.unwrap_or_default())
 }
 
-/// Closes the given connection IDs via `DELETE /connections/{id}` and returns closed count.
+/// Closes the given connection IDs in parallel (up to 16 concurrent `DELETE /connections/{id}`)
+/// and returns the closed count.
 pub async fn close_connections_by_ids(ctrl: &ControlInfo, ids: &[String]) -> Result<usize, String> {
     if ids.is_empty() {
         return Ok(0);
     }
-    let client = build_clash_client(Some(3))?;
+    let client = clash_http_client()?.clone();
     let base = format!("http://127.0.0.1:{}", ctrl.clash_port);
-    let mut closed = 0usize;
-    for id in ids {
-        if let Ok(r) = client
-            .delete(format!("{base}/connections/{}", encode_uri_segment(id)))
-            .bearer_auth(&ctrl.clash_secret)
-            .send()
-            .await
-        {
-            if r.status().is_success() {
-                closed += 1;
+    let secret = ctrl.clash_secret.clone();
+    let results = stream::iter(ids.iter().cloned())
+        .map(|id| {
+            let client = client.clone();
+            let base = base.clone();
+            let secret = secret.clone();
+            async move {
+                client
+                    .delete(format!("{base}/connections/{}", encode_uri_segment(&id)))
+                    .bearer_auth(&secret)
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success())
             }
-        }
-    }
-    Ok(closed)
+        })
+        .buffer_unordered(16)
+        .collect::<Vec<bool>>()
+        .await;
+    Ok(results.into_iter().filter(|&ok| ok).count())
 }
 
 /// Queries active connections in sing-box Clash API and closes (`DELETE /connections/{id}`)
@@ -196,11 +211,12 @@ pub async fn close_connections_by_chains(
 pub async fn get_proxies_state(
     ctrl: &ControlInfo,
 ) -> Result<HashMap<String, ClashProxyEntry>, String> {
-    let client = build_clash_client(Some(3))?;
+    let client = clash_http_client()?;
     let base = format!("http://127.0.0.1:{}", ctrl.clash_port);
     let resp = client
         .get(format!("{base}/proxies"))
         .bearer_auth(&ctrl.clash_secret)
+        .timeout(Duration::from_secs(3))
         .send()
         .await
         .map_err(|e| format!("Не удалось получить состояние маршрутов: {}", crate::http_safe::sanitize_reqwest_error(&e)))?;
@@ -221,12 +237,13 @@ pub async fn select_proxy_group(
     group: &str,
     target: &str,
 ) -> Result<(), String> {
-    let client = build_clash_client(Some(3))?;
+    let client = clash_http_client()?;
     let base = format!("http://127.0.0.1:{}", ctrl.clash_port);
     let url = format!("{base}/proxies/{}", encode_uri_segment(group));
     let resp = client
         .put(url)
         .bearer_auth(&ctrl.clash_secret)
+        .timeout(Duration::from_secs(3))
         .json(&json!({ "name": target }))
         .send()
         .await
@@ -434,15 +451,19 @@ pub fn is_telemetry_connection(conn: &ClashConnectionInfo) -> bool {
     type_match || rule_match
 }
 
+/// Returns true when `chains` contains at least one proxied outbound (excluding `direct`, `direct-local`, `reject`, `dns-out`).
+pub fn has_proxy_chain(chains: &[String]) -> bool {
+    !chains.is_empty()
+        && chains
+            .iter()
+            .any(|ch| !matches!(ch.as_str(), "direct" | "direct-local" | "reject" | "dns-out"))
+}
+
 /// Returns true when the Clash connection is a proxied UDP session (excluding telemetry, `direct`, `reject`, `dns-out`).
 pub fn is_proxied_udp_connection(conn: &ClashConnectionInfo) -> bool {
     !is_telemetry_connection(conn)
         && conn.metadata.network.eq_ignore_ascii_case("udp")
-        && !conn.chains.is_empty()
-        && conn
-            .chains
-            .iter()
-            .any(|ch| !matches!(ch.as_str(), "direct" | "direct-local" | "reject" | "dns-out"))
+        && has_proxy_chain(&conn.chains)
 }
 
 /// Switches `proxy-eu`, `proxy-ai`, `proxy-voice`, and `proxy-udp` in-place via Clash API without
@@ -521,9 +542,11 @@ async fn probe_proxy_group_delay_url_ms(
         timeout_ms,
         encoded_probe_url
     );
+    let client_timeout = Duration::from_millis(timeout_ms.saturating_add(700).max(1500));
     let resp = client
         .get(url)
         .bearer_auth(&ctrl.clash_secret)
+        .timeout(client_timeout)
         .send()
         .await
         .ok()?;
@@ -537,6 +560,75 @@ async fn probe_proxy_group_delay_url_ms(
         .filter(|&ms| ms > 0)
 }
 
+/// Fast single-URL Clash delay probe against one explicit URL (`https://...`).
+/// Reserved for failover/watchdog only (never telemetry).
+pub async fn probe_proxy_delay_url_ms(
+    ctrl: &ControlInfo,
+    proxy_name: &str,
+    encoded_probe_url: &str,
+    timeout_ms: u64,
+) -> Option<u64> {
+    let client = clash_http_client().ok()?;
+    probe_proxy_group_delay_url_ms(client, ctrl, proxy_name, timeout_ms, encoded_probe_url).await
+}
+
+/// Fast single-URL Clash delay probe (`cp.cloudflare.com/generate_204`) with tight timeout.
+/// Reserved for failover/watchdog only.
+pub async fn probe_proxy_delay_fast_ms(
+    ctrl: &ControlInfo,
+    proxy_name: &str,
+    timeout_ms: u64,
+) -> Option<u64> {
+    probe_proxy_delay_url_ms(
+        ctrl,
+        proxy_name,
+        "https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
+        timeout_ms,
+    )
+    .await
+}
+
+/// Probes concrete candidate proxy tags in parallel and returns as soon as the first healthy
+/// member replies within `max_delay_ms`, immediately aborting all slower/hanging probes.
+/// Bypasses sing-box 1.12.12's stale `/proxies/auto-*/delay` and `/group/auto-*/delay` behavior.
+pub async fn probe_first_alive_member(
+    ctrl: &ControlInfo,
+    candidates: &[String],
+    timeout_ms: u64,
+    max_delay_ms: u64,
+) -> Option<(String, u64)> {
+    let mut seen = HashSet::new();
+    let unique: Vec<String> = candidates
+        .iter()
+        .filter(|t| !t.is_empty() && !is_clash_group_tag(t) && seen.insert((*t).clone()))
+        .cloned()
+        .collect();
+    if unique.is_empty() {
+        return None;
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for member in unique {
+        let ctrl_c = ctrl.clone();
+        set.spawn(async move {
+            let ms = probe_proxy_delay_fast_ms(&ctrl_c, &member, timeout_ms).await?;
+            if ms <= max_delay_ms {
+                Some((member, ms))
+            } else {
+                None
+            }
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(winner)) = res {
+            set.abort_all();
+            return Some(winner);
+        }
+    }
+    None
+}
+
 /// Probes a Clash proxy group or outbound via `GET /proxies/{group}/delay` using two independent
 /// probe targets (`cp.cloudflare.com` with fallback to `www.gstatic.com`) and returns the latency
 /// in milliseconds when reachable. Reserved for failover/watchdog only.
@@ -545,10 +637,9 @@ pub async fn probe_proxy_group_delay_ms(
     group: &str,
     timeout_ms: u64,
 ) -> Option<u64> {
-    let client_timeout_secs = ((timeout_ms / 1000) + 2).max(3);
-    let client = build_clash_client(Some(client_timeout_secs)).ok()?;
+    let client = clash_http_client().ok()?;
     if let Some(ms) = probe_proxy_group_delay_url_ms(
-        &client,
+        client,
         ctrl,
         group,
         timeout_ms,
@@ -559,7 +650,7 @@ pub async fn probe_proxy_group_delay_ms(
         return Some(ms);
     }
     probe_proxy_group_delay_url_ms(
-        &client,
+        client,
         ctrl,
         group,
         timeout_ms,
@@ -584,7 +675,7 @@ pub async fn stream_clash_traffic<F>(
 ) where
     F: FnMut(TrafficTick),
 {
-    let Ok(client) = build_clash_client(None) else {
+    let Ok(client) = clash_http_client() else {
         return;
     };
     let url = format!("http://127.0.0.1:{}/traffic", ctrl.clash_port);
@@ -823,5 +914,104 @@ mod tests {
         );
         assert_eq!(resolve_clash_chain(&proxies, "proxy-udp").as_deref(), Some("DE-HY2"));
         assert_eq!(lookup_proxy_delay_ms(&proxies, "DE-HY2"), Some(62));
+    }
+
+    #[tokio::test]
+    async fn probe_first_alive_member_returns_fast_winner_and_parallel_close_succeeds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("GET /proxies/hang-node/delay") {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let _ = sock.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n").await;
+                    } else if first_line.starts_with("GET /proxies/dead-node/delay") {
+                        let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").await;
+                    } else if first_line.starts_with("GET /proxies/fast-node/delay") {
+                        let body = r#"{"delay":85}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("DELETE /connections/") {
+                        let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+
+        let ctrl = ControlInfo {
+            pid: 1,
+            port: 0,
+            token: String::new(),
+            mixed_port: 0,
+            local_proxy_user: String::new(),
+            local_proxy_password: String::new(),
+            sysproxy_port: None,
+            test_socks_port: 0,
+            test_socks_password: String::new(),
+            telemetry_socks_port: 0,
+            telemetry_socks_user: String::new(),
+            telemetry_socks_password: String::new(),
+            clash_port: port,
+            clash_secret: "test-secret".to_string(),
+            mode: crate::models::AppMode::Tun,
+            local_proxy_only: false,
+            route_policy: crate::models::RoutePolicy::VariantB,
+            stack: None,
+            tun_mtu: None,
+            force_tls_fragment: None,
+            allow_insecure_tls: None,
+            role_overrides_hash: None,
+            direct_dns: None,
+            elevated: true,
+            has_xray_bridge: false,
+            system_proxy_applied: false,
+            active_node_tags: Vec::new(),
+            app_rules_hash: None,
+            managed_by_service: false,
+            scan_only: false,
+        };
+
+        let t0 = std::time::Instant::now();
+        let winner = probe_first_alive_member(
+            &ctrl,
+            &[
+                "auto-eu".to_string(), // must be ignored as group tag
+                "hang-node".to_string(),
+                "dead-node".to_string(),
+                "fast-node".to_string(),
+            ],
+            2500,
+            3000,
+        )
+        .await;
+        assert_eq!(winner, Some(("fast-node".to_string(), 85)));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "probe_first_alive_member must abort hanging probes immediately, took {:?}",
+            t0.elapsed()
+        );
+
+        let ids: Vec<String> = (0..12).map(|i| format!("conn-{i}")).collect();
+        let closed = close_connections_by_ids(&ctrl, &ids).await.unwrap();
+        assert_eq!(closed, 12);
+
+        server_task.abort();
     }
 }

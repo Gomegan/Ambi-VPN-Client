@@ -786,6 +786,10 @@ impl AndroidCore {
                         stack: Some(state.stack),
                         tun_mtu: state.tun_mtu,
                         force_tls_fragment: Some(state.force_tls_fragment),
+                        allow_insecure_tls: Some(state.allow_insecure_tls),
+                        role_overrides_hash: Some(ControlInfo::compute_role_overrides_hash(
+                            &state.role_overrides,
+                        )),
                         direct_dns: Some(state.direct_dns.trim().to_string()),
                         elevated: true,
                         has_xray_bridge,

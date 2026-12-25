@@ -263,10 +263,248 @@ async fn probe_one_doh(client: reqwest::Client, spec: DohEndpointSpec, query: Ve
     }
 }
 
-/// Runs a fast parallel DoH reachability probe directly over the physical network (`no_proxy()`)
-/// bounded to ~1.8s total so Windows startup discovers working DoH endpoints and avoids multi-second
-/// sequential timeouts on ISP-blocked resolvers.
+#[cfg(windows)]
+fn parse_http1_headers(head: &str) -> Option<(u16, Option<usize>, bool)> {
+    let status_code = head
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u16>()
+        .ok()?;
+    let mut content_length = None;
+    let mut is_chunked = false;
+    for line in head.lines().skip(1) {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("content-length") {
+            if let Ok(len) = v.trim().parse::<usize>() {
+                content_length = Some(len);
+            }
+        } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+            && v.to_ascii_lowercase().contains("chunked")
+        {
+            is_chunked = true;
+        }
+    }
+    Some((status_code, content_length, is_chunked))
+}
+
+#[cfg(windows)]
+fn decode_http1_body(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..sep]).ok()?;
+    let (status_code, content_length, is_chunked) = parse_http1_headers(head)?;
+    let rest = &raw[sep + 4..];
+    if !is_chunked {
+        let body = if let Some(cl) = content_length {
+            if rest.len() < cl {
+                return None;
+            }
+            &rest[..cl]
+        } else {
+            rest
+        };
+        return Some((status_code, body.to_vec()));
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < rest.len() {
+        let crlf = rest[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_str = std::str::from_utf8(&rest[pos..pos + crlf])
+            .ok()?
+            .split(';')
+            .next()?
+            .trim();
+        let chunk_len = usize::from_str_radix(size_str, 16).ok()?;
+        pos += crlf + 2;
+        if chunk_len == 0 {
+            return Some((status_code, out));
+        }
+        if pos + chunk_len + 2 > rest.len() || out.len() + chunk_len > 16 * 1024 {
+            return None;
+        }
+        out.extend_from_slice(&rest[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn http1_response_complete(raw: &[u8]) -> bool {
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&raw[..sep]) else {
+        return false;
+    };
+    let Some((_, content_length, is_chunked)) = parse_http1_headers(head) else {
+        return false;
+    };
+    if is_chunked {
+        return decode_http1_body(raw).is_some();
+    }
+    if let Some(cl) = content_length {
+        return raw.len() >= sep + 4 + cl;
+    }
+    false
+}
+
+#[cfg(windows)]
+async fn probe_one_doh_bound_to_nic(
+    spec: DohEndpointSpec,
+    query: Vec<u8>,
+    if_index: u32,
+) -> DohProbeItem {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::net::{SocketAddr, SocketAddrV4};
+    use std::os::windows::io::AsRawSocket;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Ok(ip) = spec.ip.parse::<Ipv4Addr>() else {
+        return DohProbeItem {
+            label: spec.label,
+            ip: spec.ip,
+            is_russian: spec.is_russian,
+            ok: false,
+            rtt_ms: None,
+            note: "fail".to_string(),
+        };
+    };
+
+    let t0 = Instant::now();
+    let total_res = tokio::time::timeout(Duration::from_millis(1800), async move {
+        let addr = SocketAddr::V4(SocketAddrV4::new(ip, 443));
+        let tcp_res = tokio::task::spawn_blocking(move || -> std::io::Result<std::net::TcpStream> {
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+            crate::win_net::bind_ipv4_socket_to_if_index(sock.as_raw_socket(), if_index)?;
+            sock.connect_timeout(&addr.into(), Duration::from_millis(1400))?;
+            sock.set_nonblocking(true)?;
+            Ok(sock.into())
+        })
+        .await
+        .map_err(|_| "fail")?
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                "timeout"
+            } else {
+                "fail"
+            }
+        })?;
+
+        let stream = tokio::net::TcpStream::from_std(tcp_res).map_err(|_| "fail")?;
+        let native_conn = native_tls::TlsConnector::new().map_err(|_| "fail")?;
+        let connector = tokio_native_tls::TlsConnector::from(native_conn);
+        let mut tls_stream = connector
+            .connect(spec.ip, stream)
+            .await
+            .map_err(|_| "fail")?;
+
+        let req_head = format!(
+            "POST /dns-query HTTP/1.1\r\nHost: {}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            spec.ip,
+            query.len()
+        );
+        tls_stream
+            .write_all(req_head.as_bytes())
+            .await
+            .map_err(|_| "fail")?;
+        tls_stream.write_all(&query).await.map_err(|_| "fail")?;
+        tls_stream.flush().await.map_err(|_| "fail")?;
+
+        let mut raw = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 2048];
+        while raw.len() < 16 * 1024 {
+            match tls_stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let take = n.min(16 * 1024 - raw.len());
+                    raw.extend_from_slice(&chunk[..take]);
+                    if http1_response_complete(&raw) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let Some((status, body)) = decode_http1_body(&raw) else {
+            return Err("fail");
+        };
+        if !(200..300).contains(&status) {
+            return Err("http_err");
+        }
+        if !has_valid_public_ipv4_answer(&body) {
+            return Err("sinkhole");
+        }
+        Ok(t0.elapsed().as_millis().max(1) as u64)
+    })
+    .await;
+
+    match total_res {
+        Ok(Ok(ms)) => DohProbeItem {
+            label: spec.label,
+            ip: spec.ip,
+            is_russian: spec.is_russian,
+            ok: true,
+            rtt_ms: Some(ms),
+            note: format!("{ms}ms"),
+        },
+        Ok(Err(note)) => DohProbeItem {
+            label: spec.label,
+            ip: spec.ip,
+            is_russian: spec.is_russian,
+            ok: false,
+            rtt_ms: None,
+            note: note.to_string(),
+        },
+        Err(_) => DohProbeItem {
+            label: spec.label,
+            ip: spec.ip,
+            is_russian: spec.is_russian,
+            ok: false,
+            rtt_ms: None,
+            note: "timeout".to_string(),
+        },
+    }
+}
+
+/// Runs a fast parallel DoH reachability probe directly over the physical network (`IP_UNICAST_IF`
+/// on Windows to bypass active TUN/Variant B routing, falling back to `no_proxy()` elsewhere)
+/// bounded to ~1.8s total so Windows startup and failover accurately detect ISP-blocked resolvers.
 pub async fn probe_bootstrap_doh_async() -> DohProbeReport {
+    let query = build_dns_a_query("cp.cloudflare.com");
+
+    #[cfg(windows)]
+    if let Ok(nic) = crate::win_net::detect_physical_nic() {
+        if nic.interface_index > 0 {
+            let mut handles = Vec::with_capacity(DEFAULT_DOH_ENDPOINTS.len());
+            for spec in DEFAULT_DOH_ENDPOINTS {
+                handles.push(tokio::spawn(probe_one_doh_bound_to_nic(
+                    spec.clone(),
+                    query.clone(),
+                    nic.interface_index,
+                )));
+            }
+            let mut items = Vec::with_capacity(handles.len());
+            for (idx, h) in handles.into_iter().enumerate() {
+                let spec = &DEFAULT_DOH_ENDPOINTS[idx];
+                match h.await {
+                    Ok(it) => items.push(it),
+                    Err(_) => items.push(DohProbeItem {
+                        label: spec.label,
+                        ip: spec.ip,
+                        is_russian: spec.is_russian,
+                        ok: false,
+                        rtt_ms: None,
+                        note: "fail".to_string(),
+                    }),
+                }
+            }
+            return order_doh_probe_items(items);
+        }
+    }
+
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .connect_timeout(Duration::from_millis(1400))
@@ -276,7 +514,6 @@ pub async fn probe_bootstrap_doh_async() -> DohProbeReport {
         return DohProbeReport::default();
     };
 
-    let query = build_dns_a_query("cp.cloudflare.com");
     let mut handles = Vec::with_capacity(DEFAULT_DOH_ENDPOINTS.len());
     for spec in DEFAULT_DOH_ENDPOINTS {
         handles.push(tokio::spawn(probe_one_doh(
@@ -416,5 +653,42 @@ mod tests {
             vec!["https+local://1.1.1.1/dns-query"]
         );
         assert_eq!(report.best_bootstrap_ip.as_deref(), Some("9.9.9.9"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn http1_decoder_handles_content_length_and_chunked_early_stop() {
+        let cl_partial = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab";
+        assert!(!http1_response_complete(cl_partial));
+        assert!(decode_http1_body(cl_partial).is_none());
+
+        let cl_full = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd";
+        assert!(http1_response_complete(cl_full));
+        assert_eq!(decode_http1_body(cl_full), Some((200, b"abcd".to_vec())));
+
+        let chunked_partial = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n";
+        assert!(!http1_response_complete(chunked_partial));
+        assert!(decode_http1_body(chunked_partial).is_none());
+
+        let chunked_full = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n";
+        assert!(http1_response_complete(chunked_full));
+        assert_eq!(decode_http1_body(chunked_full), Some((200, b"abcd".to_vec())));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "live network check for IP_UNICAST_IF DoH probe"]
+    fn live_windows_nic_bound_doh_probe() {
+        let nic = crate::win_net::detect_physical_nic().expect("detect physical nic");
+        let report = probe_bootstrap_doh_blocking();
+        eprintln!(
+            "NIC='{}' if={} -> summary='{}' best={:?} working={:?}",
+            nic.alias, nic.interface_index, report.summary, report.best_bootstrap_ip, report.working_xray_urls
+        );
+        assert!(
+            !report.working_xray_urls.is_empty(),
+            "expected at least one reachable DoH endpoint over physical NIC, got: {}",
+            report.summary
+        );
     }
 }

@@ -65,6 +65,9 @@ struct ServiceRuntime {
     stop_requested: AtomicBool,
     stop_event: HANDLE,
     status_handle: Mutex<Option<SERVICE_STATUS_HANDLE>>,
+    // Serializes all mutating tunnel lifecycle commands (Start, Stop, SyncUserRules, shutdown)
+    // to eliminate TOCTOU races across concurrent named-pipe workers.
+    lifecycle_mu: Mutex<()>,
     active: Mutex<Option<ActiveTunnel>>,
 }
 
@@ -427,6 +430,9 @@ fn handle_service_request(
                 return ServiceResponse::err(e);
             }
 
+            let _lifecycle = rt.lifecycle_mu.lock().unwrap_or_else(|p| p.into_inner());
+            prune_finished_session(rt);
+
             {
                 let guard = rt.active.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(ref sess) = *guard {
@@ -499,6 +505,8 @@ fn handle_service_request(
             if let Err(e) = verify_client_image_for_request(rt, client, true) {
                 return ServiceResponse::err(e);
             }
+            let _lifecycle = rt.lifecycle_mu.lock().unwrap_or_else(|p| p.into_inner());
+            prune_finished_session(rt);
             {
                 let guard = rt.active.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(ref sess) = *guard {
@@ -559,6 +567,8 @@ fn handle_service_request(
             if let Err(e) = verify_path_owner_for_client(&validated_dir, client) {
                 return ServiceResponse::err(e);
             }
+            let _lifecycle = rt.lifecycle_mu.lock().unwrap_or_else(|p| p.into_inner());
+            prune_finished_session(rt);
             let (target_rules, target_configs) = {
                 let guard = rt.active.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(ref sess) = *guard else {
@@ -1009,7 +1019,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     };
 
     set_status(status_handle, SERVICE_STOP_PENDING, 8000, exit_code);
-    stop_active_session(&rt);
+    {
+        let _lifecycle = rt.lifecycle_mu.lock().unwrap_or_else(|p| p.into_inner());
+        stop_active_session(&rt);
+    }
     set_status(status_handle, SERVICE_STOPPED, 0, exit_code);
 }
 
@@ -1025,6 +1038,7 @@ pub fn run_windows_service() -> Result<(), String> {
         stop_requested: AtomicBool::new(false),
         stop_event,
         status_handle: Mutex::new(None),
+        lifecycle_mu: Mutex::new(()),
         active: Mutex::new(None),
     });
     let _ = SERVICE_RUNTIME.set(Arc::clone(&rt));
