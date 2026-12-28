@@ -2,7 +2,7 @@
   "use strict";
 
   let snap = null;
-  let appVersion = "1.0.16";
+  let appVersion = "1.0.17";
   let lastScanRunning = false;
   let lastMascotState = "";
   let lastHeroMascotState = "";
